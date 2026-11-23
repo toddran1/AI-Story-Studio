@@ -1,3 +1,4 @@
+import { loadIdentityReveals, recapRevealGuidance, verifyRecapReveal } from "../story-bible/identity-reveals.js";
 import { readCurrentOriginal } from "../source/current-original.js";
 import { randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
@@ -72,13 +73,14 @@ export class SummaryService {
     await atomicWriteJson(summaryPath(this.root, storySlug, id), record); await invalidateSummaryReads(this.root, storySlug);
     try {
       progress?.({ phase: "preparing", completed: 0, total: chapters.length });
+      const reveals = await loadIdentityReveals(this.root, storySlug);
       const sources = await this.loadSources(storySlug, chapters, input.sourceMode);
       record.provenance.chapterSources = sources.map(({ chapter, characters, fingerprint: hash }) => ({ chapter, mode: input.sourceMode, characters, fingerprint: hash }));
       const chunks = chunk(sources, input.chunkSize).map((items) => ({ chapters: items.map((item) => item.chapter), text: items.map((item) => `CHAPTER ${item.chapter}\n${item.text}`).join("\n\n"), inputCharacters: items.reduce((sum, item) => sum + item.characters, 0) }));
       let segments: Segment[] = [];
       for (let index = 0; index < chunks.length; index++) {
         const item = chunks[index]!; progress?.({ phase: "summarizing", completed: index, total: chunks.length, level: 0, chapters: item.chapters });
-        segments.push({ chapters: item.chapters, text: await this.run(model, item.text, input, story.outputLanguage, chunks.length === 1 ? input.targetWords : chunkTarget(input.targetWords, chunks.length)), inputCharacters: item.inputCharacters });
+        segments.push({ chapters: item.chapters, text: await this.run(model, item.text, input, story.outputLanguage, chunks.length === 1 ? input.targetWords : chunkTarget(input.targetWords, chunks.length), false, recapRevealGuidance(reveals, item.chapters)), inputCharacters: item.inputCharacters });
         progress?.({ phase: "summarizing", completed: index + 1, total: chunks.length, level: 0, chapters: item.chapters });
       }
       record.provenance.levels.push({ level: 0, batches: chunks.map((item, index) => ({ batch: index + 1, chapters: item.chapters, inputCharacters: item.inputCharacters })) });
@@ -88,12 +90,13 @@ export class SummaryService {
         for (let index = 0; index < groups.length; index++) {
           const group = groups[index]!; const selected = group.flatMap((item) => item.chapters); const text = group.map((item) => `CHAPTERS ${coverage(item.chapters)}\n${item.text}`).join("\n\n");
           progress?.({ phase: groups.length === 1 ? "finalizing" : "combining", completed: index, total: groups.length, level, chapters: selected });
-          combined.push({ chapters: selected, text: await this.run(model, text, input, story.outputLanguage, groups.length === 1 ? input.targetWords : chunkTarget(input.targetWords, groups.length), true), inputCharacters: [...text].length });
+          combined.push({ chapters: selected, text: await this.run(model, text, input, story.outputLanguage, groups.length === 1 ? input.targetWords : chunkTarget(input.targetWords, groups.length), true, recapRevealGuidance(reveals, selected)), inputCharacters: [...text].length });
           progress?.({ phase: groups.length === 1 ? "finalizing" : "combining", completed: index + 1, total: groups.length, level, chapters: selected });
         }
         record.provenance.levels.push({ level, batches: groups.map((group, index) => ({ batch: index + 1, chapters: group.flatMap((item) => item.chapters), inputCharacters: group.reduce((sum, item) => sum + item.inputCharacters, 0) })) });
         segments = combined; level++;
       }
+      verifyRecapReveal(segments[0]!.text, reveals, chapters);
       record = summarySchema.parse({ ...record, ...staleSummaryDerivatives(previous), text: segments[0]!.text, status: "complete", origin: "generated", manuallyEdited: false, error: undefined, updatedAt: new Date().toISOString() }); await atomicWriteJson(summaryPath(this.root, storySlug, id), record); await invalidateSummaryReads(this.root, storySlug);
       progress?.({ phase: "complete", completed: chapters.length, total: chapters.length }); return record;
     } catch (error) {
@@ -103,6 +106,7 @@ export class SummaryService {
 
   async update(story: string, id: string, raw: unknown) {
     const patch = updateSchema.parse(raw); const current = await this.get(story, id); const textChanged = patch.text !== undefined && patch.text !== current.text;
+    if (textChanged && patch.text) verifyRecapReveal(patch.text, await loadIdentityReveals(this.root, story), current.chapters);
     const updated = summarySchema.parse({ ...current, ...(textChanged ? staleSummaryDerivatives(current) : {}), ...patch, origin: textChanged ? "manual" : current.origin, manuallyEdited: current.manuallyEdited || textChanged, updatedAt: new Date().toISOString() });
     await atomicWriteJson(summaryPath(this.root, story, id), updated); await invalidateSummaryReads(this.root, story); return updated;
   }
@@ -125,8 +129,8 @@ export class SummaryService {
     return result;
   }
 
-  private async run(model: StageModelConfig, inputText: string, input: SummaryGenerationInput, outputLanguage: string, targetWords: number, combining = false) {
-    const result = await this.llms.forStage(model).generateText({ model: model.model, instructions: summaryInstructions(input.summaryType, targetWords, outputLanguage, input.focus, input.instructions, combining), input: inputText });
+  private async run(model: StageModelConfig, inputText: string, input: SummaryGenerationInput, outputLanguage: string, targetWords: number, combining = false, revealGuidance = "") {
+    const result = await this.llms.forStage(model).generateText({ model: model.model, instructions: summaryInstructions(input.summaryType, targetWords, outputLanguage, input.focus, input.instructions, combining) + (revealGuidance ? `\n${revealGuidance}` : ""), input: inputText });
     const text = result.text.trim().replace(/^```(?:text|markdown)?\s*\n?|\n?```$/gi, "").trim();
     if (!text) throw new Error("The summary model returned empty text");
     if ([...text].length > 1_000_000) throw new Error("The generated summary exceeds the 1,000,000-character storage limit");

@@ -766,7 +766,8 @@ describe("web UI", () => {
     );
     expect(htmlEmpty).toContain("Scene reel &amp; Visual Canon");
     expect(htmlEmpty).toContain("No scene plan yet");
-    expect(htmlEmpty).toContain("Plan this chapter");
+    expect(htmlEmpty).toContain("Plan scenes");
+    expect(htmlEmpty).toContain("Target scenes per chapter");
   });
 
   describe("Visual Continuity (Milestone 22)", () => {

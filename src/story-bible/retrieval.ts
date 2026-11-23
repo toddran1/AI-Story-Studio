@@ -1,5 +1,6 @@
 import { CanonicalEntity, StoryBible, storyBibleSchema } from "../domain/story-bible.js";
 import { contextBeforeChapter, normalizeEntityName } from "./updater.js";
+import { isGenericCharacterLabel, normalizeAliasSpelling } from "./entity-identity.js";
 
 export type StoryContextOptions = { recentSummaryCount?: number; maxEntities?: number; maxRelationships?: number; maxTimelineEvents?: number; maxCharacters?: number; narrationNamingEntities?: CanonicalEntity[] };
 export function retrieveRelevantContext(
@@ -20,6 +21,7 @@ export function retrieveRelevantContext(
       continue;
     }
     const mentioned = [naming.canonicalName, naming.originalName, ...naming.aliases].some((name) => {
+      if (naming.type === "character" && isGenericCharacterLabel(name)) return false;
       const key = normalizeEntityName(name);
       return key.length >= 2 && normalizedText.includes(key);
     });
@@ -47,6 +49,7 @@ export function retrieveRelevantContext(
     .map((entity) => {
       const names = [entity.canonicalName, entity.originalName, ...entity.aliases].filter(Boolean);
       const mentioned = names.some((name) => {
+        if (entity.type === "character" && isGenericCharacterLabel(name)) return false;
         const key = normalizeEntityName(name);
         return key.length >= 2 && normalizedText.includes(key);
       });
@@ -81,7 +84,9 @@ export function retrieveRelevantContext(
   const selectedEntities = prior.canonicalEntities.filter((item) => ids.has(item.id)).slice(0, maxEntities);
   const selectedIds = new Set(selectedEntities.map((item) => item.id));
   const names = new Set(
-    selectedEntities.flatMap((item) => [item.canonicalName, item.originalName, ...item.aliases].map(normalizeEntityName)),
+    selectedEntities.flatMap((item) => [item.canonicalName, item.originalName, ...item.aliases]
+      .filter((name) => item.type !== "character" || !isGenericCharacterLabel(name))
+      .map(normalizeEntityName)),
   );
 
   const result = structuredClone(prior);
@@ -111,6 +116,23 @@ export function retrieveRelevantContext(
     .sort((a, b) => b.chapter - a.chapter)
     .slice(0, options.maxTimelineEvents ?? 120)
     .sort((a, b) => a.chapter - b.chapter);
+
+  // Keep a small, cited state snapshot even when the context budget later
+  // removes older timeline events. Never infer facts from future chapters.
+  result.chapterState = selectedEntities.slice(0, 20).map((entity) => {
+    const events = prior.entityTimeline.filter((event) => event.entityId === entity.id).sort((a, b) => b.chapter - a.chapter);
+    const statusEvent = events.find((event) => event.type === "death" || event.type === "resurrection" || event.type === "status_change");
+    const locationEvent = events.find((event) => event.type === "location");
+    const recentChange = events[0];
+    const evidenceChapters = [...new Set([statusEvent?.chapter, locationEvent?.chapter, recentChange?.chapter].filter((value): value is number => value !== undefined))];
+    return {
+      entityId: entity.id, name: entity.canonicalName,
+      status: statusEvent?.type === "death" ? "recorded dead" : statusEvent?.type === "resurrection" ? "recorded resurrected" : statusEvent?.status ?? (entity.lastKnownAppearance < chapter ? entity.status : undefined),
+      location: locationEvent?.summary.slice(0, 180), recentChange: recentChange?.summary.slice(0, 180), evidenceChapters,
+    };
+  });
+  const mentionedIds = new Set(scored.filter((item) => item.score === 1000).map((item) => item.entity.id));
+  result.historicalRecall = retrieveHistoricalRecall(prior, bible.chapterSummaries, chapterText, chapter, selectedIds, mentionedIds);
 
   // Legacy / category filtering
   for (const key of [
@@ -172,6 +194,9 @@ export function retrieveRelevantContext(
     result.minorReferences!.pop();
   }
 
+  // Long-range recall is useful, but established names take priority.
+  while (length() > maxCharacters && result.historicalRecall.length) result.historicalRecall.pop();
+
   // 4. Remove translation terms
   while (length() > maxCharacters && result.translationTerms.length) {
     result.translationTerms.pop();
@@ -220,7 +245,7 @@ export function retrieveRelevantContext(
     }
     entity.aliasNarrationRules = (entity.aliasNarrationRules ?? [])
       .filter((rule) =>
-        (entity.aliases ?? []).some((alias) => normalizeEntityName(alias) === normalizeEntityName(rule.alias)),
+        (entity.aliases ?? []).some((alias) => normalizeAliasSpelling(alias) === normalizeAliasSpelling(rule.alias)),
       )
       .slice(0, 12)
       .map((rule) => ({
@@ -244,6 +269,10 @@ export function retrieveRelevantContext(
       (item) => !item.parentEntityId || item.parentEntityId !== removed.id,
     );
   }
+  const retainedIds = new Set(result.canonicalEntities.map((entity) => entity.id));
+  result.chapterState = result.chapterState.filter((item) => retainedIds.has(item.entityId));
+
+  while (length() > maxCharacters && result.chapterState.length) result.chapterState.pop();
 
   // 9. Final fallback cleanup
   if (length() > maxCharacters) {
@@ -252,6 +281,7 @@ export function retrieveRelevantContext(
     result.translationTerms = [];
     result.minorReferences = [];
     result.chapterSummaries = {};
+    result.historicalRecall = [];
   }
 
   // 10. Final schema validation
@@ -262,4 +292,31 @@ export function retrieveRelevantContext(
   }
 
   return parsed;
+}
+
+const recallStopwords = new Set(["about", "after", "again", "before", "chapter", "could", "from", "have", "into", "that", "their", "there", "these", "this", "those", "with", "would"]);
+function recallTokens(value: string): Set<string> {
+  return new Set((value.toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter((word) => !recallStopwords.has(word)).slice(0, 600));
+}
+
+function retrieveHistoricalRecall(prior: StoryBible, summaries: StoryBible["chapterSummaries"], text: string, chapter: number, selectedIds: Set<string>, mentionedIds: Set<string>): NonNullable<StoryBible["historicalRecall"]> {
+  const query = recallTokens(text);
+  if (!query.size && !mentionedIds.size) return [];
+  const score = (candidate: string) => [...recallTokens(candidate)].reduce((total, word) => total + Number(query.has(word)), 0);
+  const candidates: Array<{ score: number; item: NonNullable<StoryBible["historicalRecall"]>[number] }> = [];
+  for (const event of prior.entityTimeline) {
+    if (event.chapter >= chapter - 5) continue;
+    const matches = score(event.summary);
+    const meaningful = ["revelation", "relationship_change", "ability_gained", "ability_lost", "death", "resurrection", "rank_change", "status_change"].includes(event.type);
+    if (matches < 2 && !(matches && selectedIds.has(event.entityId)) && !(meaningful && mentionedIds.has(event.entityId))) continue;
+    candidates.push({ score: matches * 10 + Number(selectedIds.has(event.entityId)) + (meaningful && mentionedIds.has(event.entityId) ? 2 : 0), item: { chapter: event.chapter, kind: "event", text: event.summary.slice(0, 240), entityId: event.entityId } });
+  }
+  for (const [number, summary] of Object.entries(summaries)) {
+    const sourceChapter = Number(number);
+    if (!Number.isSafeInteger(sourceChapter) || sourceChapter < 1 || sourceChapter >= chapter - 5) continue;
+    const matches = score(summary);
+    if (matches < 2) continue;
+    candidates.push({ score: matches * 10, item: { chapter: sourceChapter, kind: "summary", text: summary.slice(0, 240) } });
+  }
+  return candidates.sort((a, b) => b.score - a.score || b.item.chapter - a.item.chapter).slice(0, 6).map(({ item }) => item);
 }

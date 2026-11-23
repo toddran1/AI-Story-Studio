@@ -154,7 +154,7 @@ describe("QA authorized narration naming", () => {
   });
 
   it("records the bumped prompt version", () => {
-    expect(QA_PROMPT_VERSION).toBe("16-identity-scoped-names");
+    expect(QA_PROMPT_VERSION).toBe("17-text-counts");
   });
 
   it("documents the output contract, severity rubric, and repair-routing phrasing", () => {

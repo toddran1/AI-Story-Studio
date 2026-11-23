@@ -19,11 +19,12 @@ import { MockLLM } from "./helpers.js";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { applyCanonicalOverlay, canonicalOverlaySchema, updateCanonicalEntity } from "../src/story-bible/canonical.js";
+import { applyCanonicalOverlay, canonicalOverlaySchema, mergeCanonicalEntities, updateCanonicalEntity } from "../src/story-bible/canonical.js";
 import { readJsonIfExists } from "../src/storage/story-files.js";
 import { atomicWriteJson } from "../src/storage/atomic-write.js";
 import { storyPaths } from "../src/storage/paths.js";
 import { analyzeStoryBible } from "../src/story-bible/granularity.js";
+import { retrieveRelevantContext } from "../src/story-bible/retrieval.js";
 
 const update = (chapter: number, names: string[], extra: Record<string, unknown> = {}) => storyBibleUpdateSchema.parse({
   chapterSummary: `Chapter ${chapter}`,
@@ -42,6 +43,36 @@ function established() {
 }
 
 describe("Story Bible narration rendering identity", () => {
+  it("does not use shared role and kinship labels as global character identities", () => {
+    const bible = mergeStoryBible(emptyStoryBible(), update(1, ["Nong Guanghe", "Sun Zhenzhou"]), 1);
+    const nong = bible.canonicalEntities.find((entity) => entity.canonicalName === "Nong Guanghe")!;
+    nong.aliases = ["Family Head", "Old Family Head", "Grandpa", "Nong Family Head"];
+    const sun = bible.canonicalEntities.find((entity) => entity.canonicalName === "Sun Zhenzhou")!;
+    sun.aliases = ["Family Head", "Grandpa"];
+    const index = new EntityIdentityIndex([nong, sun]);
+    for (const label of ["Family Head", "Old Family Head", "Grandpa", "kid", "Little Girl"]) {
+      expect(index.resolve([label], { expectedType: "character" }).status).toBe("none");
+    }
+    expect(index.resolve(["Nong Family Head"], { expectedType: "character" })).toMatchObject({ status: "matched", entity: { id: nong.id } });
+    expect(new EntityIdentityIndex([nong]).resolve(["Family Head"], { expectedType: "character" }).status).toBe("none");
+
+    const recent = mergeStoryBible(bible, update(95, ["Asher"]), 95);
+    const generic = retrieveRelevantContext(recent, "The old family head spoke to the little girl.", 100);
+    expect(generic.canonicalEntities.map((entity) => entity.canonicalName)).toEqual(["Asher"]);
+    const specific = retrieveRelevantContext(recent, "Nong Family Head entered.", 100);
+    expect(specific.canonicalEntities.some((entity) => entity.id === nong.id)).toBe(true);
+  });
+
+  it("does not add newly extracted generic labels to character aliases", () => {
+    const first = mergeStoryBible(emptyStoryBible(), update(1, ["Nong Guanghe"]), 1);
+    const next = mergeStoryBible(first, update(2, [], { characters: [{ canonicalEnglishName: "Nong Guanghe", originalName: "", aliases: ["Family Head", "Nong Family Head"], firstSeenChapter: 2, lastSeenChapter: 2 }] }), 2);
+    const nong = next.canonicalEntities.find((entity) => entity.canonicalName === "Nong Guanghe")!;
+    expect(nong.aliases).toContain("Nong Family Head");
+    expect(nong.aliases).not.toContain("Family Head");
+    const descriptor = mergeStoryBible(next, update(3, ["Family Head"]), 3);
+    expect(descriptor.canonicalEntities.some((entity) => entity.canonicalName === "Family Head")).toBe(false);
+    expect(descriptor.minorReferences.some((ref) => ref.name === "Family Head")).toBe(true);
+  });
   it("indexes only effective manual names and type, matching the applied overlay", async () => {
     const bible = established();
     const entity = bible.canonicalEntities[0]!;
@@ -60,6 +91,40 @@ describe("Story Bible narration rendering identity", () => {
     const view = effectiveEntityIdentity(entity, override);
     for (const field of ["type", "canonicalName", "aliases", "preferredNarrationName", "localizedNaming", "aliasNarrationRules"] as const) expect(view[field]).toEqual(applied[field]);
     expect(buildEffectiveIdentityIndex(bible.canonicalEntities, { suppressions: [{ entityId: entity.id }] }).resolve(["Lucine Luo"]).status).toBe("none");
+  });
+
+  it("round-trips separate narration rules for spaced and joined alias spellings", async () => {
+    const root = await mkdtemp(join(tmpdir(), "identity-alias-spellings-"));
+    const bible = mergeStoryBible(emptyStoryBible(), update(1, ["Longxia"]), 1);
+    const entity = bible.canonicalEntities[0]!;
+    const aliases = ["Dragon Xia", "Dragonxia"];
+    const aliasNarrationRules = [
+      { alias: "Dragon Xia", behavior: "use_preferred" },
+      { alias: "Dragonxia", behavior: "no_override" },
+    ];
+    await updateCanonicalEntity(root, "demo-story", bible, entity.id, {
+      aliases, preferredNarrationName: "Longxia", aliasNarrationRules,
+    });
+    const reopened = (await applyCanonicalOverlay(root, "demo-story", bible)).bible;
+    expect(reopened.canonicalEntities[0]).toMatchObject({ aliases, aliasNarrationRules });
+    const context = retrieveRelevantContext(reopened, "Dragon Xia and Dragonxia appeared.", 2);
+    expect(context.canonicalEntities[0]).toMatchObject({ aliases, aliasNarrationRules });
+  });
+
+  it("restores a saved narration rule for an alias supplied by a merge", async () => {
+    const root = await mkdtemp(join(tmpdir(), "identity-merged-alias-"));
+    const slug = "demo-story";
+    const bible = mergeStoryBible(emptyStoryBible(), update(1, ["Great Xia Kingdom", "Great Xia Dynasty"]), 1);
+    const target = bible.canonicalEntities.find((entity) => entity.canonicalName === "Great Xia Kingdom")!;
+    const source = bible.canonicalEntities.find((entity) => entity.canonicalName === "Great Xia Dynasty")!;
+    await mergeCanonicalEntities(root, slug, bible, target.id, [source.id], "Manual identity merge");
+    const aliasNarrationRules = [{ alias: "Great Xia Dynasty", behavior: "use_preferred" }];
+    await updateCanonicalEntity(root, slug, bible, target.id, {
+      preferredNarrationName: "Great Zion Dynasty", aliasNarrationRules,
+    });
+    const reopened = (await applyCanonicalOverlay(root, slug, bible)).bible;
+    expect(reopened.canonicalEntities.find((entity) => entity.id === target.id))
+      .toMatchObject({ aliases: ["Great Xia Dynasty"], aliasNarrationRules });
   });
 
   it("keeps relationship and timeline names reference-only", () => {

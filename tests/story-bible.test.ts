@@ -5,7 +5,7 @@ import { contextBeforeChapter, mergeStoryBible, normalizeStoryBibleUpdate } from
 
 describe("Story Bible extraction prompt", () => {
   it("covers every schema bucket, relationships, translation terms, and narration-input caveats", () => {
-    expect(STORY_BIBLE_PROMPT_VERSION).toBe("9-conditional-visual-identity");
+    expect(STORY_BIBLE_PROMPT_VERSION).toBe("10-identity-reveal-evidence");
     expect(storyBibleInstructions).toContain("visualObservations");
     expect(storyBibleInstructions).toContain("Death alone never establishes a skeletal or undead form");
     for (const bucket of ["characters", "locations", "factions", "abilities", "items", "classes", "ranks", "creatures", "systemTerms"]) expect(storyBibleInstructions).toContain(bucket);
@@ -47,6 +47,26 @@ describe("Story Bible", () => {
     expect(merged.characters[0]?.canonicalEnglishName).toBe("Su Ming");
     expect(merged.characters[0]?.aliases).toContain("Su Min");
     expect(merged.translationTerms[0]?.canonicalEnglish).toBe("Bone Prison");
+  });
+
+  it("keeps the established glossary note while chapter updates retain later observations", () => {
+    const term = (chapter: number, notes: string) => ({ original: "江城市", canonicalEnglish: "Jiangcheng City", notes, firstSeenChapter: chapter, lastSeenChapter: chapter });
+    const first = storyBibleUpdateSchema.parse({ translationTerms: [term(1, "a".repeat(9_973))], chapterSummary: "One" });
+    const second = storyBibleUpdateSchema.parse({ translationTerms: [term(2, "b".repeat(100))], chapterSummary: "Two" });
+    const merged = mergeStoryBible(mergeStoryBible(emptyStoryBible(), first, 1), second, 2);
+    expect(merged.translationTerms[0]?.notes).toBe("a".repeat(9_973));
+    expect(second.translationTerms[0]?.notes).toBe("b".repeat(100));
+    expect(merged.translationTerms[0]?.canonicalEnglish).toBe("Jiangcheng City");
+    expect(merged.translationTerms[0]?.lastSeenChapter).toBe(2);
+  });
+
+  it("uses the first nonempty naming note without accumulating later notes", () => {
+    const term = (chapter: number, notes: string) => ({ original: "甲", canonicalEnglish: "A", notes, firstSeenChapter: chapter, lastSeenChapter: chapter });
+    let bible = emptyStoryBible();
+    for (const [chapter, notes] of [[1, ""], [2, "Use A for this term."], [3, "Another observation."]] as const) {
+      bible = mergeStoryBible(bible, storyBibleUpdateSchema.parse({ translationTerms: [term(chapter, notes)], chapterSummary: String(chapter) }), chapter);
+    }
+    expect(bible.translationTerms[0]?.notes).toBe("Use A for this term.");
   });
 
   it("bounds historical summaries while retaining canonical entities", () => {

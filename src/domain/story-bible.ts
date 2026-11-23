@@ -185,6 +185,9 @@ export const storyBibleSchema = storyBibleUpdateSchema.extend({
   version: z.number().int().nonnegative().default(0), chapterSummaries: z.record(z.string(), z.string()).default({}), canonicalEntities: z.array(canonicalEntitySchema).default([]),
   canonicalRelationships: z.array(canonicalRelationshipSchema).default([]), entityTimeline: z.array(timelineEventSchema).default([]), merges: z.array(mergeRecordSchema).default([]), rejectedMergePairs: z.array(z.array(canonicalEntitySchema.shape.id).length(2)).default([]),
   minorReferences: z.array(minorEntityReferenceSchema).default([]), granularityAudits: z.array(granularityAuditSchema).default([]),
+  identityRevealGuidance: z.string().optional(),
+  chapterState: z.array(z.object({ entityId: canonicalEntitySchema.shape.id, name: z.string(), status: z.string().optional(), location: z.string().optional(), recentChange: z.string().optional(), evidenceChapters: z.array(z.number().int().positive()) })).optional(),
+  historicalRecall: z.array(z.object({ chapter: z.number().int().positive(), kind: z.enum(["event", "summary"]), text: z.string(), entityId: canonicalEntitySchema.shape.id.optional() })).optional(),
 }).omit({ chapterSummary: true, timelineEvents: true, visualObservations: true });
 
 export type StoryBibleUpdate = z.infer<typeof storyBibleUpdateSchema>;

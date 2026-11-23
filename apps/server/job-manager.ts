@@ -13,7 +13,7 @@ import { failedResultDiagnostics, saveJobError } from "./job-error-history.js";
 
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "paused" | "cancelled";
 export type Job = { id: string; type: "audioRegeneration" | "visualWorkflow" | "batch" | "stageExecution" | "preview" | "voicePreview" | "metadataTranslation" | "entityLocalizationSuggestions" | "sourceNameScan" | "pronunciation" | "qaRepair" | "qaRecheck" | "summary" | "audio" | "audiobook" | "chapterMusicExport" | "summaryMusicExport" | "alignment" | "subtitles" | "video" | "videoExport" | "scenes" | "artwork" | "production" | "ttsQualityVerify" | "ttsSegmentRegenerate"; story: string; status: JobStatus; createdAt: string; updatedAt: string; scope?: OperationScope; cancelRequested?: boolean; pauseRequested?: boolean; resumedBy?: string; payload?: unknown; progress?: unknown; result?: unknown; error?: string; diagnostic?: ErrorDiagnostic };
-type JobControl = { update(progress: unknown): void; setPause(handler: () => void): void; reserve?(scope: OperationScope): Promise<void> };
+export type JobControl = { update(progress: unknown): void; setPause(handler: () => void): void; reserve?(scope: OperationScope): Promise<void> };
 
 export class JobConflictError extends Error {}
 
@@ -25,6 +25,7 @@ export class JobManager {
   private readonly reservations = new Map<string, { story: string; scope: OperationScope }>();
   private readonly pendingVisualPauses = new Set<string>();
   private readonly pauseHandlers = new Map<string, () => void>();
+  private readonly restarting = new Set<string>();
   private readonly durablePaths = new Map<string, string>();
   private readonly durableWrites = new Map<string, Promise<void>>();
   private errorHistoryRoot?: string;
@@ -39,7 +40,7 @@ export class JobManager {
   /** Persist non-chapter jobs without putting story content into the production
    * queue. Interrupted work is paused on startup, never silently replayed/paid. */
   async restoreDurable(directory: string) {
-    const schema = z.object({ id: z.string().uuid(), type: z.enum(["summary", "visualWorkflow"]), story: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), status: z.enum(["queued", "running", "completed", "failed", "paused", "cancelled"]), createdAt: z.string().datetime(), updatedAt: z.string().datetime(), cancelRequested: z.boolean().optional(), pauseRequested: z.boolean().optional(), payload: z.unknown().optional(), progress: z.unknown().optional(), result: z.unknown().optional(), error: z.string().optional() });
+    const schema = z.object({ id: z.string().uuid(), type: z.enum(["summary", "visualWorkflow", "stageExecution"]), story: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), status: z.enum(["queued", "running", "completed", "failed", "paused", "cancelled"]), createdAt: z.string().datetime(), updatedAt: z.string().datetime(), cancelRequested: z.boolean().optional(), pauseRequested: z.boolean().optional(), resumedBy: z.string().uuid().optional(), payload: z.unknown().optional(), progress: z.unknown().optional(), result: z.unknown().optional(), error: z.string().optional() });
     for (const name of await readdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; })) {
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
       const path = join(directory, name), parsed = schema.safeParse(await readJsonIfExists(path).catch((error) => { logger.warn({ error, path }, "Ignoring unreadable durable job record"); return undefined; }));
@@ -53,9 +54,9 @@ export class JobManager {
     await this.flushDurable();
   }
 
-  async createDurable(directory: string, story: string, runner: (control: JobControl) => Promise<unknown>, payload?: unknown, type: "summary" | "visualWorkflow" = "summary") {
+  async createDurable(directory: string, story: string, runner: (control: JobControl) => Promise<unknown>, payload?: unknown, type: "summary" | "visualWorkflow" | "stageExecution" = "summary", scope = jobOperationScope(type, payload)) {
     this.prune();
-    const scope = jobOperationScope(type, payload); this.assertAvailable(story, scope);
+    this.assertAvailable(story, scope);
     const now = new Date().toISOString(), job: Job = { id: randomUUID(), type, story, status: "queued", createdAt: now, updatedAt: now, payload, scope };
     const path = join(directory, `${job.id}.json`);
     // Reserve the story before awaiting IO, preventing concurrent submission races.
@@ -73,16 +74,20 @@ export class JobManager {
     queueMicrotask(() => this.run(job, runner)); return structuredClone(job);
   }
 
-  retry(id: string, start: (job: Job) => Job): Job {
+  async retry(id: string, start: (job: Job) => Job | Promise<Job>): Promise<Job> {
     const job = this.jobs.get(id);
     if (!job) throw new Error(`Job '${id}' was not found`);
     if (job.resumedBy) throw new JobConflictError("This paused job has already been resumed. Use its continuation in Activity.");
     if (job.status !== "paused" && job.status !== "failed") throw new JobConflictError("Only paused or failed jobs can be retried.");
-    // Start and consume the checkpoint synchronously. A rejected reservation
-    // leaves the paused job available for another attempt.
-    const next = start(structuredClone(job));
-    if (job.status === "paused") this.set(job, { resumedBy: next.id });
-    return next;
+    if (this.restarting.has(id)) throw new JobConflictError("This job is already being retried.");
+    this.restarting.add(id);
+    try {
+      const next = await start(structuredClone(job));
+      if (job.status === "paused") this.set(job, { resumedBy: next.id });
+      return next;
+    } finally {
+      this.restarting.delete(id);
+    }
   }
 
   get(id: string): Job | undefined { const job = this.jobs.get(id); return job ? structuredClone(job) : undefined; }

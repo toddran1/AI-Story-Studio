@@ -10,6 +10,7 @@ import { applyCanonicalOverlay, backfillCanonicalSnapshots, findDuplicateSuggest
 import { analyzeAndPersistContinuity, detectContinuityFindings, resolveContinuityFinding } from "../src/story-bible/continuity.js";
 import { retrieveRelevantContext } from "../src/story-bible/retrieval.js";
 import { mergeStoryBible } from "../src/story-bible/updater.js";
+import { buildSceneCanonPacket } from "../src/scenes/canon-packet.js";
 
 const named = (name: string, chapter: number, extra: Record<string, unknown> = {}) => ({ canonicalEnglishName: name, originalName: "", description: `${name} at Chapter ${chapter}`, firstSeenChapter: chapter, lastSeenChapter: chapter, ...extra });
 const update = (chapter: number, value: Record<string, unknown> = {}) => storyBibleUpdateSchema.parse({ chapterSummary: `Chapter ${chapter}`, ...value });
@@ -54,6 +55,29 @@ describe("advanced Story Bible continuity", () => {
     expect(later.bible.canonicalEntities.find((entity) => entity.id === target!.id)!.aliases).toEqual(["Snow Maiden"]);
     const undone = await undoCanonicalMerge(root, "demo-story", base, later.merge.id);
     expect(undone.bible.canonicalEntities.find((entity) => entity.id === target!.id)!.aliases).toEqual([]);
+  });
+
+  it("keeps an explicit no-override alias choice over a merged source custom rule", async () => {
+    const root = await mkdtemp(join(tmpdir(), "canonical-alias-no-override-"));
+    const base = mergeStoryBible(emptyStoryBible(), update(1, { characters: [
+      named("Nong Guanghe", 1, { aliases: ["Family Head"] }),
+      named("Old Patriarch Nong", 1),
+    ] }), 1);
+    const [target, source] = base.canonicalEntities;
+    target!.aliases = ["Family Head"];
+    source!.aliases = ["Family Head"];
+    source!.aliasNarrationRules = [{ alias: "Family Head", behavior: "custom", replacement: "Family O.G." }];
+    const merged = await mergeCanonicalEntities(root, "demo-story", base, target!.id, [source!.id], "Same person");
+    const edited = await updateCanonicalEntity(root, "demo-story", merged.bible, target!.id, {
+      aliasNarrationRules: [{ alias: "Family Head", behavior: "no_override" }],
+    });
+    expect(edited.bible.canonicalEntities.find((item) => item.id === target!.id)!.aliasNarrationRules).toEqual([
+      { alias: "Family Head", behavior: "no_override" },
+    ]);
+    const reloaded = await applyCanonicalOverlay(root, "demo-story", base);
+    expect(reloaded.bible.canonicalEntities.find((item) => item.id === target!.id)!.aliasNarrationRules).toEqual([
+      { alias: "Family Head", behavior: "no_override" },
+    ]);
   });
 
   it("keeps a protected canonical record visible when a partial rebuild omits its automatic entity", async () => {
@@ -206,9 +230,65 @@ describe("advanced Story Bible continuity", () => {
     expect(findDuplicateSuggestions(bible.canonicalEntities).some((item) => item.entities.some((entity) => entity.name === "Doctor Su"))).toBe(true);
   });
 
+  it("reports one reviewable post-death finding per death episode", () => {
+    let bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1)], timelineEvents: [{ entity: "Elder Han", type: "death", summary: "Elder Han dies", chapter: 1 }] }), 1);
+    for (const chapter of [2, 3, 4]) bible = mergeStoryBible(bible, update(chapter, { characters: [named("Elder Han", chapter)] }), chapter);
+    const findings = detectContinuityFindings(bible).filter((item) => item.type === "status_conflict");
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ severity: "warning", chapters: [1, 2] });
+  });
+
+  it("adds a cited current-state brief without using future facts", () => {
+    let bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1)], timelineEvents: [{ entity: "Elder Han", type: "location", summary: "At the eastern gate", chapter: 1 }] }), 1);
+    bible = mergeStoryBible(bible, update(2, { timelineEvents: [{ entity: "Elder Han", type: "death", summary: "Elder Han dies", chapter: 2 }] }), 2);
+    const earlier = retrieveRelevantContext(bible, "Elder Han", 2);
+    expect(earlier.chapterState?.[0]).toMatchObject({ location: "At the eastern gate", evidenceChapters: [1] });
+    expect(earlier.chapterState?.[0]?.status).not.toBe("recorded dead");
+    const later = retrieveRelevantContext(bible, "Elder Han", 3);
+    expect(later.chapterState?.[0]).toMatchObject({ status: "recorded dead", location: "At the eastern gate", evidenceChapters: [2, 1] });
+  });
+
+  it("recalls a relevant old event after it leaves the recent-summary window", () => {
+    let bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1)], timelineEvents: [{ entity: "Elder Han", type: "revelation", summary: "Elder Han hid the silver compass in the old tower", chapter: 1 }] }), 1);
+    for (let chapter = 2; chapter <= 8; chapter++) bible = mergeStoryBible(bible, update(chapter, { chapterSummary: `Routine travel ${chapter}` }), chapter);
+    const context = retrieveRelevantContext(bible, "The silver compass was found near the old tower.", 9);
+    expect(context.historicalRecall).toContainEqual(expect.objectContaining({ chapter: 1, kind: "event", text: expect.stringContaining("silver compass") }));
+    expect(context.chapterSummaries["1"]).toBeUndefined();
+  });
+
+  it("recalls a cited old event when the new chapter names the character in Chinese", () => {
+    const bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1, { originalName: "韩长老" })], timelineEvents: [{ entity: "Elder Han", type: "revelation", summary: "Elder Han learned the sealed gate's secret", chapter: 1 }] }), 1);
+    const context = retrieveRelevantContext(bible, "韩长老回来了。", 100);
+    expect(context.historicalRecall).toContainEqual(expect.objectContaining({ chapter: 1, kind: "event", text: expect.stringContaining("sealed gate") }));
+  });
+
+  it("supplies scene planning with beat-specific, dated canon", () => {
+    const bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1), named("Lin Yue", 1)], timelineEvents: [{ entity: "Elder Han", type: "location", summary: "Elder Han entered the old tower", chapter: 1 }] }), 1);
+    const context = retrieveRelevantContext(bible, "Elder Han entered.\n\nLin Yue waited.", 2);
+    const packet = JSON.parse(buildSceneCanonPacket(context, "Elder Han entered.\n\nLin Yue waited.", 1)!);
+    expect(packet).toHaveLength(2);
+    expect(packet[0].entities[0]).toMatchObject({ name: "Elder Han", state: { location: "Elder Han entered the old tower", evidenceChapters: [1] } });
+    expect(packet[1].entities[0].name).toBe("Lin Yue");
+    const longNarration = [...Array.from({ length: 19 }, (_, index) => `Quiet passage ${index}.`), "Elder Han returns."].join("\n\n");
+    const finalBeat = JSON.parse(buildSceneCanonPacket(context, longNarration, 1)!);
+    expect(finalBeat).toContainEqual(expect.objectContaining({ beat: 20 }));
+  });
+
   it("persists dismissals and keeps them after relevant re-analysis", async () => {
     const root = await mkdtemp(join(tmpdir(), "continuity-review-")); let bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1)], timelineEvents: [{ entity: "Elder Han", type: "death", summary: "Dies", status: "dead", chapter: 1 }] }), 1); bible = mergeStoryBible(bible, update(2, { characters: [named("Elder Han", 2)] }), 2);
     const first = await analyzeAndPersistContinuity(root, "demo-story", bible, 2); const finding = first.document.findings[0]!; await resolveContinuityFinding(root, "demo-story", finding.id, "dismissed", "Reported death was a disguise"); const again = await analyzeAndPersistContinuity(root, "demo-story", bible, 2); expect(again.document.findings[0]).toMatchObject({ status: "dismissed", resolutionNote: "Reported death was a disguise" });
+  });
+
+  it("carries a legacy post-death dismissal into the grouped finding", async () => {
+    const root = await mkdtemp(join(tmpdir(), "continuity-legacy-review-"));
+    let bible = mergeStoryBible(emptyStoryBible(), update(1, { characters: [named("Elder Han", 1)], timelineEvents: [{ entity: "Elder Han", type: "death", summary: "Dies", chapter: 1 }] }), 1);
+    bible = mergeStoryBible(bible, update(2, { characters: [named("Elder Han", 2)] }), 2);
+    const first = await analyzeAndPersistContinuity(root, "demo-story", bible, 2);
+    const legacy = { ...first.document, findings: first.document.findings.map((item) => ({ ...item, id: `ctf_${"f".repeat(24)}`, status: "dismissed" as const, resolutionNote: "A flashback" })) };
+    await atomicWriteJson(storyPaths(root, "demo-story", 1).continuityReview, legacy);
+    const next = await analyzeAndPersistContinuity(root, "demo-story", bible, 2);
+    expect(next.document.findings).toHaveLength(1);
+    expect(next.document.findings[0]).toMatchObject({ status: "dismissed", resolutionNote: "A flashback" });
   });
 
   it("paginates and searches large canonical indexes by alias or localized name", async () => { const root = await mkdtemp(join(tmpdir(), "bible-page-")); const characters = Array.from({ length: 125 }, (_, index) => named(`Character ${String(index + 1).padStart(3, "0")}`, 1, { aliases: index === 77 ? ["The Archivist"] : [] })); const bible = mergeStoryBible(emptyStoryBible(), update(1, { characters }), 1); bible.canonicalEntities[77]!.localizedNaming = { locale: "en-US", fullName: "Amelia Vale", shortName: "Amelia", usageMode: "ai_contextual" }; await atomicWriteJson(storyPaths(root, "demo-story", 1).bible, bible); const page = await getCanonicalEntitiesPage(root, "demo-story", { page: 2, pageSize: 50, type: "character", sort: "name" }); expect(page).toMatchObject({ page: 2, pages: 3, total: 125 }); expect(page.items).toHaveLength(50); const search = await getCanonicalEntitiesPage(root, "demo-story", { page: 1, pageSize: 10, query: "archivist" }); expect(search.items).toHaveLength(1); expect(search.items[0]?.aliases).toContain("The Archivist"); const localized = await getCanonicalEntitiesPage(root, "demo-story", { page: 1, pageSize: 10, query: "Amelia Vale" }); expect(localized.items[0]?.localizedNaming?.shortName).toBe("Amelia"); });

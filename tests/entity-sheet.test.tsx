@@ -577,6 +577,122 @@ describe("Story Bible entity deep-link integration", () => {
     expect(new URLSearchParams(location.search).has("section")).toBe(false);
   });
 
+  it("preserves a newer alias narration choice when a stale editor saves unrelated fields", async () => {
+    const initial = detail(entities[0]!);
+    initial.entity.aliases = ["Thunderhawk"];
+    initial.entity.aliasNarrationRules = [];
+    let serverEntity = structuredClone(initial.entity);
+    let savedPatch: Record<string, unknown> | undefined;
+    installApi(async () => json({ ...initial, entity: structuredClone(serverEntity) }), (url, init) => {
+      if (url.endsWith("/entities/entity-a") && init?.method === "PUT") {
+        savedPatch = JSON.parse(String(init.body));
+        serverEntity = { ...serverEntity, ...savedPatch };
+        return json({ entity: serverEntity, invalidation: { affectedChapters: [], manualNarrationChapters: [] } });
+      }
+      return undefined;
+    });
+    const page = mount("?entity=entity-a");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    act(() => [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Edit entity")!.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Another edit updates the server while this editor still holds its older snapshot.
+    serverEntity = { ...serverEntity, aliasNarrationRules: [{ alias: "Thunderhawk", behavior: "use_preferred" }] };
+    const notes = page.querySelector<HTMLTextAreaElement>(".canonical-editor textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(notes, "Reviewed note");
+      notes.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Save protected record")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(savedPatch?.notes).toBe("Reviewed note");
+    expect(savedPatch).not.toHaveProperty("aliasNarrationRules");
+    expect(serverEntity.aliasNarrationRules).toEqual([{ alias: "Thunderhawk", behavior: "use_preferred" }]);
+  });
+
+  it("saves an intentional alias narration choice without reverting it to no override", async () => {
+    const initial = detail(entities[0]!);
+    initial.entity.aliases = ["Thunderhawk"];
+    initial.entity.aliasNarrationRules = [];
+    let serverEntity = structuredClone(initial.entity);
+    let savedPatch: Record<string, unknown> | undefined;
+    installApi(async () => json({ ...initial, entity: structuredClone(serverEntity) }), (url, init) => {
+      if (url.endsWith("/entities/entity-a/impact")) {
+        return json({ affectedChapters: [], narrationAffected: 0, qaAffected: 0, ttsAffected: 0, audioAffected: 0, scenePlanningAffected: 0, artworkAffected: 0, videoAffected: 0, manualNarrationChapters: [], visualProfileAffected: false, continuityAffected: 0, warnings: [] });
+      }
+      if (url.endsWith("/entities/entity-a") && init?.method === "PUT") {
+        savedPatch = JSON.parse(String(init.body));
+        serverEntity = { ...serverEntity, ...savedPatch };
+        return json({ entity: serverEntity, invalidation: { affectedChapters: [], manualNarrationChapters: [] } });
+      }
+      return undefined;
+    });
+    const page = mount("?entity=entity-a");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    act(() => [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Edit entity")!.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const behavior = page.querySelector<HTMLSelectElement>('select[aria-label="Narration behavior for alias 1"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(behavior, "use_preferred");
+      behavior.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Save protected record")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Apply change")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(savedPatch?.aliasNarrationRules).toEqual([{ alias: "Thunderhawk", behavior: "use_preferred" }]);
+    expect(serverEntity.aliasNarrationRules).toEqual([{ alias: "Thunderhawk", behavior: "use_preferred" }]);
+  });
+
+  it("submits an explicit no-override choice when clearing a custom alias rule", async () => {
+    const initial = detail(entities[0]!);
+    initial.entity.aliases = ["Family Head"];
+    initial.entity.aliasNarrationRules = [{ alias: "Family Head", behavior: "custom", replacement: "Family O.G." }];
+    let serverEntity = structuredClone(initial.entity);
+    let savedPatch: Record<string, unknown> | undefined;
+    installApi(async () => json({ ...initial, entity: structuredClone(serverEntity) }), (url, init) => {
+      if (url.endsWith("/entities/entity-a/impact")) {
+        return json({ affectedChapters: [], narrationAffected: 0, qaAffected: 0, ttsAffected: 0, audioAffected: 0, scenePlanningAffected: 0, artworkAffected: 0, videoAffected: 0, manualNarrationChapters: [], visualProfileAffected: false, continuityAffected: 0, warnings: [] });
+      }
+      if (url.endsWith("/entities/entity-a") && init?.method === "PUT") {
+        savedPatch = JSON.parse(String(init.body));
+        serverEntity = { ...serverEntity, ...savedPatch };
+        return json({ entity: serverEntity, invalidation: { affectedChapters: [], manualNarrationChapters: [] } });
+      }
+      return undefined;
+    });
+    const page = mount("?entity=entity-a");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    act(() => [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Edit entity")!.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const behavior = page.querySelector<HTMLSelectElement>('select[aria-label="Narration behavior for alias 1"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(behavior, "no_override");
+      behavior.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Save protected record")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      [...page.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Apply change")!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(savedPatch?.aliasNarrationRules).toEqual([{ alias: "Family Head", behavior: "no_override" }]);
+    expect(serverEntity.aliasNarrationRules).toEqual([{ alias: "Family Head", behavior: "no_override" }]);
+  });
+
   it("clears the deep link after a successful demote mutation", async () => {
     installApi(undefined, (url, init) => {
       if (url.endsWith("/entities/entity-a/impact")) return json({ affectedChapters: [], narrationAffected: 0, qaAffected: 0, ttsAffected: 0, audioAffected: 0, scenePlanningAffected: 0, artworkAffected: 0, videoAffected: 0, manualNarrationChapters: [], visualProfileAffected: false, continuityAffected: 0, warnings: [] });

@@ -1,3 +1,4 @@
+import { createOpenAiResponse } from "./queued-processing.js";
 import OpenAI from "openai";
 import { openAiTransport } from "./transport.js";
 import { validateModelEffort } from "../effort.js";
@@ -32,14 +33,14 @@ export class OpenAIProvider implements LLMProvider {
     let observedUsage: import("../types.js").LLMUsage | undefined;
     const startedAt = Date.now();
     try {
-      const response = await this.client.responses.create({
+      const response = await createOpenAiResponse(this.client, {
         model: request.model,
         ...(request.effort ? { reasoning: { effort: request.effort as "none" | "low" | "medium" | "high" | "xhigh" | "max" } } : {}),
         instructions: request.instructions,
         input: openAiRequestInput(request),
         store: false,
       });
-      observedUsage = { requestId: response.id, inputTokens: response.usage?.input_tokens, outputTokens: response.usage?.output_tokens, cachedTokens: response.usage?.input_tokens_details?.cached_tokens, reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens, cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens, serviceTier: response.service_tier ?? undefined };
+      observedUsage = { requestId: response.id, inputTokens: response.usage?.input_tokens, outputTokens: response.usage?.output_tokens, cachedTokens: response.usage?.input_tokens_details?.cached_tokens, reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens, cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens, serviceTier: ("processingRate" in response ? response.processingRate : response.service_tier) ?? undefined };
       if (!response.output_text?.trim()) {
         throw new ProviderError("OpenAI returned no output text", {
           provider: "openai",
@@ -56,12 +57,16 @@ export class OpenAIProvider implements LLMProvider {
           cachedTokens: response.usage?.input_tokens_details?.cached_tokens,
           reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens,
           cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens,
-          serviceTier: response.service_tier ?? undefined,
+          serviceTier: ("processingRate" in response ? response.processingRate : response.service_tier) ?? undefined,
           requestId: response.id,
         },
       };
     } catch (error) {
       if (error instanceof ConfigurationError) throw error;
+      if (error instanceof ProviderError) {
+        error.usage = observedUsage ?? error.usage;
+        throw error;
+      }
       const wrapped = toOpenAiProviderError(error, "OpenAI Responses API request failed", request.model, { timeoutMs: this.timeoutMs, elapsedMs: Date.now() - startedAt });
       wrapped.usage = observedUsage;
       throw wrapped;
@@ -75,7 +80,7 @@ export class OpenAIProvider implements LLMProvider {
     const startedAt = Date.now();
     try {
       const format = toOpenAiTextFormat(request.schema, request.schemaName);
-      const response = await this.client.responses.create({
+      const response = await createOpenAiResponse(this.client, {
         model: request.model,
         ...(request.effort ? { reasoning: { effort: request.effort as "none" | "low" | "medium" | "high" | "xhigh" | "max" } } : {}),
         instructions: request.instructions,
@@ -83,7 +88,7 @@ export class OpenAIProvider implements LLMProvider {
         store: false,
         text: { format },
       });
-      observedUsage = { requestId: response.id, inputTokens: response.usage?.input_tokens, outputTokens: response.usage?.output_tokens, cachedTokens: response.usage?.input_tokens_details?.cached_tokens, reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens, cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens, serviceTier: response.service_tier ?? undefined };
+      observedUsage = { requestId: response.id, inputTokens: response.usage?.input_tokens, outputTokens: response.usage?.output_tokens, cachedTokens: response.usage?.input_tokens_details?.cached_tokens, reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens, cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens, serviceTier: ("processingRate" in response ? response.processingRate : response.service_tier) ?? undefined };
       if (!response.output_text?.trim()) {
         throw new ProviderError("OpenAI returned no structured output", {
           provider: "openai",
@@ -125,7 +130,7 @@ export class OpenAIProvider implements LLMProvider {
           cachedTokens: response.usage?.input_tokens_details?.cached_tokens,
           reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens,
           cacheWriteTokens: response.usage?.input_tokens_details?.cache_write_tokens,
-          serviceTier: response.service_tier ?? undefined,
+          serviceTier: ("processingRate" in response ? response.processingRate : response.service_tier) ?? undefined,
           requestId: response.id,
         },
       };

@@ -1,3 +1,4 @@
+import { cutAtIdentityReveals, IdentityRevealError, loadIdentityReveals, recapRevealChapters, scopeIdentityBible, showsHiddenIdentity, verifyRecapReveal, verifySceneReveal, type IdentityReveal } from "../story-bible/identity-reveals.js";
 import { commitRenderedVideo } from "../video/commit.js";
 import { selectedMotionAsset } from "../video/motion-assets.js";
 import { sceneMotionContext } from "../video/scene-motion.js";
@@ -112,6 +113,19 @@ export type SummaryVisualProgress = (event: {
 
 /** Source adapter only. Image generation, prompts, alignment quality, captions,
  * TTS/mastering and video rendering all use the chapter production engines. */
+export async function summaryRevealFrame(root: string, slug: string, summary: StorySummary, links: readonly IdentityReveal[]) {
+  const narration = summary.narration?.text ?? "";
+  const chapter = Math.min(...summary.chapters);
+  const related = recapRevealChapters(links, summary.chapters);
+  if (related.length) verifyRecapReveal(narration, links, summary.chapters);
+  const alignment = summary.alignment;
+  const audioFingerprint = summary.audio?.outputFingerprint;
+  const words = related.length && alignment?.mode === "aligned" && audioFingerprint &&
+    alignment.audioFingerprint === audioFingerprint && alignment.narrationFingerprint === fingerprint(narration) &&
+    await fileFingerprint(summaryMediaPaths(root, slug, summary.id).audio) === audioFingerprint ? alignment.words : undefined;
+  return (scene: Scene) => verifySceneReveal(scene, narration, links, chapter, words, summary.chapters);
+}
+
 export class SummaryVisualService {
   constructor(
     private readonly root: string,
@@ -239,7 +253,21 @@ export class SummaryVisualService {
     const effectiveDirection = resolveSummarySceneArtDirection(context.artDirection, summaryDirection, scene);
     const effectiveScene = effectiveDirection.source === "disabled" ? { ...scene, direction: { ...sceneDirectionSchema.parse(scene.direction ?? {}), useStoryArtDirection: false } } : scene;
     const artDirection = effectiveDirection.preset;
-    const resolved = resolveVisualCanonPrompt({ scene: effectiveScene, story: context.story, bible: context.bible, artDirection, visualProfiles: context.visualProfiles, visualContinuity, frameState, chapter, allowUnprofiledEntityIds });
+    const reveals = await loadIdentityReveals(this.root, slug);
+    const summary = reveals.length ? summarySchema.parse(await readJsonIfExists(summaryPath(this.root, slug, id))) : undefined;
+    const verifyFrame = summary ? await summaryRevealFrame(this.root, slug, summary, reveals) : undefined;
+    const hidden = verifyFrame?.(effectiveScene) ?? [];
+    if (hidden.length) {
+      visualContinuity = undefined;
+      continuityDecision = undefined;
+      frameState = undefined;
+    }
+    const bible = scopeIdentityBible(context.bible, hidden);
+    const visualProfiles = hidden.length
+      ? Object.fromEntries(Object.entries(context.visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
+      : context.visualProfiles;
+    const resolved = resolveVisualCanonPrompt({ scene: effectiveScene, story: context.story, bible, artDirection, visualProfiles, visualContinuity, frameState, chapter, allowUnprofiledEntityIds });
+    verifyFrame?.({ ...effectiveScene, visualPrompt: resolved.prompt });
     const references = await loadApprovedVisualProfileReferences(this.root, context.story, resolved, { maxImages: continuityDecision?.used && resolved.resolvedEntities.filter(e => e.references?.some(r => r.approved)).length < MAX_REFERENCE_IMAGES ? MAX_REFERENCE_IMAGES - 1 : MAX_REFERENCE_IMAGES });
     const continuityReference = { kind: continuityDecision?.kind ?? "none", used: false, reason: continuityDecision?.reason } as { kind: string; used: boolean; reason?: string; sourceSceneId?: string; versionId?: string; versionNumber?: number; imageFingerprint?: string };
     if (continuityDecision?.used && continuityDecision.sourceSceneId && continuityDecision.versionNumber) {
@@ -320,17 +348,20 @@ export class SummaryVisualService {
       }),
     };
   }
-  private videoFingerprint(summary: StorySummary, settings: unknown, motionAssets?: Array<readonly [string, { fingerprint: string; id: string; durationSeconds: number } | undefined]>) { return fingerprint({ selectedMotion: motionAssets?.filter(([,asset]) => asset).map(([id, asset]) => ({ scene: id, fingerprint: asset!.fingerprint, id: asset!.id, durationSeconds: asset!.durationSeconds })), version: "summary-video-v2", audio: summary.audio?.outputFingerprint, scenes: summary.scenePlan?.scenes.filter((scene) => !scene.disabled).map((scene) => ({ id: scene.id, start: scene.startSeconds, end: scene.endSeconds, image: scene.artwork.imageFingerprint, review: scene.artwork.review, videoTreatment: scene.videoTreatment, motionContext: sceneMotionContext(scene) })), settings, alignment: (settings as { subtitleMode?: string }).subtitleMode === "none" ? undefined : summary.alignment?.inputFingerprint, renderer: this.renderer.version }); }
+  private videoFingerprint(summary: StorySummary, settings: unknown, motionAssets?: Array<readonly [string, { fingerprint: string; id: string; durationSeconds: number } | undefined]>, renderScenes = summary.scenePlan?.scenes) { return fingerprint({ selectedMotion: motionAssets?.filter(([,asset]) => asset).map(([id, asset]) => ({ scene: id, fingerprint: asset!.fingerprint, id: asset!.id, durationSeconds: asset!.durationSeconds })), version: "summary-video-v2", audio: summary.audio?.outputFingerprint, scenes: renderScenes?.filter((scene) => !scene.disabled).map((scene) => ({ id: scene.id, start: scene.startSeconds, end: scene.endSeconds, image: scene.artwork.imageFingerprint, review: scene.artwork.review, videoTreatment: scene.videoTreatment, motionContext: sceneMotionContext(scene) })), settings, alignment: (settings as { subtitleMode?: string }).subtitleMode === "none" ? undefined : summary.alignment?.inputFingerprint, renderer: this.renderer.version }); }
   private async sceneArtworkFreshness(slug: string, summary: StorySummary) {
     const paths = this.paths(slug, summary.id);
     const context = await this.context(slug);
     const continuity = await this.sceneContinuity(slug, summary.id, summary.scenePlan?.scenes ?? [], context);
     return new Map(await Promise.all((summary.scenePlan?.scenes ?? []).map(async (scene) => {
       const visual = continuity.get(scene.id);
-      const input = await this.imageInput(slug, summary.id, scene, visual?.text, visual?.decision, summary.artDirectionOverride, Math.min(...summary.chapters), context, undefined, visual?.resolved?.endState);
+      const input = await this.imageInput(slug, summary.id, scene, visual?.text, visual?.decision, summary.artDirectionOverride, Math.min(...summary.chapters), context, undefined, visual?.resolved?.endState).catch(error => {
+        if (error instanceof IdentityRevealError) return undefined;
+        throw error;
+      });
       const actual = await validPngFingerprint(paths.image(scene.id));
       const hasImage = Boolean(actual && scene.artwork.imageFingerprint === actual);
-      const current = hasImage && scene.artwork.status === "complete" && scene.artwork.fingerprint === input.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
+      const current = Boolean(input) && hasImage && scene.artwork.status === "complete" && scene.artwork.fingerprint === input?.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
       return [scene.id, { input, actual, hasImage, current }] as const;
     })));
   }
@@ -347,10 +378,16 @@ export class SummaryVisualService {
     if (summary.video?.status === "current" || summary.video?.status === "stale") {
       let motionAssets: Array<readonly [string, Awaited<ReturnType<typeof selectedMotionAsset>>]> | undefined;
       let motionIntact = true;
-      try { motionAssets = await Promise.all((summary.scenePlan?.scenes ?? []).filter(scene => !scene.disabled).map(async scene => [scene.id, await selectedMotionAsset(this.root, slug, { summaryId: summary.id, sceneId: scene.id }, scene)] as const)); }
+      let renderScenes: Scene[] | undefined;
+      try {
+        const scenes = (summary.scenePlan?.scenes ?? []).filter(scene => !scene.disabled);
+        motionAssets = await Promise.all(scenes.map(async scene => [scene.id, await selectedMotionAsset(this.root, slug, { summaryId: summary.id, sceneId: scene.id }, scene)] as const));
+        const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
+        renderScenes = cutAtIdentityReveals(scenes, scenes.map(scene => verifyFrame({ ...scene, visualPrompt: backingArtworkVersion(scene)?.prompt ?? scene.artwork.prompt ?? scene.visualPrompt })));
+      }
       catch { motionIntact = false; }
       const videoCurrent = motionIntact && summary.audio?.status === "current" && summary.scenes?.status === "current" && intact &&
-        summary.video.inputFingerprint === this.videoFingerprint(summary, settings, motionAssets) && summary.video.outputFingerprint === await fileFingerprint(paths.video);
+        summary.video.inputFingerprint === this.videoFingerprint(summary, settings, motionAssets, renderScenes) && summary.video.outputFingerprint === await fileFingerprint(paths.video);
       summary.video.status = videoCurrent ? "current" : "stale";
     }
     if (persist && (before.artwork !== summary.artwork?.status || before.video !== summary.video?.status)) await this.save(slug, summary);
@@ -516,15 +553,15 @@ export class SummaryVisualService {
     const summary = await this.media.get(slug, id);
     const freshness = await this.sceneArtworkFreshness(slug, summary);
     return Promise.all((summary.scenePlan?.scenes ?? []).map(async (scene) => {
-      const state = freshness.get(scene.id)!; const { input, hasImage, current } = state;
+      const state = freshness.get(scene.id)!; const { hasImage, current } = state;
       const backing = backingArtworkVersion(scene);
       const recordedGrounding = backing?.provenance?.visualCanon;
       const recordedArtDirection = backing?.provenance?.artDirection;
       const groundingRecorded = Array.isArray(recordedGrounding);
-      const visualGrounding = groundingRecorded ? recordedGrounding as typeof input.grounding : [];
+      const visualGrounding = groundingRecorded ? recordedGrounding as Awaited<ReturnType<SummaryVisualService["imageInput"]>>["grounding"] : [];
       return { sceneId: scene.id, status: !hasImage ? "missing" as const : current ? "current" as const : "stale" as const,
         grounding: visualGrounding, groundingRecorded, legacyGroundingUnknown: Boolean(hasImage && !groundingRecorded),
-        artDirection: recordedArtDirection && typeof recordedArtDirection === "object" ? recordedArtDirection as typeof input.artDirectionProvenance : undefined,
+        artDirection: recordedArtDirection && typeof recordedArtDirection === "object" ? recordedArtDirection as Awaited<ReturnType<SummaryVisualService["imageInput"]>>["artDirectionProvenance"] : undefined,
         approvedHistoricalVersion: Boolean(!current && (scene.artwork.review === "approved" || scene.artwork.versions?.some((version) => version.review === "approved"))) };
     }));
   }
@@ -708,6 +745,8 @@ export class SummaryVisualService {
             if (!source) throw new Error("Repair source artwork version was not found");
             const repair = await prepareArtworkRepair(input.story, input.provider, paths.sceneVersionImage(scene.id, source.versionNumber), options.repair, referenceImages, input.resolved.prompt);
             prompt = repair.prompt; referenceImages = repair.references;
+            const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
+            verifyFrame({ ...scene, visualPrompt: prompt });
           }
           const result = await withUsageScope({ story: slug, stage: "artwork" }, () => generateSceneImage(input.provider, input.story, prompt, {
             negativePrompt: input.resolved.negativePrompt || undefined,
@@ -966,9 +1005,12 @@ export class SummaryVisualService {
         throw new Error(`${scene.id} has missing, damaged, or rejected artwork; repair or select a usable image before rendering`);
       }
     }
+    const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
+    const renderScenes = cutAtIdentityReveals(scenes,
+      scenes.map(scene => verifyFrame({ ...scene, visualPrompt: backingArtworkVersion(scene)?.prompt ?? scene.artwork.prompt ?? scene.visualPrompt })));
     const settings = { ...resolveVideoSettings(story.video), ...(subtitleMode ? { subtitleMode } : {}), introDurationSeconds: 0 };
     const motionAssets = new Map(await Promise.all(scenes.map(async scene => [scene.id, await selectedMotionAsset(this.root, slug, { summaryId: id, sceneId: scene.id }, scene)] as const)));
-    const inputFingerprint = this.videoFingerprint(summary, settings, [...motionAssets]);
+    const inputFingerprint = this.videoFingerprint(summary, settings, [...motionAssets], renderScenes);
     if (!force && summary.video?.status === "current" && summary.video.inputFingerprint === inputFingerprint) return summary;
     let subtitles: string | undefined;
     if (settings.subtitleMode !== "none") {
@@ -985,7 +1027,7 @@ export class SummaryVisualService {
     let saved: StorySummary;
     try {
       progress?.({ type: "summary.video.started" });
-      const sceneArtwork = await Promise.all(scenes.map(async (scene) => {
+      const sceneArtwork = await Promise.all(renderScenes.map(async (scene) => {
         const backing = backingArtworkVersion(scene);
         let path = paths.image(scene.id);
         if (backing) {

@@ -1,3 +1,4 @@
+import { queuedOpenAiModes, type QueuedOpenAiMode } from "../llm/openai/queued-processing.js";
 import { z } from "zod";
 import { StageName, stageNameSchema } from "../domain/chapter.js";
 import type { Story } from "../domain/story.js";
@@ -32,6 +33,8 @@ const canonicalStageExecutionInputSchema = z.object({
   force: z.boolean().default(false),
   executionPolicy: z.enum(["standard", "chapter-stage"]).default("standard"),
   continueOnError: z.boolean().default(false),
+  openAiProcessing: z.enum(queuedOpenAiModes).optional(),
+  processingRunId: z.uuid().optional(),
   expectedPlanFingerprint: z.string().length(64).optional(),
   dryRun: z.boolean().default(false),
 }).strict().transform((input) => ({ ...input, chapters: [...new Set(input.chapters)].sort((left, right) => left - right), stages: orderedBatchStages(input.stages) }));
@@ -221,14 +224,14 @@ export async function planStageExecution(options: { root: string; story: string;
   return { executionPolicy: options.executionPolicy ?? "standard", selectedStages, ...(sourceOnlyStoryBible ? { sourceOnlyStoryBible: true } : {}), mode, force, prerequisitesComplete, runStages, reusedStages, missingStages, blockedStages, entries: orderedEntries, artifacts, reason };
 }
 
-export async function planStageExecutionBatch(options: { root: string; story: string; chapters: readonly number[]; selectedStages: readonly BatchStage[]; mode?: StageExecutionMode; force?: boolean; executionPolicy?: StageExecutionPolicy; storyConfig?: Story }): Promise<StageExecutionBatchPlan> {
+export async function planStageExecutionBatch(options: { root: string; story: string; chapters: readonly number[]; selectedStages: readonly BatchStage[]; mode?: StageExecutionMode; force?: boolean; executionPolicy?: StageExecutionPolicy; storyConfig?: Story; openAiProcessing?: QueuedOpenAiMode }): Promise<StageExecutionBatchPlan> {
   const chapters = await Promise.all(options.chapters.map(async (chapter) => ({ chapter, ...await planStageExecution({ ...options, chapter }) })));
   const count = (actions: StageExecutionAction[]) => chapters.flatMap((chapter) => chapter.entries).filter((entry) => actions.includes(entry.action));
   const planned = count(["selected-run", "prerequisite-run"]); const reused = count(["reuse"]); const blocked = count(["blocked"]);
   const stageCounts = (entries: StageExecutionEntry[]) => entries.reduce<Partial<Record<StageExecutionNode, number>>>((result, item) => ({ ...result, [item.stage]: (result[item.stage] ?? 0) + 1 }), {});
   const providerOperations = planned.reduce((totals, item) => { const kind = providerKind(item.stage); if (kind) totals[kind]++; return totals; }, { llm: 0, tts: 0, images: 0 });
   const summary: StageExecutionBatchPlan["summary"] = { chapterCount: chapters.length, selectedStages: orderedBatchStages(options.selectedStages), mode: options.executionPolicy === "chapter-stage" ? "selected" : options.mode ?? "selected", force: options.executionPolicy === "chapter-stage" || (options.force ?? false), operationCount: planned.length, reusedCount: reused.length, blockedOperations: blocked.length, blockedChapters: chapters.filter((chapter) => chapter.blockedStages.length > 0).length, plannedByStage: stageCounts(planned), reusedByStage: stageCounts(reused), blockedByStage: stageCounts(blocked), addedPrerequisites: allStageOrder.filter((stage) => planned.some((entry) => entry.stage === stage && entry.action === "prerequisite-run")), providerOperations };
-  const planFingerprint = fingerprint({ chapters: chapters.map((chapter) => ({ chapter: chapter.chapter, entries: chapter.entries, sourceOnlyStoryBible: chapter.sourceOnlyStoryBible })), summary });
+  const planFingerprint = fingerprint({ chapters: chapters.map((chapter) => ({ chapter: chapter.chapter, entries: chapter.entries, sourceOnlyStoryBible: chapter.sourceOnlyStoryBible })), summary, openAiProcessing: options.openAiProcessing === "standard" ? undefined : options.openAiProcessing });
   return { chapters, summary, fingerprint: planFingerprint };
 }
 

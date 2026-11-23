@@ -1,3 +1,4 @@
+import { IdentityRevealPanel } from "./IdentityRevealPanel";
 import { watchJob } from "./job-watch.js";
 import { ActivityDock, useActivityJobs, activityJobForChapter, useActivityRefresh } from "./ActivityDock.js";
 import { ModelFields, effortLabel } from "./ModelFields.js";
@@ -1579,7 +1580,7 @@ export function BiblePage({ slug, navigate, locationSearch }: { slug: string; na
     }
   }, [slug, tab, type, query, debouncedQuery, sort, readiness, page, requestedEntityId, managementEntityId, locationKey, syncedLocationKey]);
   const persistEdit = async (payload: any) => { const response = await put<any>(`/stories/${slug}/story-bible/entities/${editing.id}`, payload); const affected = response.invalidation?.affectedChapters?.length ?? 0; const manual = response.invalidation?.manualNarrationChapters?.length ?? 0; setNotice(affected ? `${affected} chapter${affected === 1 ? "" : "s"} marked affected.${manual ? ` ${manual} manual narration edit${manual === 1 ? " was" : "s were"} preserved for review.` : ""}` : "Protected record saved."); if (response.visualProfileReviewRequired) setNotice("Entity type saved. Existing Visual Profile was preserved; review it before regenerating visual canon."); setEditing(undefined); closeEntitySheet(editing.id); await load(); };
-  const save = async () => { try { setError(""); const aliases = editing.aliasDrafts.map((item: any) => item.alias.trim()).filter(Boolean); const aliasNarrationRules = editing.aliasDrafts.filter((item: any) => item.alias.trim()).map((item: any) => ({ alias: item.alias.trim(), behavior: item.behavior, ...(item.behavior === "custom" ? { replacement: item.replacement.trim() } : {}) })); const payload = { canonicalName: editing.canonicalName, type: editing.type, aliases, canonicalNameLocked: editing.canonicalNameLocked, preferredNarrationName: editing.preferredNarrationName.trim() || null, aliasNarrationRules, pronunciation: editing.pronunciation ?? null, notes: editing.notes, status: editing.status }; const base = detail?.entity; if (base && canonicalEntityPatchImpact(base, payload).impactful) { await requestImpact(editing.id, { action: "update", patch: payload }, { title: `Edit ${base.canonicalName}`, diff: canonicalEntityDiff(base, payload), apply: () => persistEdit(payload) }); return; } await persistEdit(payload); } catch (value) { setError(message(value)); } };
+  const save = async () => { try { setError(""); const aliases = editing.aliasDrafts.map((item: any) => item.alias.trim()).filter(Boolean); const aliasNarrationRules = editing.aliasDrafts.filter((item: any) => item.alias.trim()).map((item: any) => ({ alias: item.alias.trim(), behavior: item.behavior, ...(item.behavior === "custom" ? { replacement: item.replacement.trim() } : {}) })); const base = detail?.entity; const payload = { canonicalName: editing.canonicalName, type: editing.type, ...(base && sameJson(aliases, base.aliases) ? {} : { aliases }), canonicalNameLocked: editing.canonicalNameLocked, preferredNarrationName: editing.preferredNarrationName.trim() || null, ...(base && sameJson(normalizeAliasNarrationRules(aliasNarrationRules), normalizeAliasNarrationRules(base.aliasNarrationRules ?? [])) ? {} : { aliasNarrationRules }), pronunciation: editing.pronunciation ?? null, notes: editing.notes, status: editing.status }; if (base && canonicalEntityPatchImpact(base, payload).impactful) { await requestImpact(editing.id, { action: "update", patch: payload }, { title: `Edit ${base.canonicalName}`, diff: canonicalEntityDiff(base, payload), apply: () => persistEdit(payload) }); return; } await persistEdit(payload); } catch (value) { setError(message(value)); } };
   const merge = async (item: any) => { try { const [a, b] = await Promise.all(item.entities.map((entity: any) => api<any>(`/stories/${slug}/story-bible/entities/${entity.id}`))); setMergeReview({ target: item.recommendedTargetEntityId === b.entity.id ? b : a, source: item.recommendedTargetEntityId === b.entity.id ? a : b, reason: item.reason, kind: item.kind, recommendedTargetEntityId: item.recommendedTargetEntityId }); } catch (value) { setError(message(value)); } };
   const revertAuditEntry = async (entry: EntityAuditEntry) => {
     const patch = entityAuditRevertPatch(entry); const base = detail?.entity;
@@ -1798,6 +1799,11 @@ function mergeNamingConflict(target: any, source: any) {
 function namingLabel(alias: string, entity: any) { const rule = (entity.aliasNarrationRules ?? []).find((item: any) => item.alias.toLocaleLowerCase() === alias.toLocaleLowerCase()); if (!rule || rule.behavior === "no_override") return "No override"; if (rule.behavior === "use_preferred") return entity.preferredNarrationName ? `Use ${entity.preferredNarrationName}` : "Use preferred name"; return `Custom → ${rule.replacement}`; }
 
 const sameJson = (left: unknown, right: unknown) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+function normalizeAliasNarrationRules(rules: any[]) {
+  return rules.filter((rule) => rule.behavior !== "no_override")
+    .map((rule) => ({ alias: rule.alias.trim().normalize("NFKC").toLocaleLowerCase(), behavior: rule.behavior, ...(rule.behavior === "custom" ? { replacement: rule.replacement?.trim() ?? "" } : {}) }))
+    .sort((a, b) => a.alias.localeCompare(b.alias));
+}
 
 /**
  * Which entity edits are high-impact and must be previewed before saving.
@@ -2501,6 +2507,7 @@ export function ContinuityPage({ slug, navigate }: { slug: string; navigate: (pa
   const counts = summary?.counts ?? view?.counts ?? { open: 0, resolved: 0 };
   return <section className="page continuity-page">
     <div className="section-heading"><div><span className="eyebrow">Historical consistency</span><h2>Continuity Review</h2><p>Review contradictions without silently rewriting canonical history.</p></div><button className="button" onClick={() => navigate(`/stories/${slug}/bible`)}>Open Story Bible</button></div>
+    <IdentityRevealPanel key={slug} slug={slug} />
     {error && <ErrorBox text={error} />}{pageError && <ErrorBox text={pageError} />}
     {(summary?.needsReanalysis ?? view?.needsReanalysis) && <div className="naming-notice">Canonical identities changed since this continuity review. Re-run analysis before acting on older findings; no paid work starts automatically.</div>}
     <div className="review-summary"><span><b>{counts.open}</b> open</span><span><b>{counts.resolved}</b> resolved</span><span><b>{summary?.analyzedThroughChapter ?? view?.analyzedThroughChapter ?? 0}</b> analyzed through</span></div>
@@ -3014,6 +3021,8 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   const loadRequest = useRef(0);
   const [rangeMode, setRangeMode] = useState<"single" | "range">("single");
   const [range, setRange] = useState({ from: "", to: "" });
+  const [targetSceneCount, setTargetSceneCount] = useState("");
+  const sceneCountInvalid = targetSceneCount !== "" && (!/^\d+$/.test(targetSceneCount) || Number(targetSceneCount) < 1 || Number(targetSceneCount) > 100);
   const [rangeError, setRangeError] = useState("");
   const [error, setError] = useState("");
   const [estimate, setEstimate] = useState<ArtworkEstimate>();
@@ -3081,7 +3090,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     const toNum = Number(toVal);
     if (!fromVal.trim() || !toVal.trim()) {
       setRangeError("Range bounds cannot be empty");
-    } else if (Number.isNaN(fromNum) || Number.isNaN(toNum) || fromNum < 1 || toNum < 1) {
+    } else if (!Number.isInteger(fromNum) || !Number.isInteger(toNum) || fromNum < 1 || toNum < 1) {
       setRangeError("Chapter numbers must be positive integers");
     } else if (fromNum > toNum) {
       setRangeError("Start chapter must be less than or equal to end chapter");
@@ -3091,8 +3100,12 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   };
 
   const run = async (kind: "scenes" | "artwork", extra: Record<string, unknown> = {}) => {
-    const fromNum = Number(range.from);
-    const toNum = Number(range.to);
+    const fromNum = rangeMode === "single" ? data?.selectedChapter ?? 0 : Number(range.from);
+    const toNum = rangeMode === "single" ? fromNum : Number(range.to);
+    if (!Number.isInteger(fromNum) || !Number.isInteger(toNum) || fromNum < 1 || toNum < 1) {
+      setRangeError("Choose a chapter or enter valid chapter bounds.");
+      return;
+    }
     if (fromNum > toNum) {
       setRangeError("Start chapter must be less than or equal to end chapter");
       return;
@@ -3111,7 +3124,9 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           return;
         }
       }
-      const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, { ...requestRange, ...requestExtra });
+      if (kind === "scenes" && sceneCountInvalid) return;
+      const sceneTarget = kind === "scenes" && targetSceneCount ? { targetSceneCount: Number(targetSceneCount) } : {};
+      const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, { ...requestRange, ...requestExtra, ...sceneTarget });
       onJob(job);
       watcher.current?.();
       watcher.current = watchJob(job.id, async (next) => {
@@ -3385,13 +3400,13 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <span className={`routing-badge ${data.scenePlannerRouting?.source === "override" ? "override" : "inherited"}`}>
               {data.scenePlannerRouting?.source === "override" ? "Book override" : "Studio default"}
             </span>
-            <button type="button" className="button small text-btn" onClick={() => navigate?.(`/stories/${slug}/settings`) ?? (location.href = `/stories/${slug}/settings`)}>Settings</button>
+            <button type="button" className="button small text-btn" onClick={() => { if (navigate) navigate(`/stories/${slug}/settings`); else location.href = `/stories/${slug}/settings`; }}>Settings</button>
           </div>
           <div className="scene-planner-badge" title={`Effective artwork provider and model: ${artworkRouting.provider} · ${artworkRouting.model}`}>
             <span className="eyebrow">Artwork</span>
             <b>{artworkRouting.provider} · {artworkRouting.model}</b>
             <span className="routing-badge inherited">Story settings</span>
-            <button type="button" className="button small text-btn" onClick={() => navigate?.(`/stories/${slug}/settings`) ?? (location.href = `/stories/${slug}/settings`)}>Settings</button>
+            <button type="button" className="button small text-btn" onClick={() => { if (navigate) navigate(`/stories/${slug}/settings`); else location.href = `/stories/${slug}/settings`; }}>Settings</button>
           </div>
         </div>
       </div>
@@ -3402,13 +3417,15 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <Status status="fail" label="Scene Planner Not Configured" />
             <p>{data.scenePlannerRouting?.reason ?? "Scene planner provider or model is not configured."}</p>
           </div>
-          <button type="button" className="button primary" onClick={() => navigate?.(`/stories/${slug}/settings`) ?? (location.href = `/stories/${slug}/settings`)}>
+          <button type="button" className="button primary" onClick={() => { if (navigate) navigate(`/stories/${slug}/settings`); else location.href = `/stories/${slug}/settings`; }}>
             Configure Scene Planner →
           </button>
         </div>
       )}
 
       <div className="scene-toolbar">
+        <div className="scene-toolbar-heading"><span className="eyebrow">01 · Set the scope</span><h3>Scene planning</h3></div>
+        <div className="scene-scope-fields">
         <Field label="Selection Mode">
           <select
             value={rangeMode}
@@ -3458,19 +3475,30 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           </>
         )}
 
+        <Field label="Target scenes per chapter">
+          <input type="number" min="1" max="100" step="1" value={targetSceneCount} placeholder="Automatic"
+            aria-describedby="chapter-scene-count-hint" aria-invalid={sceneCountInvalid}
+            onChange={(event) => setTargetSceneCount(event.target.value)} />
+        </Field>
+        <small id="chapter-scene-count-hint" className="scene-scope-hint" role={sceneCountInvalid ? "alert" : undefined}>
+          {sceneCountInvalid ? "Enter a whole number from 1 to 100." : "Leave blank to use story pacing. The planner treats your count as a target within the story’s timing limits."}
+        </small>
+        </div>
+
         <div className="scene-actions">
+          <span className="eyebrow scene-action-label">02 · Plan and produce</span>
           <button
             type="button"
             className="button"
             onClick={() => setShowArtDirectionModal(true)}
             title="Manage story art direction presets and global visual style"
           >
-            🎨 Art Direction
+            Art direction
           </button>
           <button
             type="button"
             className="button"
-            disabled={plannerNotReady || Boolean(rangeError)}
+            disabled={plannerNotReady || Boolean(rangeError) || sceneCountInvalid || !data.selectedChapter || hasUnsavedSceneChanges}
             onClick={() => run("scenes")}
           >
             Plan scenes
@@ -3867,8 +3895,8 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           title="No scene plan yet"
           text="Choose one mastered chapter and plan its visual sequence. No artwork is generated during planning."
           action={
-            <button className="button primary" disabled={plannerNotReady || Boolean(rangeError)} onClick={() => run("scenes")}>
-              Plan this chapter
+            <button className="button primary" disabled={plannerNotReady || Boolean(rangeError) || sceneCountInvalid || !data.selectedChapter || hasUnsavedSceneChanges} onClick={() => run("scenes")}>
+              Plan scenes
             </button>
           }
         />

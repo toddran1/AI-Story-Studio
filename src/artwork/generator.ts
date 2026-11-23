@@ -1,3 +1,4 @@
+import { activeIdentityReveals, loadIdentityReveals, readRevealAlignment, scopeIdentityBible, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal } from "../story-bible/identity-reveals.js";
 import { continuitySnapshot, type ContinuitySnapshot } from "../visual-canon/continuity-state.js";
 import { prepareArtworkRepair, type ArtworkRepair } from "./repair.js";
 import { rankVisualReferences } from "../visual-canon/reference-selection.js";
@@ -186,6 +187,12 @@ export async function generateStoredArtwork(options: {
   if (requested && requestedScenes.length !== requested.size) throw new ArtworkError("One or more selected scenes were not found");
   const skippedDisabledSceneIds = requestedScenes.filter((scene) => scene.disabled).map((scene) => scene.id);
   const selected = enabledProductionScenes(requestedScenes);
+  const reveals = await loadIdentityReveals(options.root, options.story.slug);
+  const currentReveals = activeIdentityReveals(reveals, options.chapter);
+  const revealNarration = reveals.length ? await readFile(paths.narration, "utf8") : "";
+  verifyNarrationReveal(revealNarration, currentReveals, options.chapter);
+  const revealAlignment = currentReveals.some(link => link.revealChapter === options.chapter)
+    ? await readRevealAlignment(options.root, options.story.slug, options.chapter, revealNarration) : undefined;
   if (skippedDisabledSceneIds.length) warnings.push(`Skipped disabled scene${skippedDisabledSceneIds.length === 1 ? "" : "s"}: ${skippedDisabledSceneIds.join(", ")}`);
 
   if (options.repair && (!options.sceneId || options.sceneIds)) throw new ArtworkError("Targeted repair requires exactly one scene");
@@ -201,22 +208,28 @@ export async function generateStoredArtwork(options: {
   }> = [];
 
   for (const scene of selected) {
+    const hidden = verifySceneReveal(scene, revealNarration, reveals, options.chapter, revealAlignment);
+    const sceneBible = scopeIdentityBible(bible, hidden);
+    const sceneProfiles = hidden.length
+      ? Object.fromEntries(Object.entries(visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
+      : visualProfiles;
     const refs = await loadCharacterVisualReferences(options.root, options.story.slug, scene.characters);
     const activePreset = resolveActiveArtDirection(artDirectionConfig, scene.overrides?.artDirectionPresetId);
-    const sceneContinuity = continuityByScene.get(scene.id);
+    const sceneContinuity = hidden.length ? undefined : continuityByScene.get(scene.id);
     const continuityText = sceneContinuity ? renderSceneContinuity(sceneContinuity) : undefined;
     const continuityReference = sceneContinuity?.referenceDecision?.used ? sceneContinuity.referenceDecision : undefined;
     const resolved = resolveVisualCanonPrompt({
       scene,
       story: options.story,
-      bible,
+      bible: sceneBible,
       artDirection: activePreset,
-      visualProfiles,
+      visualProfiles: sceneProfiles,
       visualContinuity: continuityText,
       frameState: sceneContinuity?.endState,
       allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
       chapter: options.chapter,
     });
+    verifySceneReveal({ ...scene, visualPrompt: resolved.prompt }, revealNarration, reveals, options.chapter, revealAlignment);
     const loadedReferences = await loadSceneReferenceImages(options.root, options.story, resolved, sceneContinuity?.referenceDecision, options.chapter);
 
     const inputFingerprint = artworkFingerprint(
@@ -383,6 +396,7 @@ export async function generateStoredArtwork(options: {
         const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, item.prompt);
         providerPrompt = repair.prompt; referenceImages = repair.references;
       }
+      verifySceneReveal({ ...item.scene, visualPrompt: providerPrompt }, revealNarration, reveals, options.chapter, revealAlignment);
       const result = await generateSceneImage(options.provider, options.story, providerPrompt, {
         negativePrompt: item.resolved.negativePrompt || undefined,
         referenceImages,

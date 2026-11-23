@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -6,10 +6,36 @@ import { emptyStoryBible, storyBibleUpdateSchema } from "../src/domain/story-bib
 import { storyPaths } from "../src/storage/paths.js";
 import { rebuildStoryBibleBeforeChapter, computeStaleExtractionChapters } from "../src/story-bible/rebuild.js";
 import { mergeStoryBible } from "../src/story-bible/updater.js";
+import { loadRebuildInputs, loadVerifiedCheckpoint } from "../src/story-bible/checkpoints.js";
 import { importSource } from "../src/source/importer.js";
 import { TxtSource } from "../src/source/txt-source.js";
 
 describe("Story Bible chronological reconstruction", () => {
+  it("uses verified checkpoints and invalidates them after an earlier chapter edit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bible-checkpoint-")); const slug = "story";
+    for (let chapter = 1; chapter <= 100; chapter++) {
+      const path = storyPaths(root, slug, chapter).bibleUpdate;
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, JSON.stringify(storyBibleUpdateSchema.parse({ chapterSummary: `Original ${chapter}` })));
+    }
+    const first = await rebuildStoryBibleBeforeChapter(root, slug, 101);
+    expect(first.chapterSummaries["1"]).toBe("Original 1");
+    const checkpointPath = join(storyPaths(root, slug, 1).story, "cache", "story-bible-checkpoints", "0100.json");
+    await expect(stat(checkpointPath)).resolves.toBeDefined();
+    const originalFingerprint = JSON.parse(await readFile(checkpointPath, "utf8")).inputFingerprint;
+    const numbers = Array.from({ length: 100 }, (_, index) => index + 1);
+    expect((await loadVerifiedCheckpoint(root, slug, await loadRebuildInputs(root, slug, numbers)))?.throughChapter).toBe(100);
+    await writeFile(checkpointPath, "not json");
+    expect((await rebuildStoryBibleBeforeChapter(root, slug, 101)).chapterSummaries["1"]).toBe("Original 1");
+    const one = storyPaths(root, slug, 1).bibleUpdate;
+    await writeFile(one, JSON.stringify(storyBibleUpdateSchema.parse({ chapterSummary: "Edited first chapter" })));
+    expect(await loadVerifiedCheckpoint(root, slug, await loadRebuildInputs(root, slug, numbers))).toBeUndefined();
+    const rebuilt = await rebuildStoryBibleBeforeChapter(root, slug, 101);
+    expect(rebuilt.chapterSummaries["1"]).toBe("Edited first chapter");
+    const updatedFingerprint = JSON.parse(await readFile(checkpointPath, "utf8")).inputFingerprint;
+    expect(updatedFingerprint).not.toBe(originalFingerprint);
+  });
+
   it("removes future facts before an earlier chapter rerun", async () => {
     const root = await mkdtemp(join(tmpdir(), "bible-rebuild-")); const slug = "story";
     const first = storyBibleUpdateSchema.parse({ characters: [{ canonicalEnglishName: "Lin Yao", originalName: "林遥", description: "Carries a lamp", firstSeenChapter: 1, lastSeenChapter: 1 }], chapterSummary: "Found a lamp" });

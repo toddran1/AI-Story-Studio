@@ -1,0 +1,22 @@
+{
+  "story": "beast-taming-era-infinite-evolution",
+  "status": "reviewed-not-applied",
+  "reason": "The existing source update marks every chapter from the first changed chapter onward pending; preserve live production state until the full correction scope and safe application path are settled.",
+  "corrections": [
+    {
+      "chapter": 8,
+      "find": "Here, this is the 100,000 you owe, keep it safe!",
+      "replace": "Here, this is the 100,000 I borrowed from you. Keep it safe!",
+      "basis": "Chinese chapter 8 and debt setup in Chinese chapter 3",
+      "sourceUrl": "https://fanqienovel.com/reader/7049132073650487811",
+      "verifiedOccurrences": 1
+    },
+    {
+      "chapter": 279,
+      "find": "If Levia were to truly fight this human demigod before her",
+      "replace": "If Levilia were to truly fight this human demigod before her",
+      "basis": "Immediate English context addresses the same character as Levilia in the preceding sentence",
+      "verifiedOccurrences": 1
+    }
+  ]
+}

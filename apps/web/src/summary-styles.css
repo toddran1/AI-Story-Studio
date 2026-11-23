@@ -80,3 +80,100 @@
   .summary-artwork-version .button { width: 100%; }
   .summary-scene-card { padding: 14px; }
 }
+
+.summaries-page .summary-create {
+  container-type: inline-size;
+  gap: 18px;
+  padding: clamp(18px, 3vw, 40px);
+}
+.summaries-page .summary-create header > span,
+.summaries-page .summary-create .coverage-proof > span { font-size: 11px; }
+.summaries-page .summary-create h3 {
+  font-size: clamp(26px, 3vw, 34px);
+  line-height: 1.16;
+  margin-bottom: 0;
+}
+.summaries-page .summary-create .summary-form-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.summaries-page .summary-create label {
+  min-width: 0;
+  color: #bcb9ca;
+  font: 600 13px/1.35 var(--sans);
+  letter-spacing: normal;
+  text-transform: none;
+}
+.summaries-page .summary-create :is(input:not([type="checkbox"]), select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  font: 400 16px/1.35 var(--sans);
+}
+.summaries-page .summary-create .selection-switch button,
+.summaries-page .summary-create details summary,
+.summaries-page .summary-create footer .button { font-size: 14px; }
+.summaries-page .summary-create .selection-switch button {
+  min-height: 38px;
+  color: #bcb9ca;
+}
+.summaries-page .summary-create .selection-switch button.active { color: #f0eef7; }
+.summaries-page .summary-create .coverage-proof b { font-size: 23px; }
+.summaries-page .summary-create .coverage-proof small,
+.summaries-page .summary-empty span { font-size: 13px; color: #bcb9ca; }
+
+.summary-length-estimate {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--violet-soft);
+  color: #bcb9ca;
+  font: 400 13px/1.5 var(--sans);
+}
+.summary-length-estimate strong { color: #f0eef7; font-size: 15px; }
+
+@container (max-width: 370px) {
+  .summaries-page .summary-create .summary-form-row { grid-template-columns: minmax(0, 1fr); }
+  .summaries-page .summary-create footer { flex-wrap: wrap; }
+}
+
+.summaries-page .summary-create :is(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--violet-soft);
+  outline-offset: 2px;
+}
+
+/* Size metadata and settings to their contents. Give the reading pane its own row. */
+.summaries-page .summary-editor {
+  grid-template-rows: none;
+  min-height: 0;
+}
+.summaries-page .summary-editor .summary-context-toggle.editor {
+  margin: 10px clamp(14px, 2vw, 24px) 0;
+  align-self: start;
+}
+.summaries-page .summary-editor > textarea,
+.summaries-page .summary-narration-editor > textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: clamp(320px, 56vh, 760px);
+  padding: clamp(16px, 2vw, 28px);
+  font: 400 18px/1.65 var(--serif);
+}
+.summaries-page .summary-narration-editor {
+  gap: 10px;
+  padding: clamp(14px, 2vw, 24px);
+}
+.summaries-page .summary-narration-editor header p { margin: 0; }
+.summaries-page .summary-narration-editor .summary-meta { padding-inline: 0; }
+.summaries-page .summary-editor .summary-meta span,
+.summaries-page .summary-narration-editor .summary-meta span {
+  color: #aaa7b5;
+  font-size: 11px;
+}
+.summaries-page .summary-narration-editor > .summary-narration-empty { min-height: 96px; }
+.summaries-page .summary-editor > textarea:focus-visible {
+  outline: 2px solid var(--violet-soft);
+  outline-offset: -2px;
+}

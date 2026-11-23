@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalEntitySchema } from "../src/domain/story-bible.js";
 import { pronunciationDictionarySchema } from "../src/domain/pronunciation-dictionary.js";
-import { buildPronunciationDictionary } from "../src/tts/pronunciation-dictionary.js";
+import { buildPronunciationDictionary, buildToneMarkedPinyinRules } from "../src/tts/pronunciation-dictionary.js";
 import { renderFishPronunciationDictionary } from "../src/tts/fish/pronunciation-dictionary.js";
 import { FishAudioProvider } from "../src/tts/fish/fish-audio.provider.js";
 import { createEffectiveTtsProvider } from "../src/tts/effective-provider.js";
@@ -21,6 +21,36 @@ const mockFish = () => {
 };
 
 describe("story-wide pronunciation dictionary", () => {
+  it("uses Mandarin phoneme control for explicitly accented names in English narration", async () => {
+    const fish = mockFish();
+    const xu = entity("Xu Tianxiang", "徐天祥", { aliases: ["Tianxiang"], preferredNarrationName: "Xú  Tianxiang",
+      pronunciation: { mode: "custom", customPronunciation: "Xú  Tianxiang", sourceLanguage: "zh-CN", source: "manual" } });
+    const family = entity("Xu family", "徐家", { id: "ent_abcdef0123456789abcdef01", preferredNarrationName: "Xú family" });
+    const provider = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: [xu, family], pronunciationPolicy: policy }).provider;
+    const text = "Xú Tianxiang met the Xú family. Tianxiang left.";
+    const result = await provider.synthesize({ ...base, text });
+    expect(result.segmentTexts?.join(" ")).toContain("Xú Tianxiang");
+    expect(fish.bodies[0].text).toContain(`${phoneme("xu2")} Tianxiang`);
+    expect(fish.bodies[0].text).toContain(`the ${phoneme("xu2")} family`);
+    expect(fish.bodies[0].text).not.toContain("Xú Xú");
+    await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
+    expect(fish.bodies[1].text).toContain(`${phoneme("xu2")} Tianxiang`);
+    expect(provider.pronunciationFingerprint?.(text)).toBeTruthy();
+    expect(provider.pronunciationFingerprint?.("The family left.")).toBeUndefined();
+  });
+
+  it("only converts marked Mandarin syllables, preserving other accented names and explicit rules", () => {
+    const names = [
+      entity("Xu family", "徐家", { preferredNarrationName: "Xú family" }),
+      entity("Jose", "约瑟", { id: "ent_abcdef0123456789abcdef01", preferredNarrationName: "José" }),
+      entity("Yoi", "优伊", { id: "ent_abcdef0123456789abcdef02", preferredNarrationName: "Yōi" }),
+    ];
+    expect(buildToneMarkedPinyinRules(names, policy)).toEqual([{ text: "xú", alphabet: "pinyin", phonemes: "xu2" }]);
+    expect(buildToneMarkedPinyinRules(names, { sourceLanguage: "en-US" })).toEqual([]);
+    expect(buildToneMarkedPinyinRules(names, { ...policy, pronunciationDictionary: [{ text: "Xú", alphabet: "pinyin", phonemes: "xu3" }] })).toEqual([]);
+    expect(renderFishPronunciationDictionary("Xú family", [{ text: "Xú", alphabet: "pinyin", phonemes: "xu2" }], "s1")).toBe("Xú family");
+  });
+
   it("derives guidance only for the entity's recorded names and keeps titles spoken in English", () => {
     const rules = buildPronunciationDictionary([entity("Zhang Qitian", "张启天", { aliases: ["Master Zhang"] })], policy);
     expect(rules).toContainEqual({ text: "Zhang Qitian", alphabet: "pinyin", phonemes: "zhang1 qi3 tian1" });

@@ -174,7 +174,7 @@ async function collectPronunciationChanges(root: string, slug: string, changes: 
     if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
     const number = Number(entry.name); const paths = storyPaths(root, slug, number);
     const text = await chapterSpeechText(root, slug, number);
-    if (pronunciationFingerprint(resolvePronunciations(text, beforeEntities)) === pronunciationFingerprint(resolvePronunciations(text, afterEntities))) continue;
+    if (pronunciationFingerprint(resolvePronunciations(text, beforeEntities), text) === pronunciationFingerprint(resolvePronunciations(text, afterEntities), text)) continue;
     const raw = await readJsonIfExists(paths.chapterMeta); if (!raw) continue;
     const original = chapterSchema.parse(raw), chapter = structuredClone(original);
     for (const stage of ["tts", "audioMastering", "alignment", "subtitles", "video"] as StageName[]) {

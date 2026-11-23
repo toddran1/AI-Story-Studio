@@ -1,3 +1,4 @@
+import { loadIdentityReveals, recapRevealChapters, recapRevealGuidance, scopeIdentityBible, showsHiddenIdentity, verifyRecapReveal, verifySceneReveal, visualRevealWord } from "../story-bible/identity-reveals.js";
 import { groupVisualSequences, normalizeSequence } from "../scenes/sequence.js";
 import { NARRATIVE_APPEARANCE_POLICY, visualPlanningContext } from "../visual-canon/appearance-policy.js";
 import { loadVisualProfiles } from "../visual-canon/profiles.js";
@@ -84,16 +85,20 @@ export class SummaryMediaService {
 
   private async inputs(slug: string, summary: StorySummary) {
     const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
-    const names = await loadNarrationNamingEntities(this.root, slug);
+    const reveals = await loadIdentityReveals(this.root, slug);
+    const hidden = recapRevealChapters(reveals, summary.chapters).map(({ link }) => link);
+    const revealGuidance = recapRevealGuidance(reveals, summary.chapters);
+    const names = (await loadNarrationNamingEntities(this.root, slug)).filter(entity => !showsHiddenIdentity(entity, hidden));
     const raw = await readJsonIfExists(storyPaths(this.root, slug, 1).bible);
-    const context = retrieveRelevantContext(raw ? storyBibleSchema.parse(raw) : emptyStoryBible(), summary.text, Math.max(...summary.chapters) + 1,
+    const context = retrieveRelevantContext(scopeIdentityBible(raw ? storyBibleSchema.parse(raw) : emptyStoryBible(), hidden), summary.text, Math.max(...summary.chapters) + 1,
       { recentSummaryCount: story.context.recentChapterSummaries, narrationNamingEntities: names });
+    if (revealGuidance) context.identityRevealGuidance = revealGuidance;
     const config = story.pipeline.tts;
     const delivery = narrationDeliveryProfile(config.provider, config.model);
     const sourceFingerprint = fingerprint(summary.text);
     const namingFingerprint = fingerprint(context.canonicalEntities.map(({ id, canonicalName, originalName, aliases, localizedNaming, preferredNarrationName, aliasNarrationRules }) => ({ id, canonicalName, originalName, aliases, localizedNaming, preferredNarrationName, aliasNarrationRules })));
     const configurationFingerprint = fingerprint({ model: story.pipeline.narration, language: story.outputLanguage, profanity: story.narrationSettings.profanityMode, includeTitle: story.narrationSettings.includeChapterTitle !== false, intensity: config.deliveryIntensity, delivery, promptVersion: NARRATION_PROMPT_VERSION });
-    const narrationFingerprint = fingerprint({ version: "summary-narration-v1", source: sourceFingerprint,
+    const narrationFingerprint = fingerprint({ ...(hidden.length ? { identityReveals: hidden } : {}), version: "summary-narration-v1", source: sourceFingerprint,
       model: story.pipeline.narration, language: story.outputLanguage, profanity: story.narrationSettings.profanityMode,
       includeTitle: story.narrationSettings.includeChapterTitle !== false, intensity: config.deliveryIntensity, delivery,
       promptVersion: NARRATION_PROMPT_VERSION, naming: context.canonicalEntities.map(({ id, canonicalName, originalName, aliases, localizedNaming, preferredNarrationName, aliasNarrationRules }) => ({ id, canonicalName, originalName, aliases, localizedNaming, preferredNarrationName, aliasNarrationRules })) });
@@ -109,13 +114,13 @@ export class SummaryMediaService {
       transcriber,
     });
     const spoken = normalizeSpeechForProvider(summary.narration?.ttsText ?? summary.narration?.text ?? "", story.outputLanguage, story.narrationSettings, provider, config.model);
-    const pronunciationFp = fingerprint({ entity: pronunciationFingerprint(resolvePronunciations(spoken.normalized.text, pronunciationEntities)), dictionary: provider.pronunciationFingerprint?.(spoken.normalized.text) });
+    const pronunciationFp = fingerprint({ entity: pronunciationFingerprint(resolvePronunciations(spoken.normalized.text, pronunciationEntities), spoken.normalized.text), dictionary: provider.pronunciationFingerprint?.(spoken.normalized.text) });
     const referenceId = provider.resolveReferenceId?.(config.referenceId) ?? config.referenceId;
     const ttsFingerprint = fingerprint({ version: "summary-tts-v1", text: summary.narration?.ttsText ?? summary.narration?.text, speech: spoken.fingerprint,
       config: { ...ttsSynthesisSettings(config), referenceId }, normalization: provider.inputNormalizationVersion,
       ...(pronunciationFp ? { pronunciation: pronunciationFp } : {}),
       bleep: story.narrationSettings.bleepStrongProfanity, censor: { version: this.censor.version, config: censorToneConfig } });
-    return { story, context, provider, referenceId, spokenText: spoken.normalized.text, speechTransformations: spoken.normalized.transformations, sourceFingerprint, namingFingerprint, configurationFingerprint, narrationFingerprint, ttsFingerprint,
+    return { story, context, reveals, provider, referenceId, spokenText: spoken.normalized.text, speechTransformations: spoken.normalized.transformations, sourceFingerprint, namingFingerprint, configurationFingerprint, narrationFingerprint, ttsFingerprint,
       audioFingerprint: audioMasteringFingerprint(summary.tts?.outputFingerprint, story.audio, this.mastering.version, summary.tts?.segmentFingerprints ?? []) };
   }
 
@@ -162,6 +167,7 @@ export class SummaryMediaService {
     if (!summary.narration?.text?.trim())
       throw new Error("Generate or review summary narration before planning scenes");
     const input = await this.inputs(slug, summary);
+    verifyRecapReveal(summary.narration.text, input.reveals, summary.chapters);
     const { force, ...pacing } = options;
     summary.scenePacing = pacing;
     const paths = summaryMediaPaths(this.root, slug, id);
@@ -180,10 +186,16 @@ export class SummaryMediaService {
     await this.save(slug, summary);
     try {
       const config = input.story.pipeline.scenePlanner;
+      const sceneCanon = recapRevealChapters(input.reveals, summary.chapters).map(({ link, chapter }) => {
+        const word = visualRevealWord(summary.narration!.text!, link, chapter);
+        return Number.isFinite(word)
+          ? `Use the disguise through the opening. Start a new scene at or after narration word ${word} (zero based) to depict the transformed appearance.`
+          : `Depict ${link.personaName} using the disguise in this recap.`;
+      }).join("\n");
       const planned = await planVisualScenes(this.llms.forStage(config), config, { sourceType: "summary", sourceId: id,
         sourceLabel: `SUMMARY: ${summary.title}`, sourceChapters: summary.chapters, canonicalSummary: summary.text,
         narration: summary.narration.text, durationSeconds: estimate.durationSeconds, targetSceneCount: estimate.sceneCount,
-        bible: input.context, settings: input.story.scenes, visualProfileContext, namingIdentities: identities });
+        bible: input.context, settings: input.story.scenes, visualProfileContext, namingIdentities: identities, sceneCanon: sceneCanon || undefined });
       const now = new Date().toISOString();
       summary.scenePlan = { version: 1, sourceType: "summary", sourceId: id, sourceChapters: summary.chapters,
         durationSeconds: estimate.durationSeconds, timingMethod: "estimated", planningFingerprint: inputFingerprint,
@@ -191,6 +203,9 @@ export class SummaryMediaService {
         manualRevision: 0, manuallyEdited: false, createdAt: summary.scenePlan?.createdAt ?? now, updatedAt: now,
         scenes: groupVisualSequences(bindNarrationSpans(normalizeProductionSceneTiming(planned.value.scenes.map((s) => ({ ...s, sequence: normalizeSequence(s.sequence), narrationStartWord: s.narrationStartWord ?? undefined, narrationEndWord: s.narrationEndWord ?? undefined, overrides: s.appearanceChapter ? { appearanceChapter: s.appearanceChapter, wardrobeOverrides: {} } : undefined, location: s.location ?? undefined, creatureGroups: s.creatureGroups ?? undefined, visualChanges: normalizeVisualContinuityChange(s.visualChanges) })), estimate.durationSeconds), summary.narration.text)).map((scene) => ({ ...scene,
           visualType: "image", entityIds: resolveVisualEntities(scene.characters, input.context.canonicalEntities).map((entity) => entity.id) })) };
+      for (const scene of summary.scenePlan.scenes) {
+        verifySceneReveal(scene, summary.narration.text, input.reveals, Math.min(...summary.chapters), undefined, summary.chapters, true);
+      }
       // Retain image provenance atomically with the new plan. A restart between
       // planning and artwork must never discard protected/approved image metadata.
       await prepareCreatureForms(this.root, slug, input.context, summary.scenePlan.scenes, Math.max(...summary.chapters), `summary:${summary.id}`);
@@ -261,6 +276,7 @@ export class SummaryMediaService {
         input.context, tts.provider, tts.model, input.story.narrationSettings.profanityMode, tts.deliveryIntensity,
         input.story.narrationSettings.includeChapterTitle !== false, "summary");
       const text = stripDeliveryCues(result.text, tts.provider, tts.model).trim();
+      verifyRecapReveal(text, input.reveals, summary.chapters);
       if (!text || text.length > 1_000_000) throw new Error("The narration model returned empty or oversized summary text");
       summary.narration = { status: "current", inputFingerprint: input.narrationFingerprint, outputFingerprint: fingerprint(text), text, ttsText: result.text,
         sourceFingerprint: input.sourceFingerprint, namingFingerprint: input.namingFingerprint, configurationFingerprint: input.configurationFingerprint,
@@ -277,6 +293,7 @@ export class SummaryMediaService {
     const patch = summaryNarrationEditSchema.parse(raw); const summary = await this.get(slug, id); const input = await this.inputs(slug, summary);
     const text = "text" in patch ? patch.text : summary.narration?.text;
     if (!text?.trim()) throw new Error("No narration exists to retain");
+    verifyRecapReveal(text, input.reveals, summary.chapters);
     summary.narration = { ...summary.narration, text, ttsText: "text" in patch ? text : summary.narration?.ttsText ?? text,
       sourceFingerprint: input.sourceFingerprint, namingFingerprint: input.namingFingerprint, configurationFingerprint: input.configurationFingerprint, editedAt: new Date().toISOString(),
       status: "current", inputFingerprint: input.narrationFingerprint, outputFingerprint: fingerprint(text), manuallyEdited: "text" in patch || summary.narration?.manuallyEdited === true, reviewRequired: false, error: undefined };
@@ -290,6 +307,9 @@ export class SummaryMediaService {
       progress?.({ phase: "narration", completed: 0, total: 2, detail: "Polishing summary narration" });
       summary = await this.narration(slug, id);
     }
+    const reveals = await loadIdentityReveals(this.root, slug);
+    verifyRecapReveal(summary.narration?.text ?? "", reveals, summary.chapters);
+    verifyRecapReveal(summary.narration?.ttsText ?? summary.narration?.text ?? "", reveals, summary.chapters);
     const pronunciationStory = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
     const pronunciationEntities = await loadPronunciationEntities(this.root, slug);
     const missing = pronunciationEntities.filter(entity => !entity.pronunciation).map(entity => ({ ...entity, pronunciation: { mode: "automatic" as const } }));

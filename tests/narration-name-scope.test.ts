@@ -5,6 +5,16 @@ import { canonicalEntitySchema } from '../src/domain/story-bible.js';
 import { needsContextualNameResolution } from '../src/narration/name-scope.js';
 
 describe('identity-scoped narration names', () => {
+  it('leaves shared family and age labels contextual even with a custom alias rule', () => {
+    const nong = { canonicalName: 'Nong Guanghe', aliases: ['Family Head', 'Old Family Head', 'Grandpa', 'Nong Family Head'], preferredNarrationName: 'Big Bank Guanghe', aliasNarrationRules: [{alias:'Old Family Head',behavior:'custom',replacement:'Family head'},{alias:'Nong Family Head',behavior:'custom',replacement:'Big Bank Guanghe'}] };
+    const context = { canonicalEntities: [nong] };
+    expect(applyNarrationNamingPreferences('The Old Family Head met Grandpa and the little girl. Nong Family Head arrived.', context))
+      .toBe('The Old Family Head met Grandpa and the little girl. Big Bank Guanghe arrived.');
+    expect(narrationNameRequirements(context)).not.toContain('Old Family Head →');
+    expect(narrationNameRequirements(context)).toContain('Nong Family Head →');
+    expect(needsContextualNameResolution('Little Girl')).toBe(true);
+    expect(needsContextualNameResolution('Nong Family Head')).toBe(false);
+  });
   const tiger = { canonicalName: 'Tiger', preferredNarrationName: 'Yin Tiger', aliases: [] };
   it('does not rewrite a one-word character name inside a guild or skill, including unlisted names', () => {
     const text = 'Sword Tiger Guild used Tiger’s Might and Tiger Frenzy. A tiger watched. Tiger spoke.';

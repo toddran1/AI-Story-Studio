@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stripFishLeadingHehe, normalizeSpeechForProvider } from "../src/tts/speech-normalization.js";
+import { stripFishDanglingDashes, stripFishLeadingHehe, normalizeSpeechForProvider } from "../src/tts/speech-normalization.js";
 import { normalizeFishSpeechText } from "../src/tts/fish/speech-normalizer.js";
 import type { TTSProvider } from "../src/tts/provider.js";
 
@@ -23,5 +23,19 @@ describe("Fish opening hehe laughter", () => {
     const text = '“Hehe... Someone else might.”';
     expect(normalizeSpeechForProvider(text, "en-US", {}, provider, "s2-pro").normalized.text).toBe('“Someone else might.”');
     expect(text).toContain("Hehe...");
+  });
+});
+
+describe("Fish dangling dash cleanup", () => {
+  it("removes a dash before punctuation or at the end of a line", () => {
+    const source = 'Buzzzz-!\nBuzzz—\n“Buzzz–!” He turned.\nWait—then listen.\nA well-known name.\n“Wait —!”';
+    const expected = 'Buzzzz!\nBuzzz\n“Buzzz!” He turned.\nWait—then listen.\nA well-known name.\n“Wait —!”';
+    const provider = { name: "fish" } as TTSProvider;
+    expect(stripFishDanglingDashes(source)).toBe(expected);
+    expect(normalizeSpeechForProvider(source, "en-US", {}, provider).normalized.text).toBe(expected);
+    expect(normalizeSpeechForProvider(source, "en-US", {}).normalized.text).toBe(source);
+    expect(normalizeFishSpeechText(source)).toContain("Buzzzz!");
+    expect(normalizeFishSpeechText(source)).not.toMatch(/Buzzzz-!|Buzzz—/u);
+    expect(normalizeFishSpeechText(source)).toContain("well-known");
   });
 });

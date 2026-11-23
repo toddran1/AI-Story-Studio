@@ -134,3 +134,20 @@
   color: #9794a0;
   font-size: 10px;
 }
+
+.batch-openai-processing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-inline-start: 2px solid #8179ed;
+  background: rgba(129, 121, 237, .07);
+}
+.batch-openai-processing label { color: #c8c6cf; font-weight: 600; }
+.batch-openai-processing select { width: 100%; }
+.batch-openai-processing small { grid-column: 1 / -1; color: #aaa7b5; }
+@media (max-width: 640px) {
+  .batch-openai-processing { grid-template-columns: minmax(0, 1fr); }
+}

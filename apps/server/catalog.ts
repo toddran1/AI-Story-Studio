@@ -34,7 +34,7 @@ import { resolveSceneVisualEntity } from "../../src/scenes/identity.js";
 import { loadLatestProduction } from "../../src/production/manifest.js";
 import { ProductionManifest } from "../../src/production/types.js";
 import { applyManualBibleOverlay } from "../../src/studio/workflow.js";
-import { getStorageUsage, invalidateStoryForConfigChange, loadGlobalSettings, readActivity } from "../../src/studio/projects.js";
+import { invalidateStoryForConfigChange, loadGlobalSettings, readActivity } from "../../src/studio/projects.js";
 import { loadEnvironment } from "../../src/config/env.js";
 import { resolveModelRouting, resolveAllModelRoutings } from "../../src/config/model-routing.js";
 import { defaultImageModel, IMAGE_PROVIDER_CATALOG, imageModelCompatible, imageNativeTiers } from "../../src/artwork/providers.js";
@@ -63,10 +63,9 @@ import { backgroundMusicSettingsSchema } from "../../src/music/types.js";
 
 const slugSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 export const chapterFilterSchema = z.enum(["all", "unprocessed", "warn", "fail", "complete"]);
-const storageCache = new Map<string, { value: Awaited<ReturnType<typeof getStorageUsage>>; expiresAt: number }>();
 const storyCardCache = new Map<string, { value: any; expiresAt: number }>();
 
-export function invalidateCatalogCache(root: string, slug: string) { const key = `${root}\0${slug}`; storyCardCache.delete(key); storageCache.delete(key); }
+export function invalidateCatalogCache(root: string, slug: string) { storyCardCache.delete(`${root}\0${slug}`); }
 
 export type ChapterSummary = {
   chapter: number; originalTitle?: string; translation: string; narration: string; storyBible: string; qa?: QaResult["status"];
@@ -90,13 +89,13 @@ export async function listStories(root: string, warnings: string[] = []) {
       const paths = storyPaths(root, slug, 1); if (!(await exists(paths.storyConfig))) return undefined;
       const story = await loadStory(paths.storyConfig); const manifestRaw = await readJsonIfExists(paths.sourceManifest); const manifest = manifestRaw ? sourceManifestSchema.safeParse(manifestRaw) : undefined;
       const chapters = await getChapterStatusReadModel(root, slug); const processed = chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete");
-      const activity = await readActivity(root, slug, 1); const storage = await cachedStorageUsage(root, slug); const cover = (await Promise.all(["cover.jpg", "cover.jpeg", "cover.png"].map(async (name) => await exists(join(paths.story, name)) ? name : undefined))).find(Boolean); let exportNames: string[] = [];
+      const activity = await readActivity(root, slug, 1); const cover = (await Promise.all(["cover.jpg", "cover.jpeg", "cover.png"].map(async (name) => await exists(join(paths.story, name)) ? name : undefined))).find(Boolean); let exportNames: string[] = [];
       try { exportNames = await readdir(join(paths.story, "exports")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       const availableExports = await currentExportBadges(root, slug, exportNames, chapters);
       const card = { slug, title: story.title, author: story.author, sourceType: story.source.type, sourceUrl: story.source.url, sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage,
         importedChapters: manifest?.success ? manifest.data.chapters.length : chapters.length, processedChapters: processed.length, latestProcessedChapter: processed.at(-1)?.chapter,
         qa: countQa(chapters), progress: chapters.length ? Math.round(processed.length / chapters.length * 100) : 0, description: story.description, tags: story.tags,
-        coverUrl: cover ? `/api/stories/${slug}/cover` : undefined, updatedAt: activity[0]?.at ?? (await stat(paths.storyConfig)).mtime.toISOString(), recentActivity: activity[0], projectBytes: storage.total,
+        coverUrl: cover ? `/api/stories/${slug}/cover` : undefined, updatedAt: activity[0]?.at ?? (await stat(paths.storyConfig)).mtime.toISOString(), recentActivity: activity[0],
         hasAudiobook: availableExports.audio, hasVideo: availableExports.video }; storyCardCache.set(cacheKey, { value: card, expiresAt: Date.now() + 5_000 }); return card;
     } catch (error) { const detail = error instanceof Error ? error.message : String(error); warnings.push(`Project '${slug}' could not be loaded: ${detail}`); logger.warn({ event: "library.story_skipped", slug, error: detail }); return undefined; }
   });
@@ -1136,6 +1135,7 @@ export async function updateStorySettings(root: string, slug: string, input: unk
 }
 
 const CHAPTER_STATUS_CACHE = "chapter_status";
+const chapterSummaryCache = new Map<string, { stamp: string; row: ChapterSummary }>();
 export async function invalidateChapterStatusDerivedReads(root: string, slug: string) {
   const startedAt = Date.now();
   invalidateStoryReadCache(root, slug, CHAPTER_STATUS_CACHE);
@@ -1200,8 +1200,15 @@ async function loadChapterIndex(root: string, slug: string): Promise<ChapterInde
 async function loadSummaries(root: string, slug: string, numbers: number[], index: ChapterIndex): Promise<ChapterSummary[]> {
   const story = await loadStory(storyPaths(root, slug, 1).storyConfig).catch(() => undefined);
   const qaDeterministicDeps = story ? await loadQaDeterministicDependencies(root, slug) : undefined;
+  const sharedStamp = fingerprint({ story, qaDeterministicDeps, sourceManifest: await fileStamp(storyPaths(root, slug, 1).sourceManifest) });
   return mapLimit(numbers, 16, async (chapter) => {
-    const chapterPaths = storyPaths(root, slug, chapter); const raw = await readJsonIfExists<Chapter>(chapterPaths.chapterMeta); const parsed = raw ? chapterSchema.safeParse(raw) : undefined;
+    const chapterPaths = storyPaths(root, slug, chapter);
+    const cacheKey = `${root}\0${slug}\0${chapter}`;
+    const stamp = fingerprint({ sharedStamp, source: index.manifestByChapter.get(chapter)?.contentFingerprint ?? index.manifestByChapter.get(chapter)?.fingerprint,
+      files: await filesStampFingerprint([chapterPaths.chapterMeta, chapterPaths.qa, chapterPaths.original, chapterPaths.english, chapterPaths.narration, chapterPaths.storyContext, chapterPaths.audio, chapterPaths.audioRaw, chapterPaths.video, chapterPaths.subtitlesSrt]) });
+    const cached = chapterSummaryCache.get(cacheKey);
+    if (cached?.stamp === stamp) return cached.row;
+    const raw = await readJsonIfExists<Chapter>(chapterPaths.chapterMeta); const parsed = raw ? chapterSchema.safeParse(raw) : undefined;
     const metadata = parsed?.success ? parsed.data : undefined; const fresh = isCurrent(metadata, index.manifestByChapter.get(chapter), Boolean(index.manifest));
     const qaRaw = await readJsonIfExists<QaResult>(chapterPaths.qa);
     const qaParsed = qaRaw ? qaStateSchema.safeParse(qaRaw) : undefined;
@@ -1224,11 +1231,13 @@ async function loadSummaries(root: string, slug: string, numbers: number[], inde
     const narrationStatus = fresh && metadata?.stages.narration.status === "complete" ? "complete" : narrationFileExists ? "stale" : "pending";
     const audioMasteringStatus = fresh && metadata?.stages.audioMastering.status === "complete" ? "complete" : audioAvailable ? "stale" : metadata?.stages.audioMastering.status ?? "pending";
     const videoStatus = fresh && metadata?.stages.video.status === "complete" ? "complete" : videoFileExists ? "stale" : metadata?.stages.video.status ?? "pending";
-    return { chapter, originalTitle: metadata?.originalTitle ?? index.titles.get(chapter), translation: translationStatus,
+    const row: ChapterSummary = { chapter, originalTitle: metadata?.originalTitle ?? index.titles.get(chapter), translation: translationStatus,
       narration: narrationStatus, storyBible: !fresh && metadata?.stages.storyBible.status === "complete" ? "stale" : metadata?.stages.storyBible.status ?? "pending", qa: qa?.status,
       qaScore: qa?.score, qaIssues, qaStale: Boolean(qa) && (qaFreshness ? qaFreshness.freshness !== "current" : !fresh || metadata?.stages.qa.status !== "complete"), qaNeedsVerification: qaStats?.needsVerification, qaStage, tts, audioMastering: audioMasteringStatus, continuity, alignment, subtitles, subtitlesAvailable: subtitleFileExists, subtitlesStale: subtitleFileExists && (!fresh || subtitles !== "complete"), scenePlanning, artwork, video: videoStatus,
       durationSeconds: audioAvailable ? metadata?.audio?.durationSeconds : undefined,
       audioAvailable, audioStale, videoAvailable: videoFileExists, videoStale };
+    chapterSummaryCache.set(cacheKey, { stamp, row });
+    return row;
   });
 }
 
@@ -1568,11 +1577,6 @@ async function currentVideoExport(root: string, slug: string, manifest: z.infer<
   for (const clip of manifest.summaries) { try { if ((await selectSummaryVideo(root, slug, clip.id)).fingerprint !== clip.fingerprint) return false; } catch { return false; } }
   for (const chapter of manifest.chapters) { const paths = storyPaths(root, slug, chapter.chapter); const raw = await readJsonIfExists<Chapter>(paths.chapterMeta); const parsed = raw ? chapterSchema.safeParse(raw) : undefined; if (!parsed?.success || parsed.data.stages.video.status !== "complete" || await fileFingerprint(paths.video) !== chapter.fingerprint) return false; }
   return true;
-}
-
-async function cachedStorageUsage(root: string, slug: string) {
-  const key = `${root}\0${slug}`; const cached = storageCache.get(key); if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const value = await getStorageUsage(root, slug); storageCache.set(key, { value, expiresAt: Date.now() + 5_000 }); return value;
 }
 
 async function currentExportBadges(root: string, slug: string, names: string[], chapters: ChapterSummary[]) {

@@ -1,12 +1,15 @@
 import { LLMProvider } from "../llm/provider.js";
 import { StageModelConfig } from "../domain/provider.js";
 import { TranslationError } from "../pipeline/errors.js";
+import { sharedTranslationTerm } from "./shared-terms.js";
 import { translationInput, translationInstructions } from "./prompts.js";
 
 export async function translate(provider: LLMProvider, config: StageModelConfig, source: string, context: unknown, sourceLanguage: string, outputLanguage: string) {
-  const result = await provider.generateText({ model: config.model, instructions: translationInstructions(sourceLanguage, outputLanguage), input: translationInput(source, context, sourceLanguage) });
+  const term = sharedTranslationTerm(source, sourceLanguage, outputLanguage);
+  const instructions = translationInstructions(sourceLanguage, outputLanguage);
+  const result = await provider.generateText({ model: config.model, instructions: term ? `${instructions}\n\nSHARED TERM MAPPING:\n${term.guidance}` : instructions, input: translationInput(source, context, sourceLanguage) });
   assertUsableTranslation(result.text);
-  return result;
+  return term ? { ...result, text: term.normalize(result.text) } : result;
 }
 
 /**

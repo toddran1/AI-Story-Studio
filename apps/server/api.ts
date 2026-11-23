@@ -746,6 +746,9 @@ export function createApiHandler(operations: StudioOperations) {
       if (bibleMergeMatch && request.method === "POST") return send(response, 201, await operations.mergeCanonicalEntities(bibleMergeMatch[1]!, await jsonBody(request)));
       const bibleMergeUndoMatch = /^\/api\/stories\/([a-z0-9-]+)\/story-bible\/merges\/([a-f0-9-]{36})\/undo$/.exec(url.pathname);
       if (bibleMergeUndoMatch && request.method === "POST") return send(response, 200, await operations.undoCanonicalMerge(bibleMergeUndoMatch[1]!, bibleMergeUndoMatch[2]!));
+      const identityReveals = /^\/api\/stories\/([a-z0-9-]+)\/continuity\/identity-reveals$/.exec(url.pathname);
+      if (identityReveals && request.method === "GET") return send(response, 200, await operations.getIdentityReveals(identityReveals[1]!));
+      if (identityReveals && request.method === "POST") return send(response, 201, await operations.approveIdentityReveal(identityReveals[1]!, await jsonBody(request)));
       const continuityMatch = /^\/api\/stories\/([a-z0-9-]+)\/continuity$/.exec(url.pathname);
       const continuitySummaryMatch = /^\/api\/stories\/([a-z0-9-]+)\/continuity\/summary$/.exec(url.pathname);
       if (continuitySummaryMatch && request.method === "GET") return send(response, 200, await getContinuitySummary(operations.root, continuitySummaryMatch[1]!));

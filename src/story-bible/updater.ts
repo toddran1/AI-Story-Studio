@@ -4,7 +4,7 @@ import { CanonicalOverlay } from "./canonical.js";
 import { classifyEntityPersistenceSync } from "./granularity.js";
 import { mergeEntityVisualEvidence, resolveEntityVisualEvidence } from "./visual-evidence.js";
 import { boundedMinorReferenceEvidence } from "./minor-reference-evidence.js";
-import { buildEffectiveIdentityIndex, effectiveEntityIdentity, matchesSuppressedIdentity, narrationMatchKinds, normalizeEntityName } from "./entity-identity.js";
+import { buildEffectiveIdentityIndex, effectiveEntityIdentity, isGenericCharacterLabel, matchesSuppressedIdentity, narrationMatchKinds, normalizeEntityName } from "./entity-identity.js";
 import { logger } from "../utils/logger.js";
 export { normalizeEntityName } from "./entity-identity.js";
 
@@ -131,10 +131,11 @@ function mergeTerms(existing: StoryBible["translationTerms"], incoming: StoryBib
     const match = out.find((old) => old.original === item.original);
     if (!match) out.push(item);
     else {
-      // Original text is the stable key; preserve its established canonical translation.
+      // The cumulative glossary records the established decision, not every
+      // chapter's observations. The latter remain in each chapter's update.
       match.firstSeenChapter = Math.min(match.firstSeenChapter, item.firstSeenChapter);
       match.lastSeenChapter = Math.max(match.lastSeenChapter, item.lastSeenChapter);
-      if (item.notes && !match.notes.includes(item.notes)) match.notes = [match.notes, item.notes].filter(Boolean).join(" ");
+      if (!match.notes && item.notes) match.notes = item.notes;
     }
   }
   return out;
@@ -183,6 +184,9 @@ function mergeCanonicalHistory(existing: StoryBible, update: StoryBibleUpdate, c
   let minorReferences = structuredClone(existing.minorReferences ?? []);
 
   const ensure = (name: string, type: EntityType = "concept", originalName = "", description = "", aliases: string[] = [], status = "unknown", confidence?: number) => {
+    // Preserve existing protected aliases, but never add an extracted role or
+    // kinship word to a person's global identity.
+    if (type === "character") aliases = aliases.filter((alias) => !isGenericCharacterLabel(alias));
     const rawEntityId = stableId("ent", { type, identity: normalizeName(originalName || name) });
     const resolution = identityIndex.resolve([name, originalName, ...aliases], { expectedType: type });
     // A prior concept can have been promoted to a character without changing

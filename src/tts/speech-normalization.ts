@@ -228,9 +228,15 @@ export function stripFishLeadingHehe(text: string): string {
   return text.replace(/(^|[.!?\n“"‘'])([ \t]*)he(?:he)+(?:[ \t]+he(?:he)+)*[ \t]*(?:[,!…]+|\.{3,})[ \t]*(?=\p{L})/gimu, "$1$2");
 }
 
+/** Remove word-attached dangling dashes from Fish delivery text. Keep dashes
+ * between words and spaced dialogue interruptions intact. */
+export function stripFishDanglingDashes(text: string): string {
+  return text.replace(/(?<=\p{L})[-‐‑‒–—]+(?=[!?.,;:…。！？；：]|[ \t]*(?:[”"’']?[ \t]*\r?$))/gmu, "");
+}
+
 export function normalizeSpeechForProvider(text: string, language: string, narrationSettings: Parameters<typeof speechNormalizationSettingsFromNarration>[0], provider?: TTSProvider, model?: string) {
   const strategy = provider?.vocalizationStrategy?.(model) ?? { kind: "safe_normalize" as const };
-  const input = provider?.name === "fish" ? stripFishLeadingHehe(stripStandaloneEllipsisLines(text)) : text;
+  const input = provider?.name === "fish" ? stripFishDanglingDashes(stripFishLeadingHehe(stripStandaloneEllipsisLines(text))) : text;
   return speechNormalizationFingerprint(input, language, speechNormalizationSettingsFromNarration(narrationSettings), provider ? { ...strategy, provider: provider.name } : strategy);
 }
 

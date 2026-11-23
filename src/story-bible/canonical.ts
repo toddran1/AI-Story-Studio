@@ -1,3 +1,4 @@
+import { loadIdentityReveals } from "./identity-reveals.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CanonicalEntity, EntityType, StoryBible, canonicalEntitySchema, localizedNamingSchema, storyBibleSchema, visualEvidenceDecisionSchema } from "../domain/story-bible.js";
@@ -8,7 +9,7 @@ import { readJsonIfExists } from "../storage/story-files.js";
 import { normalizeEntityName } from "./updater.js";
 import { rebuildStoryBibleBeforeChapter } from "./rebuild.js";
 import { boundedMinorReferenceEvidence } from "./minor-reference-evidence.js";
-import { effectiveEntityIdentity } from "./entity-identity.js";
+import { effectiveEntityIdentity, normalizeAliasSpelling, uniqueIdentityNames } from "./entity-identity.js";
 
 const overrideSchema = z.object({ canonicalName: z.string().trim().min(1).max(300).optional(), type: canonicalEntitySchema.shape.type.optional(), aliases: z.array(z.string().trim().min(1).max(300)).max(100).optional(), canonicalNameLocked: z.boolean().optional(), notes: z.string().max(10_000).optional(), status: z.string().max(500).optional(), preferredNarrationName: z.string().trim().min(1).max(300).nullable().optional(), aliasNarrationRules: canonicalEntitySchema.shape.aliasNarrationRules.removeDefault().optional(), localizedNaming: localizedNamingSchema.nullable().optional(), pronunciation: canonicalEntitySchema.shape.pronunciation.unwrap().nullable().optional(), visualProfilePolicy: canonicalEntitySchema.shape.visualProfilePolicy.optional(), snapshot: canonicalEntitySchema.optional(), updatedAt: z.string() });
 const manualMergeSchema = z.object({ id: z.string().uuid(), targetEntityId: z.string(), sourceEntityIds: z.array(z.string()).min(1), targetName: z.string().optional(), sourceNames: z.array(z.string()).optional(), reason: z.string().min(1), kind: z.enum(["standard", "narration_rendering_duplicate"]).default("standard"), createdAt: z.string(), undoneAt: z.string().optional() });
@@ -273,7 +274,7 @@ export async function applyCanonicalOverlay(root: string, slug: string, input: S
       const incoming = [source.canonicalName, ...source.aliases].filter((alias) => mergeKind !== "narration_rendering_duplicate" || !narrationNames.has(normalizeEntityName(alias)));
       laterMergeAliases.set(targetId, [...(laterMergeAliases.get(targetId) ?? []), ...incoming]);
     }
-    target.aliases = unique([...target.aliases, ...(mergeKind === "narration_rendering_duplicate" && narrationNames.has(normalizeEntityName(source.canonicalName)) ? [] : [source.canonicalName]), ...source.aliases.filter((alias) => mergeKind !== "narration_rendering_duplicate" || !narrationNames.has(normalizeEntityName(alias)))]);
+    target.aliases = uniqueIdentityNames([...target.aliases, ...(mergeKind === "narration_rendering_duplicate" && narrationNames.has(normalizeEntityName(source.canonicalName)) ? [] : [source.canonicalName]), ...source.aliases.filter((alias) => mergeKind !== "narration_rendering_duplicate" || !narrationNames.has(normalizeEntityName(alias)))]);
     target.description = mergeText(target.description, source.description);
     target.notes = mergeText(target.notes, source.notes);
     if (target.status === "unknown" && source.status !== "unknown") target.status = source.status;
@@ -293,10 +294,13 @@ export async function applyCanonicalOverlay(root: string, slug: string, input: S
   // Only merges made after that edit may contribute additional aliases.
   for (const entity of bible.canonicalEntities) {
     const override = overlay.overrides[entity.id];
-    if (override?.aliases === undefined) continue;
-    entity.aliases = effectiveEntityIdentity(entity, { aliases: [...override.aliases, ...(laterMergeAliases.get(entity.id) ?? [])] }).aliases;
-    const aliases = new Set(entity.aliases.map(normalizeEntityName));
-    entity.aliasNarrationRules = entity.aliasNarrationRules.filter((rule) => aliases.has(normalizeEntityName(rule.alias)));
+    if (override?.aliases !== undefined) {
+      entity.aliases = effectiveEntityIdentity(entity, { aliases: [...override.aliases, ...(laterMergeAliases.get(entity.id) ?? [])] }).aliases;
+    }
+    // A saved target rule can refer to an alias supplied by the merge itself.
+    const aliases = new Set(entity.aliases.map(normalizeAliasSpelling));
+    entity.aliasNarrationRules = uniqueRules([...entity.aliasNarrationRules, ...(override?.aliasNarrationRules ?? [])])
+      .filter((rule) => aliases.has(normalizeAliasSpelling(rule.alias)));
   }
   bible.canonicalEntities = bible.canonicalEntities.filter((item) => !remap.has(item.id));
   for (const relation of bible.canonicalRelationships) {
@@ -369,6 +373,10 @@ export function previewCanonicalEntityUpdate(entity: CanonicalEntity, patch: unk
 export async function updateCanonicalEntity(root: string, slug: string, base: StoryBible, id: string, patch: unknown) { const effective = await applyCanonicalOverlay(root, slug, base); const entity = effective.bible.canonicalEntities.find((item) => item.id === id); if (!entity) throw new Error("Canonical entity was not found"); const input = resolveCanonicalEntityPatch(entity, patch); const paths = storyPaths(root, slug, 1); const overlay = canonicalOverlaySchema.parse((await readJsonIfExists(paths.bibleCanonicalManual)) ?? { version: 1, overrides: {}, merges: [] }); const value = { ...overlay.overrides[id], ...input, updatedAt: nextOverlayTimestamp(overlay) }; overlay.overrides[id] = { ...value, snapshot: applyOverride(structuredClone(entity), value) }; await atomicWriteJson(paths.bibleCanonicalManual, overlay); return applyCanonicalOverlay(root, slug, base); }
 export async function mergeCanonicalEntities(root: string, slug: string, base: StoryBible, targetEntityId: string, sourceEntityIds: string[], reason: string, options: { kind?: "standard" | "narration_rendering_duplicate" } = {}) {
   const ids = unique(sourceEntityIds).filter((id) => id !== targetEntityId);
+  const mergingIds = new Set([targetEntityId, ...ids]);
+  if ((await loadIdentityReveals(root, slug)).some(link => mergingIds.has(link.personaId) || mergingIds.has(link.identityId))) {
+    throw new Error("This character is part of a protected identity reveal.");
+  }
   const known = new Set(base.canonicalEntities.map((item) => item.id));
   if (!known.has(targetEntityId) || !ids.length || ids.some((id) => !known.has(id))) throw new Error("Merge must reference existing distinct entities");
   const paths = storyPaths(root, slug, 1);
@@ -424,9 +432,9 @@ export function namingMappingConflict(target: CanonicalEntity, source: Canonical
   const sourceName = source.localizedNaming?.fullName ?? source.preferredNarrationName;
   if (targetName && sourceName && targetName !== sourceName) return true;
   if (target.localizedNaming && source.localizedNaming && JSON.stringify(target.localizedNaming) !== JSON.stringify(source.localizedNaming)) return true;
-  const targetRules = new Map(target.aliasNarrationRules.map((rule) => [normalizeEntityName(rule.alias), rule]));
+  const targetRules = new Map(target.aliasNarrationRules.map((rule) => [normalizeAliasSpelling(rule.alias), rule]));
   return source.aliasNarrationRules.some((rule) => {
-    const current = targetRules.get(normalizeEntityName(rule.alias));
+    const current = targetRules.get(normalizeAliasSpelling(rule.alias));
     return current && JSON.stringify(current) !== JSON.stringify(rule);
   });
 }
@@ -493,5 +501,5 @@ function resolveMergeMap(merges: Array<z.infer<typeof manualMergeSchema>>) {
 function deduplicateRelationships(values: StoryBible["canonicalRelationships"]) { const output: typeof values = []; for (const value of values) { const match = output.find((item) => item.sourceEntityId === value.sourceEntityId && item.targetEntityId === value.targetEntityId && normalizeEntityName(item.type) === normalizeEntityName(value.type)); if (!match) output.push(value); else { match.startChapter = Math.min(match.startChapter, value.startChapter); match.endChapter = match.endChapter === undefined || value.endChapter === undefined ? undefined : Math.max(match.endChapter, value.endChapter); match.state = match.state === "current" || value.state === "current" ? "current" : "historical"; match.confidence = Math.max(match.confidence ?? 0, value.confidence ?? 0) || undefined; match.locked ||= value.locked; if (value.origin === "manual") match.origin = "manual"; match.provenance = uniqueObjects([...match.provenance, ...value.provenance]); } } return output; }
 function unique(values: string[]) { const seen = new Set<string>(); return values.filter((value) => { const key = value.normalize("NFKD").toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); if (!key || seen.has(key)) return false; seen.add(key); return true; }); }
 function uniqueObjects<T>(values: T[]) { return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()]; }
-function uniqueRules(values: CanonicalEntity["aliasNarrationRules"]) { return [...new Map(values.map((value) => [normalizeEntityName(value.alias), value])).values()]; }
+function uniqueRules(values: CanonicalEntity["aliasNarrationRules"]) { return [...new Map(values.map((value) => [normalizeAliasSpelling(value.alias), value])).values()]; }
 function mergeText(left: string, right: string) { if (!right || left.includes(right)) return left; return [left, right].filter(Boolean).join(" ").slice(0, 8000); }

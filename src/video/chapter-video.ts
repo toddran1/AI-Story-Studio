@@ -1,3 +1,4 @@
+import { activeIdentityReveals, cutAtIdentityReveals, loadIdentityReveals, readRevealAlignment, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal } from "../story-bible/identity-reveals.js";
 import { commitRenderedVideo } from "./commit.js";
 import { selectedMotionAsset } from "./motion-assets.js";
 import { sceneMotionContext, type SceneMotionContext } from "./scene-motion.js";
@@ -32,6 +33,10 @@ export async function renderStoredChapterVideo(options: { root: string; story: S
   chapter.audio = resolved.audio;
   const audioArtifact = await inspectStageArtifact(options.root, options.story.slug, options.chapter, "audioMastering");
   if (audioArtifact.availability !== "available" || !chapter.audio) throw new VideoError(`Chapter ${options.chapter} audio is not mastered`);
+  const reveals = activeIdentityReveals(await loadIdentityReveals(options.root, options.story.slug), options.chapter);
+  const chapterTitle = chapter.translatedTitle ?? chapter.originalTitle;
+  const visibleTitle = showsHiddenIdentity(chapterTitle ?? "", reveals) ? undefined : chapterTitle;
+  if (reveals.length) verifyNarrationReveal(await readFile(paths.narration, "utf8"), reveals, options.chapter);
   const configuredSubtitles = options.story.video.subtitleMode !== "none";
   const subtitleArtifact = configuredSubtitles ? await inspectStageArtifact(options.root, options.story.slug, options.chapter, "subtitles") : undefined;
   const subtitleReady = subtitleArtifact?.availability === "available" && await fileIsNonEmpty(paths.subtitlesSrt);
@@ -42,11 +47,11 @@ export async function renderStoredChapterVideo(options: { root: string; story: S
   if (audioArtifact.freshness === "stale") warnings.push(stalePrerequisiteWarning("audioMastering"));
   if (needsSubtitles && subtitleArtifact?.freshness === "stale") warnings.push(stalePrerequisiteWarning("subtitles"));
   if (configuredSubtitles && !needsSubtitles) warnings.push("Subtitles are unavailable; rendering this Chapter without subtitles.");
-  const sceneArtwork = await approvedSceneArtwork(options.root, options.story, options.chapter, chapter.audio.durationSeconds); const availableCover = await findCover(options.root, options.story.slug); const cover = sceneArtwork ? undefined : options.story.video.backgroundMode === "gradient" ? undefined : availableCover; const backgroundFingerprint = sceneArtwork ? fingerprint(sceneArtwork.map((item) => ({ id: item.id, durationSeconds: item.durationSeconds, fingerprint: item.fingerprint, videoTreatment: item.videoTreatment, motionContext: item.motionContext, clip: item.clip }))) : cover ? await fileFingerprint(cover) : "generated-fallback-v1"; const audioFingerprint = await fileFingerprint(paths.audio); const subtitleFileFingerprint = needsSubtitles ? await fileFingerprint(paths.subtitlesSrt) : undefined; const inputFingerprint = videoFingerprint(audioFingerprint, subtitleFileFingerprint, backgroundFingerprint, videoSettings, chapter.translatedTitle ?? chapter.originalTitle, options.story.title);
+  const sceneArtwork = await approvedSceneArtwork(options.root, options.story, options.chapter, chapter.audio.durationSeconds); const availableCover = await findCover(options.root, options.story.slug); const cover = sceneArtwork ? undefined : options.story.video.backgroundMode === "gradient" ? undefined : availableCover; const backgroundFingerprint = sceneArtwork ? fingerprint(sceneArtwork.map((item) => ({ id: item.id, durationSeconds: item.durationSeconds, fingerprint: item.fingerprint, videoTreatment: item.videoTreatment, motionContext: item.motionContext, clip: item.clip }))) : cover ? await fileFingerprint(cover) : "generated-fallback-v1"; const audioFingerprint = await fileFingerprint(paths.audio); const subtitleFileFingerprint = needsSubtitles ? await fileFingerprint(paths.subtitlesSrt) : undefined; const inputFingerprint = videoFingerprint(audioFingerprint, subtitleFileFingerprint, backgroundFingerprint, videoSettings, visibleTitle, options.story.title);
   const belowTarget = sceneArtwork ? await artworkBelowCanvas(sceneArtwork, videoSettings) : false; if (belowTarget) warnings.push(`Chapter ${options.chapter} visual sources are below the ${videoSettings.width}x${videoSettings.height} canvas; FFmpeg will scale it up.`);
   const currentOutput = await fileFingerprint(paths.video); if (!options.force && chapter.stages.video.status === "complete" && chapter.stages.video.fingerprint === inputFingerprint && currentOutput === chapter.stages.video.outputFingerprint && chapter.video) { options.onEvent?.({ status: "reused", chapter: options.chapter, state: chapter.stages.video }); return { chapter, reused: true, cover: Boolean(cover), scenes: sceneArtwork?.length ?? 0, warnings, belowTargetResolution: belowTarget }; }
   const started = Date.now(); const previousVideo = chapter.video; const previousStage = chapter.stages.video; chapter.stages.video = { status: "running", provider: "ffmpeg", model: options.processor.version, fingerprint: inputFingerprint, startedAt: new Date().toISOString() }; await persist(paths.chapterMeta, chapter); const staged = `${paths.video}.stage-${randomUUID()}.mp4`;
-  try { options.onEvent?.({ status: "started", chapter: options.chapter, state: chapter.stages.video }); const input: ChapterVideoInput = { audio: paths.audio, subtitles: needsSubtitles ? paths.subtitlesSrt : undefined, cover, sceneArtwork: sceneArtwork?.map(({ path, durationSeconds, videoTreatment, motionContext, clip }) => ({ path, durationSeconds, videoTreatment, motionContext, clip })), storyTitle: options.story.title, chapterLabel: `Chapter ${options.chapter}`, chapterTitle: chapter.translatedTitle ?? chapter.originalTitle, audioDurationSeconds: chapter.audio.durationSeconds }; const probe = await options.processor.render(input, staged, videoSettings); await commitRenderedVideo(staged, paths.video, async outputFingerprint => { chapter.video = { durationSeconds: probe.durationSeconds, codec: probe.videoCodec, width: probe.width, height: probe.height }; chapter.stages.video = { ...chapter.stages.video, status: "complete", outputFingerprint, completedAt: new Date().toISOString(), durationMs: Date.now() - started }; await persist(paths.chapterMeta, chapter); });
+  try { options.onEvent?.({ status: "started", chapter: options.chapter, state: chapter.stages.video }); const input: ChapterVideoInput = { audio: paths.audio, subtitles: needsSubtitles ? paths.subtitlesSrt : undefined, cover, sceneArtwork: sceneArtwork?.map(({ path, durationSeconds, videoTreatment, motionContext, clip }) => ({ path, durationSeconds, videoTreatment, motionContext, clip })), storyTitle: options.story.title, chapterLabel: `Chapter ${options.chapter}`, chapterTitle: visibleTitle, audioDurationSeconds: chapter.audio.durationSeconds }; const probe = await options.processor.render(input, staged, videoSettings); await commitRenderedVideo(staged, paths.video, async outputFingerprint => { chapter.video = { durationSeconds: probe.durationSeconds, codec: probe.videoCodec, width: probe.width, height: probe.height }; chapter.stages.video = { ...chapter.stages.video, status: "complete", outputFingerprint, completedAt: new Date().toISOString(), durationMs: Date.now() - started }; await persist(paths.chapterMeta, chapter); });
   } catch (error) { await rm(staged, { force: true }); chapter.video = previousVideo; const failureMessage = error instanceof Error ? error.message : String(error); chapter.stages.video = previousVideo && previousStage.status === "complete" ? previousStage : { ...previousStage, status: "failed", durationMs: Date.now() - started, error: { message: failureMessage } }; await persist(paths.chapterMeta, chapter); throw new VideoError(`Chapter ${options.chapter} video rendering failed: ${failureMessage}`, { cause: error }); }
   options.onEvent?.({ status: "completed", chapter: options.chapter, state: chapter.stages.video });
   return { chapter, reused: false, cover: Boolean(cover), scenes: sceneArtwork?.length ?? 0, warnings, belowTargetResolution: belowTarget };
@@ -71,9 +76,16 @@ async function approvedSceneArtwork(root: string, story: Story, chapter: number,
     throw new VideoError(`Chapter ${chapter} has rejected scene artwork; select usable artwork before rendering.`);
   }
   const timeline = retimeScenesToDuration(enabled, durationSeconds);
+  const reveals = await loadIdentityReveals(root, slug);
+  const narration = reveals.length ? await readFile(storyPaths(root, slug, chapter).narration, "utf8") : "";
+  const aligned = reveals.some(link => link.revealChapter === chapter) ? await readRevealAlignment(root, slug, chapter, narration) : undefined;
+  const hidden = timeline.map(scene => {
+    const artworkPrompt = backingArtworkVersion(scene)?.prompt ?? scene.artwork.prompt ?? scene.visualPrompt;
+    return verifySceneReveal({ ...scene, visualPrompt: artworkPrompt }, narration, reveals, chapter, aligned);
+  });
   const originalScenes = new Map(enabled.map(scene => [scene.id, scene]));
   const result: Array<{ id: string; path: string; durationSeconds: number; fingerprint: string; videoTreatment?: SceneVideoTreatment; motionContext: SceneMotionContext; clip?: { path: string; durationSeconds: number; fingerprint: string; width: number; height: number } }> = [];
-  for (const scene of timeline) {
+  for (const scene of cutAtIdentityReveals(timeline, hidden)) {
     if (!scene.artwork.imageFingerprint) {
       throw new VideoError(`Approved artwork for Scene ${scene.id} is missing recorded fingerprint.`);
     }

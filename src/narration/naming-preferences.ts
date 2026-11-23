@@ -1,6 +1,7 @@
 import { identityNames, needsContextualNameResolution, identitySpans, narrationNameScopeGuidance } from "./name-scope.js";
 import { preferShortNameGuidance } from "./naming-guidance.js";
 import type { CanonicalEntity } from "../domain/story-bible.js";
+import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
 type NamingRule = { alias?: unknown; behavior?: unknown; replacement?: unknown };
 type NamingEntity = {
@@ -101,7 +102,7 @@ function namingEntities(context: unknown): NamingEntity[] {
 export function narrationNameRequirements(context: unknown): string {
   const lines = namingEntities(context).flatMap((entity) => {
     const canonical = stringValue(entity.canonicalName);
-    if (!canonical) return [];
+    if (!canonical || isGenericCharacterLabel(canonical)) return [];
     const localized = entity.localizedNaming && typeof entity.localizedNaming === "object" ? entity.localizedNaming as { usageMode?: unknown; fullName?: unknown; shortName?: unknown; preferShortName?: unknown } : undefined;
     const form = localized?.usageMode === "always_full" ? stringValue(localized.fullName) : localized?.usageMode === "always_short" ? stringValue(localized.shortName) : localized ? undefined : stringValue(entity.preferredNarrationName);
     const base = form ? `${canonical} → ${form} (required in narration)` : localized ? `${canonical}: localized ${String(localized.usageMode)}; full ${stringValue(localized.fullName) ?? "—"}, short ${stringValue(localized.shortName) ?? "—"} (choose by context)` : "";
@@ -109,7 +110,7 @@ export function narrationNameRequirements(context: unknown): string {
       if (!raw || typeof raw !== "object") return [];
       const rule = raw as NamingRule;
       const alias = stringValue(rule.alias);
-      if (!alias) return [];
+      if (!alias || needsContextualNameResolution(alias)) return [];
       if (rule.behavior === "no_override") return [`${alias}: preserve when used contextually`];
       if (rule.behavior === "custom") return [`${alias} → ${stringValue(rule.replacement) ?? "?"} (required custom alias)`];
       return form ? [`${alias} → ${form} (required alias)`] : [];

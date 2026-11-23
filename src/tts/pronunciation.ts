@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { buildPronunciationDictionary, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
+import { buildPronunciationDictionary, buildToneMarkedPinyinRules, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
 import { pronunciationSchema, hasActivePronunciation, type CanonicalEntity, type EntityPronunciation } from "../domain/story-bible.js";
 import type { LLMProvider } from "../llm/provider.js";
 import type { StageModelConfig } from "../domain/provider.js";
 import { fingerprint } from "../utils/hash.js";
 import { logger } from "../utils/logger.js";
+import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 import type { TTSProvider } from "./provider.js";
 
 export const PRONUNCIATION_VERSION = "pronunciation-v2-preserve-titles";
@@ -42,6 +43,7 @@ export type PronunciationCapabilities = { ipa?: boolean; dictionary?: boolean; s
 export function pronunciationProvider(provider: TTSProvider, entities: readonly CanonicalEntity[], policy: PronunciationPolicy = {}): TTSProvider {
   const conflicts: Record<string, string[]> = Object.create(null);
   const dictionary = buildPronunciationDictionary(entities, policy, conflicts);
+  const pinyinRules = provider.name === "fish" ? buildToneMarkedPinyinRules(entities, policy) : [];
   const rulesForText = (text: string, exactChunk = false, occurrences?: PronunciationOccurrence[]) => {
     const spoken = exactChunk ? text : adaptPronunciationText(text, occurrences ?? resolvePronunciations(text, entities), provider.pronunciationCapabilities ?? {});
     // A manual spoken form can introduce a dictionary key (Kyrie -> Kyree).
@@ -49,13 +51,17 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
     // after provider preparation, with protected manual names left intact.
     return dictionaryForText(`${text}\n${spoken}`, dictionary);
   };
+  const pinyinForText = (text: string, exactChunk = false, occurrences?: PronunciationOccurrence[]) => {
+    const spoken = exactChunk ? text : adaptPronunciationText(text, occurrences ?? resolvePronunciations(text, entities), provider.pronunciationCapabilities ?? {});
+    return dictionaryForText(`${text}\n${spoken}`, pinyinRules);
+  };
   const protectedTerms = entities.flatMap(entity => {
     const configured = hasExplicitPronunciationGuidance(entity);
     return [
       ...(configured ? [entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, entity.pronunciation?.customPronunciation, entity.pronunciation?.phoneticHint] : []),
-    ].filter((name): name is string => Boolean(name));
+    ].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
   });
-  if (!dictionary.length && !entities.some(entity => hasActivePronunciation(entity.pronunciation))) return provider;
+  if (!dictionary.length && !pinyinRules.length && !entities.some(entity => hasActivePronunciation(entity.pronunciation))) return provider;
   return {
     name: provider.name, inputNormalizationVersion: provider.inputNormalizationVersion,
     pronunciationCapabilities: provider.pronunciationCapabilities,
@@ -63,11 +69,12 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
     vocalizationStrategy: provider.vocalizationStrategy?.bind(provider),
     resolveReferenceId: provider.resolveReferenceId?.bind(provider),
     validateConfiguration: () => provider.validateConfiguration(),
-    pronunciationFingerprint: text => { const rules = rulesForText(text); return rules.length ? fingerprint({ version: PRONUNCIATION_DICTIONARY_VERSION, rules, conflicts: rules.map(rule => conflicts[rule.text.toLowerCase()] ?? []) }) : undefined; },
+    pronunciationFingerprint: text => { const rules = rulesForText(text); const pinyin = pinyinForText(text); return rules.length || pinyin.length ? fingerprint({ version: PRONUNCIATION_DICTIONARY_VERSION, rules, conflicts: rules.map(rule => conflicts[rule.text.toLowerCase()] ?? []), ...(pinyin.length ? { pinyin } : {}) }) : undefined; },
     prepareSegments: provider.prepareSegments ? request => provider.prepareSegments!({ ...request, pronunciation: request.exactChunk ? [] : (request.pronunciation ?? resolvePronunciations(request.text, entities)) }) : undefined,
     synthesize: request => provider.synthesize({
       ...request,
       pronunciationDictionary: request.pronunciationDictionary ?? rulesForText(request.text, request.exactChunk, request.pronunciation),
+      pronunciationPinyinRules: request.pronunciationPinyinRules ?? pinyinForText(request.text, request.exactChunk, request.pronunciation),
       pronunciationProtectedTerms: request.pronunciationProtectedTerms ?? protectedTerms,
       pronunciationIdentityConflicts: request.pronunciationIdentityConflicts ?? conflicts,
       pronunciation: request.exactChunk ? [] : (request.pronunciation ?? resolvePronunciations(request.text, entities)),
@@ -79,32 +86,28 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
 export function resolvePronunciations(text: string, entities: readonly CanonicalEntity[]): PronunciationOccurrence[] {
   const candidates: PronunciationOccurrence[] = [];
   for (const entity of entities) {
+    // A record without usable guidance cannot change speech and must not veto
+    // a manual pronunciation for a duplicate or overlapping name.
+    const guidance = entity.pronunciation;
+    if (!guidance || !hasRenderablePronunciation(guidance)) continue;
+    const preferredNames = [entity.canonicalName, entity.preferredNarrationName,
+      entity.localizedNaming?.fullName, entity.localizedNaming?.shortName];
     const placeRoot = entity.type === "location" ? entity.canonicalName.replace(/\s+(City|Town|Village|Province)$/i, "") : undefined;
-    const names = new Set([entity.canonicalName, placeRoot, entity.originalName, ...entity.aliases,
-      entity.preferredNarrationName, entity.localizedNaming?.fullName, entity.localizedNaming?.shortName,
-      ...entity.aliasNarrationRules.filter(rule => rule.behavior === "custom").map(rule => rule.replacement)].filter((name): name is string => Boolean(name)));
+    // Identity aliases support context lookup. Only selected narration names
+    // may inherit a custom spoken form.
+    const forms = guidance.mode === "custom" ? preferredNames : [...preferredNames, placeRoot, entity.originalName, ...entity.aliases];
+    const names = new Set(forms.filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))));
     for (const name of names) {
-      const pattern = new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const form = guidance.mode === "custom" ? escaped.replace(/[ \t]+/gu, "[ \\t]+") : escaped;
+      const pattern = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${form}(?![\\p{L}\\p{M}\\p{N}_])`, "giu");
+      const localized = [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].some(value => value?.toLocaleLowerCase() === name.toLocaleLowerCase());
+      const preferred = entity.preferredNarrationName?.toLocaleLowerCase() === name.toLocaleLowerCase() && name.toLocaleLowerCase() !== entity.canonicalName.toLocaleLowerCase();
+      if (guidance.mode === "automatic" && (localized || preferred || entity.aliasNarrationRules.some(rule => rule.behavior === "custom" && rule.replacement?.toLocaleLowerCase() === name.toLocaleLowerCase()))) continue;
       for (const match of text.matchAll(pattern)) {
         const start = match.index!, end = start + match[0].length;
-        if (/[\p{L}\p{N}]/u.test(text.slice(Math.max(0, start - 1), start)) || /[\p{L}\p{N}]/u.test(text.slice(end, end + 1))) continue;
-        const localized = [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].some(value => value?.toLocaleLowerCase() === name.toLocaleLowerCase());
-        // Automatic source-language hints must not turn a localized English name back into its source name.
-        const preferred = entity.preferredNarrationName?.toLocaleLowerCase() === name.toLocaleLowerCase() && name.toLocaleLowerCase() !== entity.canonicalName.toLocaleLowerCase();
-        let pronunciation = entity.pronunciation ?? { mode: "automatic" as const };
+        let pronunciation = guidance;
         const shortName = entity.localizedNaming?.shortName;
-        // A custom narration alias is an intentional wording choice, not an
-        // alternative spelling of the full name. Preserve nicknames such as
-        // "Boss Ky" and "Friend Ash"; a nested localized name, if present,
-        // resolves separately with the appropriate short-name pronunciation.
-        if (!localized && !preferred && entity.aliasNarrationRules.some(rule => rule.behavior === "custom" && rule.replacement?.toLocaleLowerCase() === name.toLocaleLowerCase())) continue;
-        // Composite localized aliases such as "Old Asher" retain their address
-        // words. Let the nested short-name occurrence carry its own hint instead
-        // of replacing the entire alias with the full-name pronunciation.
-        if (pronunciation.mode === "custom" && shortName && !localized && !preferred) {
-          const escapedShort = shortName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          if (new RegExp(`(?<![\\p{L}\\p{N}])${escapedShort}(?![\\p{L}\\p{N}])`, "iu").test(name)) continue;
-        }
         if (pronunciation.mode === "custom" && shortName?.toLocaleLowerCase() === name.toLocaleLowerCase()) {
           const fullName = entity.localizedNaming?.fullName ?? entity.preferredNarrationName;
           const roots = fullName?.trim().split(/\s+/) ?? [];
@@ -122,7 +125,6 @@ export function resolvePronunciations(text: string, entities: readonly Canonical
             }
           }
         }
-        if ((localized || preferred) && pronunciation.mode === "automatic") continue;
         candidates.push({ entityId: entity.id, surfaceText: match[0], start, end, pronunciation, canonicalName: entity.canonicalName });
       }
     }
@@ -130,20 +132,44 @@ export function resolvePronunciations(text: string, entities: readonly Canonical
   candidates.sort((a, b) => a.start - b.start || b.end - a.end);
   const result: PronunciationOccurrence[] = [];
   for (const candidate of candidates) {
-    if (candidates.some(other => other.entityId !== candidate.entityId && other.start < candidate.end && other.end > candidate.start)) continue;
+    if (candidates.some(other => other.entityId !== candidate.entityId && other.start < candidate.end && other.end > candidate.start &&
+      // Equal spans and partial overlaps are ambiguous. A longer full name
+      // unambiguously owns its contained surname or short alias.
+      !(candidate.start <= other.start && candidate.end >= other.end && (candidate.start < other.start || candidate.end > other.end)))) continue;
     if (result.some(other => other.start < candidate.end && other.end > candidate.start)) continue;
-    if (hasActivePronunciation(entities.find(entity => entity.id === candidate.entityId)?.pronunciation)) result.push(candidate);
+    result.push(candidate);
   }
   return result;
 }
 
+function hasRenderablePronunciation(pronunciation: EntityPronunciation | undefined): boolean {
+  if (!pronunciation || !hasActivePronunciation(pronunciation)) return false;
+  if (pronunciation.mode === "custom") return Boolean(pronunciation.customPronunciation);
+  return (pronunciation.confidence === undefined || pronunciation.confidence >= .7) && Boolean(pronunciation.phoneticHint || pronunciation.ipa);
+}
+
 /** Only sound-relevant fields and referenced identities affect reuse. */
-export function pronunciationFingerprint(occurrences: readonly PronunciationOccurrence[]): string | undefined {
+export function pronunciationFingerprint(occurrences: readonly PronunciationOccurrence[], text?: string): string | undefined {
   if (!occurrences.length) return undefined;
   return fingerprint({ version: PRONUNCIATION_VERSION, occurrences: occurrences.map(({ entityId, canonicalName, surfaceText, start, end, pronunciation: p }) => ({
     entityId, canonicalName, surfaceText, start, end, language: p.sourceLanguage, original: p.originalText,
     romanization: p.romanization, ipa: p.ipa, hint: p.phoneticHint, mode: p.mode, custom: p.customPronunciation, hintEnabled: p.confidence === undefined || p.confidence >= .7,
+    ...(text && hasAlreadySpokenPrefix(text, { surfaceText, start }, p.mode === "custom" ? p.customPronunciation : p.phoneticHint) ? { alreadySpokenPrefix: true } : {}),
   })) });
+}
+
+/** A short alias can sit inside an already spoken full name. Replacing just the
+ * alias with a full-name hint would say the surname twice. */
+function hasAlreadySpokenPrefix(text: string, occurrence: Pick<PronunciationOccurrence, "surfaceText" | "start">, spoken: string | undefined): boolean {
+  const fold = (value: string) => value.normalize("NFD").replace(/\p{M}/gu, "").replace(/[ \t]+/gu, " ").toLocaleLowerCase();
+  const spokenWords = spoken?.trim().split(/[ \t]+/u) ?? [];
+  const surfaceWords = occurrence.surfaceText.trim().split(/[ \t]+/u);
+  if (spokenWords.length <= surfaceWords.length || fold(spokenWords.slice(-surfaceWords.length).join(" ")) !== fold(occurrence.surfaceText)) return false;
+  const before = text.slice(0, occurrence.start);
+  if (!/[ \t]$/u.test(before)) return false;
+  const line = before.slice(before.lastIndexOf("\n") + 1).trimEnd();
+  const prefix = spokenWords.slice(0, -surfaceWords.length);
+  return fold(line.split(/[ \t]+/u).slice(-prefix.length).join(" ")) === fold(prefix.join(" "));
 }
 
 /** Provider fallback works on a separate synthesis string, never the stored manuscript. */
@@ -173,6 +199,7 @@ export function adaptPronunciationText(text: string, occurrences: readonly Pronu
         if (matches.length !== 1 || roots.length !== hints.length) continue;
         rendered = `${title.prefix}${hints.slice(matches[0]!, matches[0]! + parts.length).join(" ")}`;
       }
+      if (hasAlreadySpokenPrefix(text, occurrence, rendered)) continue;
       result = result.slice(0, occurrence.start) + rendered + result.slice(occurrence.end);
     }
   }

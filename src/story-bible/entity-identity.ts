@@ -9,6 +9,13 @@ export function normalizeEntityName(value?: string | null): string {
     : "";
 }
 
+/** An unqualified address or role can refer to different people in different scenes. */
+export function isGenericCharacterLabel(value?: string | null): boolean {
+  if (!value) return false;
+  const label = value.normalize("NFKC").toLocaleLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/gu, " ").trim();
+  return /^(?:(?:old|young|little|elder|senior|junior) )?(?:family head|clan head|house head|patriarch|matriarch|master|mistress|grandpa|grandfather|grandma|grandmother|granny|granddad|father|mother|dad|mom|uncle|aunt|brother|sister|son|daughter|boy|girl|kid|child|baby|man|woman|old man|old woman)$/.test(label);
+}
+
 export const PERSON_HONORIFICS = new Set([
   "doctor",
   "dr",
@@ -177,13 +184,13 @@ export function effectiveEntityIdentity(entity: CanonicalEntity, override?: Iden
     view.canonicalName = override.canonicalName;
   }
   if (override.aliases !== undefined) {
-    view.aliases = uniqueIdentityNames(override.aliases.filter((name) => normalizeEntityName(name) !== normalizeEntityName(view.canonicalName)));
+    view.aliases = uniqueIdentityNames(override.aliases.filter((name) => normalizeAliasSpelling(name) !== normalizeAliasSpelling(view.canonicalName)));
   }
   if (override.preferredNarrationName !== undefined) view.preferredNarrationName = override.preferredNarrationName ?? undefined;
   if (override.localizedNaming !== undefined) view.localizedNaming = override.localizedNaming ? { ...override.localizedNaming } : undefined;
   if (override.aliasNarrationRules !== undefined) {
-    const aliases = new Set(view.aliases.map(normalizeEntityName));
-    view.aliasNarrationRules = [...new Map(override.aliasNarrationRules.filter((rule) => aliases.has(normalizeEntityName(rule.alias))).map((rule) => [normalizeEntityName(rule.alias), { ...rule }])).values()];
+    const aliases = new Set(view.aliases.map(normalizeAliasSpelling));
+    view.aliasNarrationRules = [...new Map(override.aliasNarrationRules.filter((rule) => aliases.has(normalizeAliasSpelling(rule.alias))).map((rule) => [normalizeAliasSpelling(rule.alias), { ...rule }])).values()];
   }
   return view;
 }
@@ -271,11 +278,15 @@ export function matchesSuppressedIdentity(
   return rawKeys.some((key) => narrationKeys.has(key));
 }
 
-function uniqueIdentityNames(names: string[]): string[] {
+export function normalizeAliasSpelling(name: string): string {
+  return name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase();
+}
+
+export function uniqueIdentityNames(names: string[]): string[] {
   const seen = new Set<string>();
   return names.filter((name) => {
     // Preserve distinct written aliases used by exact narration/pronunciation matching.
-    const key = name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase();
+    const key = normalizeAliasSpelling(name);
     if (!key || seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -355,6 +366,7 @@ export class EntityIdentityIndex {
     kind: EntityIdentityMatchKind,
   ) {
     if (!value) return;
+    if (entity.type === "character" && isGenericCharacterLabel(value)) return;
     const key = normalizeEntityName(value);
     if (!key) return;
 

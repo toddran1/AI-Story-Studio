@@ -31,6 +31,7 @@ import {
 } from "./canonical.js";
 import { areTypesIncompatible } from "./duplicate-detection.js";
 import { normalizeEntityName } from "./updater.js";
+import { isGenericCharacterLabel } from "./entity-identity.js";
 
 export interface PersistenceClassificationResult {
   disposition: PersistenceDisposition;
@@ -174,6 +175,14 @@ export function classifyEntityPersistenceSync(
         }
       }
     }
+  }
+
+  if (candidate.type === "character" && isGenericCharacterLabel(candidate.name) && !candidate.originalName) {
+    return {
+      disposition: "minor_reference",
+      confidence: 0.92,
+      reason: "Unqualified role or kinship label has no stable character identity.",
+    };
   }
 
   // 3. Protected / manual canonical decisions
@@ -340,7 +349,7 @@ export function classifyEntityPersistenceSync(
   // 9. Entity Type heuristics
   if (candidateType === "character") {
     // Check if it's a generic descriptor vs an actual character
-    const isGenericRole = /^(?:guard|soldier|servant|waiter|passerby|patrol|disciple|clerk)\s*#?\d*$/i.test(candidate.name.trim());
+    const isGenericRole = /^(?:guard|soldier|servant|waiter|passerby|patrol|disciple|clerk)\s*#?\d*$/i.test(candidate.name.trim()) || isGenericCharacterLabel(candidate.name);
     if (isGenericRole && !candidate.originalName) {
       return {
         disposition: "minor_reference",

@@ -695,7 +695,7 @@ export async function recheckChapterQa(deps: {
   const paths = storyPaths(root, story.slug, chapter);
   const [qaRaw, chapterRaw, source, translation, narration, qaContext] = await Promise.all([
     readJsonIfExists(paths.qa), readJsonIfExists(paths.chapterMeta), requireCurrentOriginal(root, story.slug, chapter),
-    readFile(paths.english, "utf8"), readFile(paths.narration, "utf8"), resolveStoredQaContext({ storyContext: paths.storyContext, chapter }),
+    readFile(paths.english, "utf8"), readFile(paths.narration, "utf8"), resolveStoredQaContext({ storyContext: paths.storyContext, chapter, root, slug: story.slug }),
   ]);
   if (!chapterRaw) throw new Error(`Chapter ${chapter} has no production metadata`);
   if (!translation.trim() || !narration.trim()) throw new Error(`Chapter ${chapter} needs a retained translation and narration before it can be rechecked`);

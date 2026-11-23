@@ -40,6 +40,7 @@ import { rebuildStoryBibleBeforeChapter } from "../story-bible/rebuild.js";
 import { ConfigurationError, PipelineError, QualityGateError, StorageError } from "./errors.js";
 import { AudioMasteringProcessor, FfmpegMasteringProcessor } from "../audio/mastering.js";
 import { masterStoredChapter } from "../audio/chapter-audio.js";
+import { activeIdentityReveals, identityRevealGuidance, loadIdentityReveals, scopeIdentityBible, showsHiddenIdentity, verifyIdentitySource, verifyNarrationReveal } from "../story-bible/identity-reveals.js";
 import { retrieveRelevantContext } from "../story-bible/retrieval.js";
 import { analyzeAndPersistContinuity } from "../story-bible/continuity.js";
 import { withUsageScope } from "../cost/context.js";
@@ -136,12 +137,18 @@ export class ChapterPipeline {
     const savedBible = await readJsonIfExists(paths.bible);
     if (savedBible) await backfillCanonicalSnapshots(options.root, options.story.slug, storyBibleSchema.parse(savedBible));
     let bible = await rebuildStoryBibleBeforeChapter(options.root, options.story.slug, options.chapter);
-    const eligibleSummaries = await loadEligibleSummaryContext(options.root, options.story.slug, options.chapter, source);
-    const baseTranslationContext = retrieveRelevantContext(bible, source, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries });
-    const translationContext = eligibleSummaries.length ? { ...baseTranslationContext, eligibleSummaries } : baseTranslationContext;
-    const narrationNamingEntities = await loadNarrationNamingEntities(options.root, options.story.slug);
-    const basePriorContext = retrieveRelevantContext(bible, source, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries, narrationNamingEntities: relevantNarrationNamingEntities(narrationNamingEntities, source, options.chapter, source) });
-    const priorContext = eligibleSummaries.length ? { ...basePriorContext, eligibleSummaries } : basePriorContext;
+    const revealRegistry = await loadIdentityReveals(options.root, options.story.slug);
+    const revealLinks = activeIdentityReveals(revealRegistry, options.chapter);
+    const narrationRevealLinks = revealRegistry.filter(link => link.firstChapter <= options.chapter);
+    verifyIdentitySource(source, revealLinks, options.chapter);
+    const identityContext = identityRevealGuidance(revealLinks, options.chapter);
+    const scopedBible = scopeIdentityBible(bible, revealLinks);
+    const eligibleSummaries = (await loadEligibleSummaryContext(options.root, options.story.slug, options.chapter, source)).filter(summary => !showsHiddenIdentity(summary, revealLinks));
+    const baseTranslationContext = retrieveRelevantContext(scopedBible, source, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries });
+    const translationContext = { ...baseTranslationContext, ...(eligibleSummaries.length ? { eligibleSummaries } : {}), ...(identityContext ? { identityRevealGuidance: identityContext } : {}) };
+    const narrationNamingEntities = (await loadNarrationNamingEntities(options.root, options.story.slug)).filter(entity => !showsHiddenIdentity(entity, revealLinks));
+    const basePriorContext = retrieveRelevantContext(scopedBible, source, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries, narrationNamingEntities: relevantNarrationNamingEntities(narrationNamingEntities, source, options.chapter, source) });
+    const priorContext = { ...basePriorContext, ...(eligibleSummaries.length ? { eligibleSummaries } : {}), ...(identityContext ? { identityRevealGuidance: identityContext } : {}) };
     // A selected-only run may use an existing stale context. Do not rewrite it
     // merely because it was read as part of a later-stage invocation.
     if (shouldRun("context")) await atomicWriteJson(paths.storyContext, priorContext);
@@ -308,6 +315,7 @@ export class ChapterPipeline {
       }
       const provider = this.llms.forStage(translationConfig);
       const result = await translate(provider, translationConfig, source, translationContext, options.story.sourceLanguage, options.story.outputLanguage);
+      verifyNarrationReveal(result.text, narrationRevealLinks, options.chapter);
       await atomicWrite(paths.english, result.text);
       chapter.counts.englishWords = wordCount(result.text);
       chapter.stages.translation.usage = result.usage;
@@ -318,9 +326,10 @@ export class ChapterPipeline {
 
     const chapterNaming = relevantNarrationNamingEntities(narrationNamingEntities, `${source}\n${english}`, options.chapter, source);
     const narrationContext = {
-      ...retrieveRelevantContext(bible, `${source}\n${english}`, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries, narrationNamingEntities: chapterNaming }),
+      ...retrieveRelevantContext(scopedBible, `${source}\n${english}`, options.chapter, { recentSummaryCount: options.story.context.recentChapterSummaries, narrationNamingEntities: chapterNaming }),
       narrationNamingEntities: selectNarrationNamingEntities(chapterNaming, `${source}\n${english}`, options.chapter, source),
       ...(eligibleSummaries.length ? { eligibleSummaries } : {}),
+      ...(identityContext ? { identityRevealGuidance: identityContext } : {}),
     };
 
     const narrationConfig = options.story.pipeline.narration;
@@ -337,6 +346,7 @@ export class ChapterPipeline {
       const context = { ...narrationContext, narrationNamingEntities: selectNarrationNamingEntities(bridged, `${source}\n${english}`, options.chapter, source) };
       const result = await polishNarration(provider, narrationConfig, english, options.story.outputLanguage, context, ttsConfig.provider, ttsConfig.model, options.story.narrationSettings.profanityMode, ttsConfig.deliveryIntensity, options.story.narrationSettings.includeChapterTitle !== false);
       const cleanNarration = stripDeliveryCues(result.text, ttsConfig.provider, ttsConfig.model);
+      verifyNarrationReveal(cleanNarration, narrationRevealLinks, options.chapter);
       if (!cleanNarration) throw new PipelineError("Narration delivery cues cannot replace the chapter's spoken narration");
       const previousNarration = await readTextIfExists(paths.narration);
       const previousNarrationTts = await readTextIfExists(paths.narrationTts);
@@ -368,11 +378,12 @@ export class ChapterPipeline {
       return cleanNarration;
     });
     let narration = narrationResult ?? await requireText(paths.narration, "narration");
+    verifyNarrationReveal(narration, narrationRevealLinks, options.chapter);
     if (options.stopAfter === "narration") { await persist(); return chapter; }
 
     const qaConfig = options.story.pipeline.qa;
     const qaDeterministicDeps = await loadQaDeterministicDependencies(options.root, options.story.slug);
-    const qaContext = await resolveStoredQaContext({ storyContext: paths.storyContext, chapter: options.chapter });
+    const qaContext = await resolveStoredQaContext({ storyContext: paths.storyContext, chapter: options.chapter, root: options.root, slug: options.story.slug });
     const qaDependencies = {
       source: ingestionFp, translation: fingerprint(english), narration: fingerprint(narration),
       context: qaContext.raw, config: qaFingerprintConfig(options.story), narrationSettings: narrationBehavior, prompt: QA_PROMPT_VERSION, mode: options.story.qaMode,
@@ -514,6 +525,7 @@ export class ChapterPipeline {
     // scene planning. Only Fish receives the model-specific delivery script.
     if (chapter.stages.narration.staleReason === SOURCE_NAME_HOLD_REASON) throw new ConfigurationError(SOURCE_NAME_HOLD_REASON);
     const ttsScript = (await readTextIfExists(paths.narrationTts))?.trim() || narration;
+    verifyNarrationReveal(stripDeliveryCues(ttsScript, ttsConfig.provider, ttsConfig.model), narrationRevealLinks, options.chapter);
     // A blank per-story voice intentionally inherits the environment default. Include
     // the resolved value in the fingerprint so a changed default cannot reuse audio
     // generated with a different voice.
@@ -545,7 +557,7 @@ export class ChapterPipeline {
       onQualityProgress,
     });
     const speech = normalizeSpeechForProvider(ttsScript, options.story.outputLanguage, options.story.narrationSettings, ttsProvider, ttsConfig.model);
-    const pronunciationFp = fingerprint({ entity: pronunciationFingerprint(resolvePronunciations(speech.normalized.text, pronunciationData.entities)), dictionary: ttsProvider.pronunciationFingerprint?.(speech.normalized.text) });
+    const pronunciationFp = fingerprint({ entity: pronunciationFingerprint(resolvePronunciations(speech.normalized.text, pronunciationData.entities), speech.normalized.text), dictionary: ttsProvider.pronunciationFingerprint?.(speech.normalized.text) });
     const referenceId = ttsProvider.resolveReferenceId?.(ttsConfig.referenceId) ?? ttsConfig.referenceId;
     const bleepStrongProfanity = options.story.narrationSettings.bleepStrongProfanity === true;
     // Verification-policy settings change whether verification runs, not what is

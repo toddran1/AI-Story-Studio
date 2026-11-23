@@ -1,10 +1,12 @@
+import { textCountGuidance } from "../translation/text-count-guidance.js";
 import { narrationNameScopeGuidance } from "../narration/name-scope.js";
 import { preferShortNameGuidance } from "../narration/naming-guidance.js";
 import { silentReactionGuidance } from "../narration/silent-reactions.js";
 import type { NarrationProfanityMode } from "../domain/story.js";
 import type { CanonicalEntity, StoryBible } from "../domain/story-bible.js";
+import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const QA_PROMPT_VERSION = "16-identity-scoped-names";
+export const QA_PROMPT_VERSION = "17-text-counts";
 
 export const qaIdentityInstructions = `CHARACTER IDENTITY VERIFICATION — REQUIRED SOURCE CHECK:
 Compare SOURCE -> TRANSLATION and SOURCE -> NARRATION independently. Agreement between the two English artifacts does not establish correctness: narration can inherit a translation's mistake. Check every clear character reference, not just the spelling of names or the first correct mention.
@@ -36,6 +38,9 @@ export const qaInstructions = `Act as a strict bilingual fiction quality-control
 ${silentReactionGuidance}
 
 ${qaIdentityInstructions}
+
+${textCountGuidance}
+For each potentially mismatched count, compare both artifacts independently to the source. Quote the counted expression and its unit from each affected artifact. Accept correctly qualified source counts and count-neutral wording that preserves meaning. Flag a changed source count or unit even if the new count matches the English words shown. Do not flag script or tokenization differences alone.
 
 DIALOGUE AND FORMATTING TOLERANCE: Evaluate speech content, speaker attribution, sequence, and meaningful pauses rather than matching visual line breaks, paragraph counts, or quotation-block counts. Consecutive lines from the same speaker may be regrouped into one quotation or paragraph, and speech may be attached to its attribution sentence, when every utterance retains its meaning and order and no intervening action, speaker change, or deliberate interruption is lost. These harmless presentation changes are authorized audiobook polish: do not report them as dialogue, narrationFidelity, completeness, or formatting issues, do not lower the score for them, and do not label them warn or fail. For example, the same speaker's separate quotations "Cut the crap! The earlier we leave, the earlier we finish!" and "If we leave too late, I'm afraid we'll run into unnecessary trouble!" may become one continuous quotation with both sentences intact. Similarly, the same speaker's "Didn't you say that with you around... there wouldn't be any issues?", "Why would there still be trouble?", and "Are you messing with me?" may form one quotation retaining all three questions. A different paragraph layout alone is not evidence of lost pacing or fidelity. Still flag dropped or materially changed speech, merged speaker turns that misattribute or obscure who is speaking, reordered exchanges, narration/action swallowed into dialogue, missing meaningful interruptions or pauses, unbalanced quotation marks, and punctuation damage that changes meaning or makes speech boundaries unclear. Use the source and surrounding context to verify speaker turns; do not infer different speakers solely from separate quotation blocks. Any formatting finding must identify the concrete reading, meaning, or speaker-boundary defect beyond cosmetic layout.
 
@@ -70,7 +75,8 @@ export function authorizedNarrationNaming(context: StoryBible | CanonicalEntity[
   for (const entity of entities) {
     const identity = [`canonical "${entity.canonicalName}"`];
     if (entity.originalName) identity.push(`original "${entity.originalName}"`);
-    if (entity.aliases.length) identity.push(`aliases ${entity.aliases.map((alias) => `"${alias}"`).join(", ")}`);
+    const identityAliases = entity.aliases.filter((alias) => entity.type !== "character" || !isGenericCharacterLabel(alias));
+    if (identityAliases.length) identity.push(`aliases ${identityAliases.map((alias) => `"${alias}"`).join(", ")}`);
     lines.push(`- Entity ${entity.id} (${entity.type}): identity names are ${identity.join("; ")}.`);
     if (entity.localizedNaming) {
       const naming = entity.localizedNaming;
@@ -81,6 +87,7 @@ export function authorizedNarrationNaming(context: StoryBible | CanonicalEntity[
       lines.push(`  Authorized narration rendering: Preferred Narration Name "${entity.preferredNarrationName}" replaces the canonical name, original name, and ordinary aliases only where they refer to this entity, including inside spoken dialogue. Shared words or phrases referring to ordinary things, other entities, or parts of longer names must remain unchanged.`);
     }
     for (const rule of entity.aliasNarrationRules) {
+      if (entity.type === "character" && isGenericCharacterLabel(rule.alias)) continue;
       const behavior = rule.behavior === "no_override" ? "keeps normal contextual behavior (no forced replacement)" : rule.behavior === "custom" ? `is rendered as the custom phrase "${rule.replacement}"` : `is rendered as the authorized narration name`;
       lines.push(`  Alias rule: the alias "${rule.alias}" ${behavior}.`);
     }

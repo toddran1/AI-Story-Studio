@@ -1,3 +1,4 @@
+import type { QueuedOpenAiMode } from "../../../src/llm/openai/queued-processing.js";
 import { useEffect, useRef, useState } from "react";
 import { formatChapterSelection, parseChapterSelection } from "../../../src/batch/range.js";
 import { BATCH_STAGES, STAGE_SELECTION_PRESETS, type BatchStage } from "../../../src/studio/stage-selection.js";
@@ -34,6 +35,7 @@ export function BatchProcessingPanel(props: Props) {
   const [editingExpression, setEditingExpression] = useState(false);
   // Dispatch is deliberately opt-in: no stage is selected until the operator chooses it.
   const [stages, setStages] = useState<BatchStage[]>([]);
+  const [openAiProcessing, setOpenAiProcessing] = useState<QueuedOpenAiMode>("standard");
   const [mode, setMode] = useState<StageExecutionMode>("selected");
   const [force, setForce] = useState(false);
   const [continueOnError, setContinueOnError] = useState(false);
@@ -45,7 +47,7 @@ export function BatchProcessingPanel(props: Props) {
   const [activeOperationCount, setActiveOperationCount] = useState(0);
   const [result, setResult] = useState<any>();
   const watcher = useRef<(() => void) | undefined>(undefined);
-  const selectionKey = JSON.stringify({ slug: props.slug, chapters: props.selectedChapters, stages, mode, force, continueOnError });
+  const selectionKey = JSON.stringify({ slug: props.slug, chapters: props.selectedChapters, stages, mode, force, continueOnError, ...(openAiProcessing === "standard" ? {} : { openAiProcessing }) });
   const currentSelection = useRef(selectionKey); currentSelection.current = selectionKey;
   const previewRequest = useRef(0), latestRun = useRef("");
   const previewAbort = useRef<AbortController>();
@@ -60,7 +62,7 @@ export function BatchProcessingPanel(props: Props) {
     catch (value) { setError(value instanceof Error ? value.message : String(value)); }
   };
   const chooseChapters = (action: () => void) => { setEditingExpression(false); setError(""); action(); };
-  const request = () => ({ chapters: props.selectedChapters, stages, mode, force, continueOnError });
+  const request = () => ({ chapters: props.selectedChapters, stages, mode, force, continueOnError, ...(openAiProcessing === "standard" ? {} : { openAiProcessing }) });
   const cancelPreview = () => { previewRequest.current++; previewAbort.current?.abort(); previewAbort.current = undefined; setPlanning(false); setPreview(undefined); setError(""); };
   const createPreview = async () => {
     previewAbort.current?.abort();
@@ -150,6 +152,17 @@ export function BatchProcessingPanel(props: Props) {
         <div className="batch-toggles">
           <label><input type="checkbox" checked={force} onChange={(event) => setForce(event.target.checked)} /><span><b>Regenerate selected stages</b><small>Regenerate selected stages even when a usable artifact already exists.</small></span></label>
           <label><input type="checkbox" checked={continueOnError} onChange={(event) => setContinueOnError(event.target.checked)} /><span><b>Continue past failures</b><small>Continue processing other chapters when one chapter fails.</small></span></label>
+        </div>
+        <div className="batch-openai-processing">
+          <label htmlFor="batch-openai-processing">OpenAI text processing</label>
+          <select id="batch-openai-processing" value={openAiProcessing} aria-describedby="batch-openai-help"
+            onChange={(event) => setOpenAiProcessing(event.target.value as QueuedOpenAiMode)}>
+            <option value="standard">Standard (default)</option>
+            <option value="2h">2-hour background · 30% less</option>
+            <option value="8h">8-hour background · 40% less</option>
+            <option value="24h">24-hour Batch · 50% less</option>
+          </select>
+          <small id="batch-openai-help">Discounts apply to eligible OpenAI text requests. Windows are per request, so a full chapter job may take longer.</small>
         </div>
         <div className="batch-actions">
           <div className="batch-plan-status"><span className={preview ? "ready" : ""} />{preview ? `Plan ${preview.fingerprint.slice(0, 8)} ready` : "Preview required before running"}</div>

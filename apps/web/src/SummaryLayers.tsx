@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { api, post, put, type Job, type StorySummary } from "./api.js";
 import { estimateSummaryMinutes, SUMMARY_WORDS_PER_MINUTE } from "../../../src/summaries/types.js";
 import { SummaryMusicExports } from "./SummaryMusicExports.js";
@@ -46,12 +46,12 @@ export function SummaryLayers({ slug, summary, busy, children, onChange, onGener
   return <div className="summary-layers"><nav className="summary-layer-tabs" aria-label="Summary layers">
     {(["summary", "narration", "audio", "scenes", "artwork", "video"] as const).map((value) => <button key={value} aria-pressed={tab === value} className={tab === value ? "active" : ""} onClick={() => { setFocusSceneId(undefined); setTab(value); }}>{value[0]!.toUpperCase() + value.slice(1)}<small>{value === "summary" ? "Canonical text" : summary[value]?.status ?? "Not generated"}</small></button>)}
   </nav>
-    {tab === "summary" ? <><div className="summary-layer-note">Canonical recap · naming and voice settings do not change this text.<a className="button" download href={download("summary")}>Download TXT</a></div>{children}</> : tab === "narration" ? <div className="summary-media-editor">
+    {tab === "summary" ? <><div className="summary-layer-note">Canonical recap · naming and voice settings do not change this text.<a className="button" download href={download("summary")}>Download TXT</a></div>{children}</> : tab === "narration" ? <div className="summary-media-editor summary-narration-editor">
       <header><span className="eyebrow">Text used for audio</span><h3>Narration recap</h3><p>Uses this book’s localization, preferred names, alias rules, and narration preferences.</p></header>
-      <div className="summary-meta"><span>{summary.narration?.status ?? "Not generated"}</span>{summary.narration?.manuallyEdited && <span>Manual edit</span>}<span>About {estimateSummaryMinutes(text).toFixed(1)} minutes · 150 words/min</span>{summary.narration?.model && <span>{summary.narration.provider} · {summary.narration.model}</span>}</div>
+      <div className="summary-meta"><span>{summary.narration?.status ?? "Not generated"}</span>{summary.narration?.manuallyEdited && <span>Manual edit</span>}{text.trim() && <span>About {estimateSummaryMinutes(text).toFixed(1)} minutes · 150 words/min</span>}{summary.narration?.model && <span>{summary.narration.provider} · {summary.narration.model}</span>}</div>
       {summary.narration?.reviewRequired && <div className="summary-media-warning">Naming or narration settings changed. Your manual text is preserved; review and retain it, or regenerate.</div>}
       {summary.narration?.error && <div className="error-box">{summary.narration.error}</div>}
-      <textarea aria-label="Edit summary narration" value={text} onChange={(event) => setText(event.target.value)} placeholder="Generate narration from the canonical summary first." />
+      <textarea className={summary.narration?.text ? undefined : "summary-narration-empty"} aria-label="Edit summary narration" value={text} onChange={(event) => setText(event.target.value)} placeholder="Generate narration from the canonical summary first." />
       {spokenText && spokenText !== text && <details className="spoken-text-preview"><summary>View spoken text</summary><p>This is the provider-neutral representation sent through pronunciation and TTS processing. Your visible narration remains unchanged.</p><pre>{spokenText}</pre><VocalizationList transformations={spoken?.transformations} /></details>}
       <footer><button className="button" disabled={disabled} onClick={() => void action("narration")}>{summary.narration ? "Regenerate narration" : "Generate narration"}</button>{summary.narration?.reviewRequired && <button className="button" disabled={disabled} onClick={() => void save(true)}>Retain / mark current</button>}<button className="button primary" disabled={disabled || !text.trim()} onClick={() => void save()}>Save narration edits</button>{summary.narration?.text && <a className="button" download href={download("narration")}>Download TXT</a>}</footer>
     </div> : tab === "scenes" ? null : tab === "artwork" ? <SummaryArtworkPanel key={summary.id} slug={slug} summary={summary} base={base} disabled={disabled} onChange={onChange} onGenerate={onGenerate} onError={onError} onEditScene={(sceneId) => { setFocusSceneId(sceneId); setTab("scenes"); }} /> : tab === "video" ? <SummaryVideoPanel key={summary.id} slug={slug} summary={summary} base={base} disabled={disabled} onChange={onChange} onGenerate={onGenerate} onError={onError} produceBlocked={produceBlocked} /> : <div className="summary-media-editor">
@@ -69,5 +69,26 @@ export function SummaryLayers({ slug, summary, busy, children, onChange, onGener
 }
 export function SummaryLength({ words, onChange }: { words: number; onChange: (words: number) => void }) {
   const [mode, setMode] = useState("words");
-  return <div className="summary-form-row"><label>Target length<select value={mode} onChange={(event) => setMode(event.target.value)}><option value="words">Words</option><option value="minutes">Audio minutes (estimate)</option></select></label><label>{mode === "words" ? "Words" : "Minutes"}<input type="number" min={mode === "words" ? 50 : 0.34} max={mode === "words" ? 20000 : 133.33} step={mode === "words" ? 1 : 0.1} value={mode === "words" ? words : Number((words / SUMMARY_WORDS_PER_MINUTE).toFixed(2))} onChange={(event) => onChange(Math.round(Number(event.target.value) * (mode === "words" ? 1 : SUMMARY_WORDS_PER_MINUTE)))} /><small>Approximately {(words / SUMMARY_WORDS_PER_MINUTE).toFixed(1)} minutes at 150 words/min. Actual audio duration may vary.</small></label></div>;
+  const estimateId = useId();
+  const inWords = mode === "words";
+  return <div className="summary-length">
+    <div className="summary-form-row">
+      <label>Target length
+        <select value={mode} onChange={(event) => setMode(event.target.value)}>
+          <option value="words">Words</option>
+          <option value="minutes">Audio minutes (estimate)</option>
+        </select>
+      </label>
+      <label>{inWords ? "Words" : "Minutes"}
+        <input type="number" min={inWords ? 50 : 0.34} max={inWords ? 20000 : 133.33}
+          step={inWords ? 1 : 0.1} value={inWords ? words : Number((words / SUMMARY_WORDS_PER_MINUTE).toFixed(2))}
+          aria-describedby={estimateId}
+          onChange={(event) => onChange(Math.round(Number(event.target.value) * (inWords ? 1 : SUMMARY_WORDS_PER_MINUTE)))} />
+      </label>
+    </div>
+    <p className="summary-length-estimate" id={estimateId}>
+      <strong>About {(words / SUMMARY_WORDS_PER_MINUTE).toFixed(1)} minutes of audio</strong>
+      <span>Estimated at {SUMMARY_WORDS_PER_MINUTE} words per minute. Actual duration may vary.</span>
+    </p>
+  </div>;
 }

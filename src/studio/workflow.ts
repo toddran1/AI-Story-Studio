@@ -1,3 +1,4 @@
+import { loadIdentityReveals, verifyNarrationReveal } from "../story-bible/identity-reveals.js";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { z } from "zod";
@@ -55,7 +56,9 @@ export async function deleteBibleEntry(root: string, slug: string, base: StoryBi
 
 export const chapterTextEditSchema = z.object({ field: z.enum(["translation", "narration"]), text: z.string().trim().min(1).max(2_000_000) }).strict();
 export async function saveChapterTextEdit(root: string, slug: string, chapterNumber: number, input: z.infer<typeof chapterTextEditSchema>) {
-  const { field, text } = chapterTextEditSchema.parse(input); const paths = storyPaths(root, slug, chapterNumber); const raw = await readJsonIfExists<Chapter>(paths.chapterMeta); if (!raw) throw new Error(`Chapter ${chapterNumber} has not been processed`); const chapter = chapterSchema.parse(raw);
+  const { field, text } = chapterTextEditSchema.parse(input);
+  verifyNarrationReveal(text, (await loadIdentityReveals(root, slug)).filter(link => link.firstChapter <= chapterNumber), chapterNumber);
+  const paths = storyPaths(root, slug, chapterNumber); const raw = await readJsonIfExists<Chapter>(paths.chapterMeta); if (!raw) throw new Error(`Chapter ${chapterNumber} has not been processed`); const chapter = chapterSchema.parse(raw);
   const stage: StageName = field; const output = field === "translation" ? paths.english : paths.narration; const now = new Date().toISOString(); const outputFingerprint = fingerprint(Buffer.from(text).toString("base64"));
   await atomicWrite(output, text); if (field === "narration") await atomicWrite(paths.narrationTts, text); chapter.stages[stage] = { status: "complete", provider: "manual", model: "studio-editor", fingerprint: `manual:${outputFingerprint}`, outputFingerprint, completedAt: now };
   const order: StageName[] = ["translation", "narration", "qa", "storyBible", "continuity", "tts", "audioMastering", "alignment", "subtitles", "scenePlanning", "artwork", "video"];

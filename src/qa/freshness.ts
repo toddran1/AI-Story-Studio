@@ -1,3 +1,4 @@
+import { activeIdentityReveals, identityRevealGuidance, loadIdentityReveals, scopeIdentityBible } from "../story-bible/identity-reveals.js";
 import { readCurrentOriginal } from "../source/current-original.js";
 import { StageState } from "../domain/chapter.js";
 import { QaException, QaState } from "../domain/qa.js";
@@ -189,7 +190,7 @@ export type ResolvedQaContext = {
  * Reads the stored context artifact from disk when present, falling back to an
  * empty Story Bible if absent. Existing but malformed context blocks QA.
  */
-export async function resolveStoredQaContext(target: string | { storyContext: string; chapter?: number }): Promise<ResolvedQaContext> {
+export async function resolveStoredQaContext(target: string | { storyContext: string; chapter?: number; root?: string; slug?: string }): Promise<ResolvedQaContext> {
   const path = typeof target === "string" ? target : target.storyContext;
   const chapter = typeof target === "string" ? undefined : target.chapter;
   let raw: unknown;
@@ -200,6 +201,13 @@ export async function resolveStoredQaContext(target: string | { storyContext: st
     parsed = storyBibleSchema.parse(raw);
   } catch {
     throw new QaPrerequisiteError("QA_CONTEXT_INVALID", `QA could not safely load ${chapter ? `Chapter ${chapter} ` : "the stored "}Story Context because it does not match the expected schema. Rebuild or repair the Story Bible context, then retry QA.`, { path, chapter });
+  }
+  if (typeof target !== "string" && target.root && target.slug && chapter !== undefined) {
+    const links = activeIdentityReveals(await loadIdentityReveals(target.root, target.slug), chapter);
+    if (links.length) {
+      parsed = { ...scopeIdentityBible(parsed, links), identityRevealGuidance: identityRevealGuidance(links, chapter) };
+      raw = parsed;
+    }
   }
   return { raw, parsed };
 }
@@ -218,7 +226,7 @@ export async function loadStoredQaDependencies(
   const paths = storyPaths(root, story.slug, chapter);
   const [source, translation, narration, qaContext, deterministicDeps] = await Promise.all([
     readCurrentOriginal(root, story.slug, chapter), readTextIfExists(paths.english), readTextIfExists(paths.narration),
-    resolveStoredQaContext({ storyContext: paths.storyContext, chapter }), deterministic ? Promise.resolve(deterministic) : loadQaDeterministicDependencies(root, story.slug),
+    resolveStoredQaContext({ storyContext: paths.storyContext, chapter, root, slug: story.slug }), deterministic ? Promise.resolve(deterministic) : loadQaDeterministicDependencies(root, story.slug),
   ]);
   if (!source?.trim() || !translation?.trim() || !narration?.trim()) return undefined;
   return {

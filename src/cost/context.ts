@@ -20,9 +20,10 @@ function base(scope: ReturnType<typeof next>, provider: string, model: string, o
   return { version: 1, ...scope, provider, model, operation, attemptedAt, success, requestId };
 }
 async function persist(sink: UsageSink, data: Omit<ProviderUsageRecord, "id" | "idempotencyKey" | "completedAt" | "retry" | "costStatus">) {
-  const pricing = pricingFor(data.provider, data.model, {quality:data.imageQuality,size:data.imageSize}); const unsupportedTier = data.serviceTier && !["default", "standard", "auto"].includes(data.serviceTier);
+  const pricing = pricingFor(data.provider, data.model, {quality:data.imageQuality,size:data.imageSize}); const discount = data.provider === "openai" ? ({ background_2h: 0.7, background_8h: 0.6, batch: 0.5 } as Record<string, number>)[data.serviceTier ?? ""] : undefined;
+  const unsupportedTier = data.serviceTier && discount === undefined && !["default", "standard", "auto"].includes(data.serviceTier);
   const rawCost = data.success || data.inputTokens !== undefined || data.outputTokens !== undefined ? calculateCost(pricing, data) : undefined;
-  const costUsd = unsupportedTier || (data.cacheWriteTokens ?? 0) > 0 ? undefined : rawCost;
+  const costUsd = unsupportedTier || (data.cacheWriteTokens ?? 0) > 0 ? undefined : rawCost === undefined ? undefined : rawCost * (discount ?? 1);
   const costUnavailableReason = costUsd !== undefined ? undefined : unsupportedTier ? "Service-tier pricing is not configured" : (data.cacheWriteTokens ?? 0) > 0 ? "Cache-write rate/retention was not reported" : !pricing ? "Model pricing is not in the catalog" : !data.success && data.inputTokens === undefined ? "Failed request; billable usage was not returned" : "Complete billable usage was not reported"; const completedAt = new Date().toISOString();
   const idempotencyKey = data.requestId ? `${data.provider}:${data.requestId}` : fingerprint({ scope: data.story, chapter: data.chapter, run: data.productionRunId, job: data.queueJobId, stage: data.stage, operation: data.operation, model: data.model, attempt: data.attempt, attemptedAt: data.attemptedAt });
   await sink.record({ ...data, id: randomUUID(), idempotencyKey, completedAt, durationMs: Math.max(0, Date.parse(completedAt) - Date.parse(data.attemptedAt)), retry: data.attempt > 1, pricing, costUnavailableReason, costUsd, costStatus: costUsd === undefined ? "unavailable" : "calculated" });

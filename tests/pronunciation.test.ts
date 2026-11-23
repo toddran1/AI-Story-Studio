@@ -9,6 +9,59 @@ const entity = canonicalEntitySchema.parse({ id: "ent_123456789012345678901234",
   pronunciation: { mode: "automatic", sourceLanguage: "zh-CN", romanization: "Jiāng Yuè", phoneticHint: "Jyang Yweh", confidence: .9 } });
 
 describe("provider-neutral pronunciation foundation", () => {
+  it("does not apply a person's pronunciation to shared role labels", () => {
+    const nong = canonicalEntitySchema.parse({ ...entity, canonicalName: "Nong Guanghe", aliases: ["Family Head", "Grandpa", "Nong Family Head"], pronunciation: { mode: "custom", customPronunciation: "Nong Gwang-huh", source: "manual" } });
+    expect(resolvePronunciations("The Family Head met Grandpa.", [nong])).toEqual([]);
+    expect(resolvePronunciations("Nong Family Head spoke.", [nong])).toEqual([]);
+  });
+  it("applies a custom pronunciation only to canonical and preferred names in the chapter 967 example", () => {
+    const zhou = canonicalEntitySchema.parse({ ...entity, canonicalName: "Zhou Ao", originalName: "周傲",
+      preferredNarrationName: "Zhou Al", aliases: ["Vice President", "Vice Guild Master Zhou Ao", "Vice President Zhou", "Vice Guild Master"],
+      aliasNarrationRules: [{ alias: "Vice President Zhou", behavior: "custom", replacement: "Deputy Zhou" }],
+      pronunciation: { mode: "custom", customPronunciation: "joe owl", source: "manual" } });
+    const text = "Vice President Xiè Tianbao met Vice Guild Master Zhou Ao. Vice President Zhou and Deputy Zhou left. Zhou Al waved.";
+    const occurrences = resolvePronunciations(text, [zhou]);
+    expect(occurrences.map(item => item.surfaceText)).toEqual(["Zhou Ao", "Zhou Al"]);
+    expect(adaptPronunciationText(text, occurrences, { phoneticText: true }))
+      .toBe("Vice President Xiè Tianbao met Vice Guild Master joe owl. Vice President Zhou and Deputy Zhou left. joe owl waved.");
+    expect(resolvePronunciations("周傲", [zhou])).toEqual([]);
+  });
+
+  it("leaves a short alias alone inside and outside a full name", () => {
+    const tianxiang = canonicalEntitySchema.parse({ ...entity, canonicalName: "Xu Tianxiang", originalName: "徐天祥", aliases: ["Tianxiang"], preferredNarrationName: "Xú  Tianxiang",
+      pronunciation: { mode: "custom", customPronunciation: "Xú  Tianxiang", source: "manual" } });
+    const text = "Xú Tianxiang arrived. Tianxiang stayed.";
+    expect(resolvePronunciations(text, [tianxiang]).map(item => item.surfaceText)).toEqual(["Xú Tianxiang"]);
+  });
+
+  it("keeps canonical titles and does not expand an alias on a new line", () => {
+    const titled = canonicalEntitySchema.parse({ ...entity, canonicalName: "Doctor Xu Tianxiang", originalName: "徐天祥", aliases: ["Tianxiang"],
+      pronunciation: { mode: "custom", customPronunciation: "Doctor Xú Tianxiang", source: "manual" } });
+    const text = "Doctor Xu Tianxiang arrived.\nDoctor Xú\nTianxiang left.";
+    const occurrences = resolvePronunciations(text, [titled]);
+    expect(adaptPronunciationText(text, occurrences, { phoneticText: true })).toBe("Doctor Xú Tianxiang arrived.\nDoctor Xú\nTianxiang left.");
+  });
+
+  it("does not let an unguided duplicate suppress a manual full-name pronunciation", () => {
+    const guided = canonicalEntitySchema.parse({ ...entity, canonicalName: "Xu Tianxiang", originalName: "徐天祥", aliases: ["Tianxiang"],
+      pronunciation: { mode: "custom", customPronunciation: "Xú Tianxiang", source: "manual" } });
+    const unguided = canonicalEntitySchema.parse({ ...guided, id: "ent_abcdef0123456789abcdef01", pronunciation: { mode: "automatic", source: "ai" } });
+    const text = "Xu Tianxiang arrived.";
+    expect(resolvePronunciations(text, [guided, unguided]).map(item => item.surfaceText)).toEqual(["Xu Tianxiang"]);
+    expect(adaptPronunciationText(text, resolvePronunciations(text, [guided, unguided]), { phoneticText: true })).toBe("Xú Tianxiang arrived.");
+  });
+
+  it("uses a longer full name over another entity's contained surname but keeps equal names ambiguous", () => {
+    const li = canonicalEntitySchema.parse({ ...entity, canonicalName: "Li", originalName: "李", aliases: [],
+      pronunciation: { mode: "custom", customPronunciation: "Lee", source: "manual" } });
+    const liMing = canonicalEntitySchema.parse({ ...entity, id: "ent_abcdef0123456789abcdef01", canonicalName: "Li Ming", originalName: "李明", aliases: [],
+      pronunciation: { mode: "custom", customPronunciation: "Lee Ming", source: "manual" } });
+    const text = "Li Ming met Li.";
+    expect(resolvePronunciations(text, [li, liMing]).map(item => item.surfaceText)).toEqual(["Li Ming", "Li"]);
+    expect(adaptPronunciationText(text, resolvePronunciations(text, [li, liMing]), { phoneticText: true })).toBe("Lee Ming met Lee.");
+    expect(resolvePronunciations("Li Ming", [liMing, { ...liMing, id: "ent_000000000000000000000000" }])).toEqual([]);
+  });
+
   it.each([
     ["Asher Sterling", "Asher", "Ash-er Sterling", "Friend Ash"],
     ["Kyrie Lamb", "Kyrie", "Kyree Lamb", "Boss Ky"],

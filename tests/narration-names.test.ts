@@ -85,7 +85,7 @@ describe("preferred narration names", () => {
     expect(narrationNamingChanged(before, after)).toBe(true);
     expect(translationInstructions("zh-CN", "en-US")).toMatch(/localizedNaming.*narration-facing/i);
     expect(translationInstructions("zh-CN", "en-US")).toMatch(/must not overwrite canonical translated names/i);
-    expect(TRANSLATION_PROMPT_VERSION).toBe("3"); expect(TRANSLATION_FINGERPRINT_VERSION).toBe("2");
+    expect(TRANSLATION_PROMPT_VERSION).toBe("5"); expect(TRANSLATION_FINGERPRINT_VERSION).toBe("2");
   });
 
   it("preflights every affected chapter before invalidating any chapter metadata", async () => {

@@ -30,6 +30,8 @@ export type TTSRequest = {
   pronunciationProtectedTerms?: string[];
   pronunciationIdentityConflicts?: Record<string, string[]>;
   pronunciationDictionary?: import("../domain/pronunciation-dictionary.js").PronunciationRule[];
+  /** Fish S2 controls derived from explicitly tone-marked Mandarin names. */
+  pronunciationPinyinRules?: import("../domain/pronunciation-dictionary.js").PronunciationRule[];
   pronunciation?: import("./pronunciation.js").PronunciationOccurrence[];
   text: string; model: string; referenceId?: string; secondaryReferenceId?: string;
   voiceMode?: "narrator-only" | "same-voice-dialogue" | "narrator-dialogue";

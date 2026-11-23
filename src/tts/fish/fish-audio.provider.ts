@@ -55,8 +55,8 @@ export class FishAudioProvider implements TTSProvider {
     } = {},
   ) {
     this.inputNormalizationVersion = speechOptions.tskRendering === "direction"
-      ? "fish-speech-normalization-v50-throat-clear-tsk-direction"
-      : "fish-speech-normalization-v50-throat-clear";
+      ? "fish-speech-normalization-v53-revert-experimental-cues-tsk-direction"
+      : "fish-speech-normalization-v53-revert-experimental-cues";
   }
 
   resolveReferenceId(referenceId?: string): string | undefined {
@@ -130,7 +130,8 @@ export class FishAudioProvider implements TTSProvider {
       // segment indices and censor reassembly remain stable. Quoted dialogue
       // and explicit cue/speaker boundaries are left intact.
       const flowingProse = meaningfulText.replace(/(?<=[\p{L}\p{N}.!?…。！？,;:])[ \t]*\r?\n(?:[ \t]*\r?\n)+[ \t]*(?=\p{L})/gu, " ");
-      const wireText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts);
+      const dictionaryText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts);
+      const wireText = renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
       const currentChunk = index + 1;
       const totalChunks = chunks.length;
       const chunkStem = String(currentChunk).padStart(4, "0");

@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { StoryBible, StoryBibleUpdate, emptyStoryBible, storyBibleUpdateSchema } from "../domain/story-bible.js";
 import { storyPaths } from "../storage/paths.js";
@@ -12,6 +12,7 @@ import { mapLimit } from "../utils/map-limit.js";
 import { logger } from "../utils/logger.js";
 import { z } from "zod";
 import { extractedVisualObservationSchema } from "../domain/story-bible.js";
+import { loadRebuildInputs, loadVerifiedCheckpoint, saveCheckpoint } from "./checkpoints.js";
 
 /** Rebuilds canonical context solely from chronological per-chapter updates. */
 export async function rebuildStoryBibleBeforeChapter(root: string, slug: string, chapter: number, options: { includeCanonicalOverlay?: boolean; chapterOverride?: { chapter: number; update: StoryBibleUpdate } } = {}): Promise<StoryBible> {
@@ -27,23 +28,30 @@ export async function rebuildStoryBibleBeforeChapter(root: string, slug: string,
     numbers = (await readdir(chaptersDir, { withFileTypes: true })).filter((entry) => entry.isDirectory() && /^\d+$/.test(entry.name))
       .map((entry) => Number(entry.name)).filter((number) => Number.isSafeInteger(number) && number > 0 && number < chapter).sort((a, b) => a - b);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  for (const number of numbers) {
-    const chapterPaths = storyPaths(root, slug, number);
-    const backfillRaw = await readJsonIfExists(chapterPaths.visualEvidenceBackfill);
-    const backfill = backfillRaw ? z.array(extractedVisualObservationSchema).parse(backfillRaw) : [];
+  const canonicalOverlayText = await readFile(paths.bibleCanonicalManual, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  const inputs = await loadRebuildInputs(root, slug, numbers, canonicalOverlayText);
+  const checkpoint = await loadVerifiedCheckpoint(root, slug, inputs, options.chapterOverride?.chapter);
+  if (checkpoint) bible = checkpoint.bible;
+  for (const input of inputs) {
+    const number = input.number;
+    if (checkpoint && number <= checkpoint.throughChapter) continue;
+    const backfill = input.backfillText ? z.array(extractedVisualObservationSchema).parse(JSON.parse(input.backfillText)) : [];
     if (number === options.chapterOverride?.chapter) {
       bible = mergeStoryBible(bible, normalizeStoryBibleUpdate({ ...options.chapterOverride.update, visualObservations: [...options.chapterOverride.update.visualObservations, ...backfill] }, number), number, { overlay });
       continue;
     }
-    const metadata = await readJsonIfExists<Chapter>(chapterPaths.chapterMeta);
-    const state = metadata?.stages?.storyBible;
-    if (state?.status === "failed" && !state.outputFingerprint && !state.completedAt) continue;
+    if (input.skip) continue;
     // A source fingerprint mismatch marks the extraction stale, not absent:
     // the completed update is still valid canon and remains part of the rebuild.
-    const raw = await readJsonIfExists<StoryBibleUpdate>(chapterPaths.bibleUpdate);
-    if (raw) {
-      const update = storyBibleUpdateSchema.parse(raw);
+    if (input.updateText) {
+      const update = storyBibleUpdateSchema.parse(JSON.parse(input.updateText));
       bible = mergeStoryBible(bible, normalizeStoryBibleUpdate({ ...update, visualObservations: [...update.visualObservations, ...backfill] }, number), number, { overlay });
+    }
+    if (!options.chapterOverride && number % 100 === 0) {
+      await saveCheckpoint(root, slug, input, bible).catch((error) => logger.warn({ event: "story_bible.checkpoint_write_failed", story: slug, chapter: number, err: error instanceof Error ? error.message : String(error) }));
     }
   }
   return (await applyManualBibleOverlay(root, slug, bible, { includeCanonical: options.includeCanonicalOverlay !== false })).bible;
