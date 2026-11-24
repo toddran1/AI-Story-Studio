@@ -16,6 +16,7 @@
     "story:repair": "node --import tsx apps/cli/repair.ts",
     "story:preview": "node --import tsx apps/cli/preview.ts",
     "story:profile": "node --import tsx apps/cli/profile.ts",
+    "story:vocalization": "node --import tsx apps/cli/vocalization.ts",
     "story:audio": "node --import tsx apps/cli/audio.ts",
     "story:audiobook": "node --import tsx apps/cli/audiobook.ts",
     "story:subtitles": "node --import tsx apps/cli/subtitles.ts",

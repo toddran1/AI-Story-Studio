@@ -1,3 +1,4 @@
+import { assembleFixedVocalizations, planFixedVocalizations } from "./fixed-vocalizations.js";
 import { renderFishPronunciationDictionary } from "./pronunciation-dictionary.js";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -49,6 +50,7 @@ export class FishAudioProvider implements TTSProvider {
     private readonly timeoutMs = 120_000,
     private readonly defaultReferenceId?: string,
     private readonly speechOptions: {
+      vocalizationRoot?: string;
       tskRendering?: "preserve" | "direction";
       retryDelayMs?: number;
       sleep?: (ms: number) => Promise<void>;
@@ -95,7 +97,11 @@ export class FishAudioProvider implements TTSProvider {
         })();
   }
 
-  async synthesize(request: TTSRequest) {
+  async synthesize(request: TTSRequest): Promise<import("../types.js").TTSResult> {
+    return this.synthesizeChunks(request);
+  }
+
+  private async synthesizeChunks(request: TTSRequest, preparedWire = false): Promise<import("../types.js").TTSResult> {
     await this.validateConfiguration();
     const referenceId = this.resolveReferenceId(request.referenceId);
     const secondaryReferenceId = normalizeFishReferenceId(request.secondaryReferenceId);
@@ -123,7 +129,7 @@ export class FishAudioProvider implements TTSProvider {
       // remain usable for segment regeneration and censor reassembly.
       // Fresh text was handled before casting. On retries, handle saved chunks
       // here without re-splitting them or treating newly injected cues as input.
-      const meaningfulText = attachInlineLaughter(normalizeNumericRanges(normalizeNumberLabels(normalizeUnknownFieldValues(stripEmptyDialogueLines(text)))), request.exactChunk === true && isFishS2Model(request.model) && !multiSpeaker);
+      const meaningfulText = preparedWire ? text : attachInlineLaughter(normalizeNumericRanges(normalizeNumberLabels(normalizeUnknownFieldValues(stripEmptyDialogueLines(text)))), request.exactChunk === true && isFishS2Model(request.model) && !multiSpeaker);
       if (!meaningfulText) throw new ProviderError("Fish Audio segment contains only empty dialogue");
       // Blank lines between prose can provoke an invented vocal reaction in
       // Fish. Change only the transport text, after segmentation, so saved
@@ -131,7 +137,10 @@ export class FishAudioProvider implements TTSProvider {
       // and explicit cue/speaker boundaries are left intact.
       const flowingProse = meaningfulText.replace(/(?<=[\p{L}\p{N}.!?…。！？,;:])[ \t]*\r?\n(?:[ \t]*\r?\n)+[ \t]*(?=\p{L})/gu, " ");
       const dictionaryText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts);
-      const wireText = renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
+      const wireText = preparedWire ? text : renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
+      const fixedParts = !preparedWire && this.speechOptions.vocalizationRoot
+        ? await planFixedVocalizations(this.speechOptions.vocalizationRoot, wireText, multiSpeaker ? [referenceId, secondaryReferenceId] : [referenceId])
+        : undefined;
       const currentChunk = index + 1;
       const totalChunks = chunks.length;
       const chunkStem = String(currentChunk).padStart(4, "0");
@@ -139,6 +148,7 @@ export class FishAudioProvider implements TTSProvider {
       const audioPath = request.checkpointDir ? join(request.checkpointDir, `${chunkStem}.mp3`) : undefined;
       const chunkFp = fingerprint({
         text: wireText,
+        ...(fixedParts && { fixedParts: fixedParts.map(part => "clip" in part ? fingerprint(part.clip.toString("base64")) : part.text) }),
         model: request.model,
         referenceId,
         secondaryReferenceId,
@@ -207,6 +217,37 @@ export class FishAudioProvider implements TTSProvider {
 
       safeProgress(request.onChunkProgress, { currentChunk, totalChunks, status: "started" });
       logger.debug({ event: "tts.fish.segment_input", segment: currentChunk, characters: text.length });
+
+      if (fixedParts) {
+        const parts: Uint8Array[] = [];
+        for (const part of fixedParts) {
+          if ("clip" in part) {
+            parts.push(part.clip);
+            continue;
+          }
+          const speech = await this.synthesizeChunks({
+            ...request, text: part.text, exactChunk: true, checkpointDir: undefined, onChunkProgress: undefined,
+          }, true);
+          parts.push(speech.audio);
+          newBilledRequests += speech.providerRequests ?? 0;
+          newBilledCharacters += speech.generatedCharacters ?? 0;
+          newBilledBytes += speech.generatedUtf8Bytes ?? 0;
+          newAudioBytes += speech.audio.byteLength;
+          requestIds.push(...(speech.requestIds ?? []));
+        }
+        const combined = await assembleFixedVocalizations(parts, request);
+        if (metaPath && audioPath) {
+          await atomicWrite(audioPath, combined);
+          await atomicWriteJson(metaPath, {
+            version: 1, chunk: currentChunk, totalChunks, textFingerprint: fingerprint(text),
+            fingerprint: chunkFp, createdAt: new Date().toISOString(),
+            characters: [...wireText].length, utf8Bytes: Buffer.byteLength(wireText),
+          });
+        }
+        segments.push(combined);
+        safeProgress(request.onChunkProgress, { currentChunk, totalChunks, status: "completed" });
+        continue;
+      }
 
       for (let attempt = 1; attempt <= (request.singleAttempt ? 1 : 3); attempt++) {
         let response: Response | undefined;

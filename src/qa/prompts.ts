@@ -6,7 +6,7 @@ import type { NarrationProfanityMode } from "../domain/story.js";
 import type { CanonicalEntity, StoryBible } from "../domain/story-bible.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const QA_PROMPT_VERSION = "17-text-counts";
+export const QA_PROMPT_VERSION = "18-text-counts-in-story";
 
 export const qaIdentityInstructions = `CHARACTER IDENTITY VERIFICATION — REQUIRED SOURCE CHECK:
 Compare SOURCE -> TRANSLATION and SOURCE -> NARRATION independently. Agreement between the two English artifacts does not establish correctness: narration can inherit a translation's mistake. Check every clear character reference, not just the spelling of names or the first correct mention.
@@ -40,7 +40,7 @@ ${silentReactionGuidance}
 ${qaIdentityInstructions}
 
 ${textCountGuidance}
-For each potentially mismatched count, compare both artifacts independently to the source. Quote the counted expression and its unit from each affected artifact. Accept correctly qualified source counts and count-neutral wording that preserves meaning. Flag a changed source count or unit even if the new count matches the English words shown. Do not flag script or tokenization differences alone.
+For each potentially mismatched count, compare both artifacts independently to the source. Quote the counted expression and its unit from each affected artifact. Accept correctly qualified source counts and count-neutral wording that preserves meaning. Flag a changed story-relevant source count or unit even if the new count matches the English words shown. Flag added editorial commentary about the original language or text when it is foreign to the scene. Do not flag script or tokenization differences alone.
 
 DIALOGUE AND FORMATTING TOLERANCE: Evaluate speech content, speaker attribution, sequence, and meaningful pauses rather than matching visual line breaks, paragraph counts, or quotation-block counts. Consecutive lines from the same speaker may be regrouped into one quotation or paragraph, and speech may be attached to its attribution sentence, when every utterance retains its meaning and order and no intervening action, speaker change, or deliberate interruption is lost. These harmless presentation changes are authorized audiobook polish: do not report them as dialogue, narrationFidelity, completeness, or formatting issues, do not lower the score for them, and do not label them warn or fail. For example, the same speaker's separate quotations "Cut the crap! The earlier we leave, the earlier we finish!" and "If we leave too late, I'm afraid we'll run into unnecessary trouble!" may become one continuous quotation with both sentences intact. Similarly, the same speaker's "Didn't you say that with you around... there wouldn't be any issues?", "Why would there still be trouble?", and "Are you messing with me?" may form one quotation retaining all three questions. A different paragraph layout alone is not evidence of lost pacing or fidelity. Still flag dropped or materially changed speech, merged speaker turns that misattribute or obscure who is speaking, reordered exchanges, narration/action swallowed into dialogue, missing meaningful interruptions or pauses, unbalanced quotation marks, and punctuation damage that changes meaning or makes speech boundaries unclear. Use the source and surrounding context to verify speaker turns; do not infer different speakers solely from separate quotation blocks. Any formatting finding must identify the concrete reading, meaning, or speaker-boundary defect beyond cosmetic layout.
 

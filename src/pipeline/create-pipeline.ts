@@ -30,7 +30,7 @@ export function createPipelineRuntime(env: Environment, usage?: UsageSink) {
       ["gemini", trackLlm(new GeminiProvider(env.GEMINI_API_KEY, env.LLM_PROVIDER_TIMEOUT_MS))],
       ["kimi", trackLlm(new KimiProvider(env.KIMI_API_KEY, env.LLM_PROVIDER_TIMEOUT_MS))],
     ]));
-  const rawTts = new FishAudioProvider(env.FISH_AUDIO_API_KEY, fetch, env.PROVIDER_TIMEOUT_MS, env.FISH_AUDIO_REFERENCE_ID);
+  const rawTts = new FishAudioProvider(env.FISH_AUDIO_API_KEY, fetch, env.PROVIDER_TIMEOUT_MS, env.FISH_AUDIO_REFERENCE_ID, { vocalizationRoot: resolveStudioRoot(env) });
   const trackedTts = usage ? new TrackedTTSProvider(rawTts, usage) : rawTts;
   const tts = new TTSProviderRouter(new Map([[trackedTts.name, trackedTts]]));
   const audio = new FfmpegMasteringProcessor();
