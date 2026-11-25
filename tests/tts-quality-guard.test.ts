@@ -96,15 +96,15 @@ describe("tts quality guard verification", () => {
     expect(compareSpokenText("That's true! They've all grown up.", say("Thats true they have all grown up.")).issues.map((issue) => issue.type)).not.toContain("segment_start_mismatch");
   });
 
-  it("detects an unauthorized laugh but accepts a cue or a literal narration word", async () => {
+  it.each(["laugh", "chuckle"])("detects an unauthorized laugh but accepts the %s cue or a literal narration word", async (cue) => {
     const expected = "Now that he had found an excuse he pointed her down a separate path.";
     const heard = "Now that he had found an excuse haha he pointed her down a separate path.";
     expect(compareSpokenText(expected, say(heard)).issues.map((issue) => issue.type)).toContain("unexpected_vocalization");
     expect(compareSpokenText(expected, [...say(expected), { text: "♪", start: 9, end: 9.2 }]).issues.map((issue) => issue.type)).toContain("unexpected_vocalization");
     expect(compareSpokenText("He heard laughter in the hall.", say("He heard laughter in the hall.")).issues.map((issue) => issue.type)).not.toContain("unexpected_vocalization");
-    const inner = new ScriptedTTS(() => singleSegment("[laugh] He walked away.", "ok"));
+    const inner = new ScriptedTTS(() => singleSegment(`[${cue}] He walked away.`, "ok"));
     const transcriber = new FakeTranscriber(() => say("laughter He walked away."));
-    const result = await guard(inner, transcriber).synthesize(request({ text: "[laugh] He walked away." }));
+    const result = await guard(inner, transcriber).synthesize(request({ text: `[${cue}] He walked away.` }));
     expect(result.quality?.segments[0]?.issues.map((issue) => issue.type)).not.toContain("unexpected_vocalization");
   });
 

@@ -20,7 +20,12 @@ it("inserts only approved clips, preserves speech order, and resumes the active 
       { clip: laugh },
       { text: "<|speaker:0|>After." },
       { clip: chuckle },
-      { text: "<|speaker:1|>Spoken.”" },
+      { text: "<|speaker:1|>“Spoken.”" },
+    ]);
+    expect(await planFixedVocalizations(root, "Before.\n\n[soft] “[laughing] Big talk!”", ["narrator"])).toEqual([
+      { text: "Before." },
+      { clip: laugh },
+      { text: "[soft] “Big talk!”" },
     ]);
     expect(await planFixedVocalizations(root, '“[laughing]”', ["narrator"])).toEqual([{ clip: laugh }]);
     expect(await planFixedVocalizations(root, "[chuckle] Hi.", ["narrator"])).toBeUndefined();

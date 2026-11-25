@@ -1,3 +1,4 @@
+import { chapterContentGuidance } from "../translation/chapter-content-guidance.js";
 import { textCountGuidance } from "../translation/text-count-guidance.js";
 import { narrationNameScopeGuidance } from "../narration/name-scope.js";
 import { preferShortNameGuidance } from "../narration/naming-guidance.js";
@@ -6,7 +7,7 @@ import type { NarrationProfanityMode } from "../domain/story.js";
 import type { CanonicalEntity, StoryBible } from "../domain/story-bible.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const QA_PROMPT_VERSION = "18-text-counts-in-story";
+export const QA_PROMPT_VERSION = "19-chapter-content";
 
 export const qaIdentityInstructions = `CHARACTER IDENTITY VERIFICATION — REQUIRED SOURCE CHECK:
 Compare SOURCE -> TRANSLATION and SOURCE -> NARRATION independently. Agreement between the two English artifacts does not establish correctness: narration can inherit a translation's mistake. Check every clear character reference, not just the spelling of names or the first correct mention.
@@ -38,6 +39,9 @@ export const qaInstructions = `Act as a strict bilingual fiction quality-control
 ${silentReactionGuidance}
 
 ${qaIdentityInstructions}
+
+${chapterContentGuidance}
+Omitting out-of-story material is expected. Never flag its absence as a completeness issue. Flag out-of-story notes or added editorial instructions that remain in either artifact.
 
 ${textCountGuidance}
 For each potentially mismatched count, compare both artifacts independently to the source. Quote the counted expression and its unit from each affected artifact. Accept correctly qualified source counts and count-neutral wording that preserves meaning. Flag a changed story-relevant source count or unit even if the new count matches the English words shown. Flag added editorial commentary about the original language or text when it is foreign to the scene. Do not flag script or tokenization differences alone.

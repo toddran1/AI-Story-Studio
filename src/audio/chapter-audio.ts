@@ -26,20 +26,28 @@ export async function masterStoredChapter(options: { root: string; story: Story;
   }
   const warnings: string[] = [];
   if (stageFreshness(chapter, "tts") === "stale") warnings.push(stalePrerequisiteWarning("tts"));
-  const isCensored = (await exists(paths.censorManifest)) && (await exists(paths.audioRaw));
-  const inputs = isCensored ? [paths.audioRaw] : await masteringInputs(paths.segments, paths.audioRaw);
+  const isCensored = (await exists(paths.censorManifest)) || (chapter.stages.tts.usage?.censoredSegments ?? 0) > 0;
+  if (isCensored && !(await exists(paths.audioRaw))) {
+    throw new AudioError("Assembled censored TTS audio is missing. Restore it or regenerate chapter audio before rebuilding the master.");
+  }
+  const inputs = isCensored ? [paths.audioRaw] : await masteringInputs(paths.segments, paths.audioRaw, chapter.stages.tts.usage?.chunks);
   const fp = audioMasteringFingerprint(chapter.stages.tts.outputFingerprint, options.story.audio, options.processor.version, await inputFingerprints(inputs));
   const currentOutput = await fileFingerprint(paths.audio);
   if (!options.force && chapter.stages.audioMastering.status === "complete" && chapter.stages.audioMastering.fingerprint === fp && currentOutput
     && chapter.stages.audioMastering.outputFingerprint === currentOutput && chapter.audio) {
     options.onEvent?.({ status: "reused", chapter: options.chapter, state: chapter.stages.audioMastering }); return { chapter, reused: true, probe: chapter.audio, warnings };
   }
-  const started = Date.now(); chapter.audio = undefined; chapter.alignment = undefined; chapter.subtitle = undefined; chapter.video = undefined; chapter.scenes = undefined; chapter.stages.alignment = { status: "pending" }; chapter.stages.subtitles = { status: "pending" }; chapter.stages.scenePlanning = { status: "pending" }; chapter.stages.artwork = { status: "pending" }; chapter.stages.video = { status: "pending" }; chapter.stages.audioMastering = { status: "running", staleReason: chapter.stages.audioMastering.staleReason === SOURCE_NAME_HOLD_REASON ? SOURCE_NAME_HOLD_REASON : undefined, provider: "ffmpeg", model: options.processor.version, fingerprint: fp, startedAt: new Date().toISOString() };
+  const started = Date.now(); chapter.stages.audioMastering = { status: "running", staleReason: chapter.stages.audioMastering.staleReason === SOURCE_NAME_HOLD_REASON ? SOURCE_NAME_HOLD_REASON : undefined, provider: "ffmpeg", model: options.processor.version, fingerprint: fp, startedAt: new Date().toISOString() };
   await persist(paths.chapterMeta, chapter); options.onEvent?.({ status: "started", chapter: options.chapter, state: chapter.stages.audioMastering });
   const staged = `${paths.audio}.stage-${randomUUID()}.mp3`;
   try {
-    await mkdir(paths.chapterDir, { recursive: true }); const probe = await options.processor.master(inputs, staged, options.story.audio); await rename(staged, paths.audio);
-    const outputFingerprint = await fileFingerprint(paths.audio); if (!outputFingerprint) throw new AudioError(`Mastering produced an empty output for Chapter ${options.chapter}`);
+    await mkdir(paths.chapterDir, { recursive: true }); const probe = await options.processor.master(inputs, staged, options.story.audio);
+    const outputFingerprint = await fileFingerprint(staged);
+    if (!outputFingerprint) throw new AudioError(`Mastering produced an empty output for Chapter ${options.chapter}`);
+    await rename(staged, paths.audio);
+    chapter.alignment = undefined; chapter.subtitle = undefined; chapter.video = undefined; chapter.scenes = undefined;
+    chapter.stages.alignment = { status: "pending" }; chapter.stages.subtitles = { status: "pending" };
+    chapter.stages.scenePlanning = { status: "pending" }; chapter.stages.artwork = { status: "pending" }; chapter.stages.video = { status: "pending" };
     chapter.audio = probe; chapter.stages.audioMastering = { ...chapter.stages.audioMastering, status: "complete", staleReason: undefined, outputFingerprint,
       completedAt: new Date().toISOString(), durationMs: Date.now() - started };
     await persist(paths.chapterMeta, chapter); options.onEvent?.({ status: "completed", chapter: options.chapter, state: chapter.stages.audioMastering }); return { chapter, reused: false, probe, warnings };
@@ -54,11 +62,20 @@ export function audioMasteringFingerprint(ttsOutputFingerprint: string | undefin
   return fingerprint({ ttsOutputFingerprint, settings, processorVersion, inputs });
 }
 
-export async function masteringInputs(segmentsDirectory: string, rawAudio: string) {
+export async function masteringInputs(segmentsDirectory: string, rawAudio: string, expectedChunks?: number) {
   let segments: string[] = [];
-  try { segments = (await readdir(segmentsDirectory)).filter((name) => /^\d+\.mp3$/.test(name)).sort().map((name) => join(segmentsDirectory, name)); }
+  try { segments = (await readdir(segmentsDirectory)).filter((name) => /^\d+\.mp3$/.test(name)).sort((a, b) => Number.parseInt(a) - Number.parseInt(b)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  if (segments.length) return segments; if (await exists(rawAudio)) return [rawAudio]; throw new AudioError("TTS metadata is complete but raw audio and segments are missing");
+  if (segments.length) {
+    const first = Number.parseInt(segments[0]!);
+    const contiguous = (first === 0 || first === 1) && segments.every((name, index) => Number.parseInt(name) === first + index);
+    if (!contiguous || (expectedChunks && segments.length !== expectedChunks)) {
+      throw new AudioError("TTS segments are missing or out of sequence. Restore the missing segments or regenerate chapter audio before rebuilding the master.");
+    }
+    return segments.map(name => join(segmentsDirectory, name));
+  }
+  if (await exists(rawAudio)) return [rawAudio];
+  throw new AudioError("TTS metadata is complete but raw audio and segments are missing");
 }
 export async function inputFingerprints(paths: string[]) { return Promise.all(paths.map(async (path) => { const value = await fileFingerprint(path); if (!value) throw new AudioError(`Mastering input is missing or empty: ${path}`); return value; })); }
 async function persist(path: string, chapter: Chapter) { chapter.updatedAt = new Date().toISOString(); await atomicWriteJson(path, chapterSchema.parse(chapter)); }

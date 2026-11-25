@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -49,6 +49,46 @@ describe("audio mastering", () => {
     const processor = new RecordingMaster(); const first = await masterStoredChapter({ root, story, chapter: 1, processor }); const second = await masterStoredChapter({ root, story, chapter: 1, processor });
     expect(first.reused).toBe(false); expect(second.reused).toBe(true); expect(processor.calls).toBe(1);
     await masterStoredChapter({ root, story: { ...story, audio: { ...story.audio, loudnessTarget: -16 } }, chapter: 1, processor }); expect(processor.calls).toBe(2);
+  });
+
+  it("rejects missing or out-of-sequence segments before replacing the master", async () => {
+    const { root, story } = await masteredFixture();
+    const paths = storyPaths(root, story.slug, 1);
+    await mkdir(paths.segments, { recursive: true });
+    await writeFile(join(paths.segments, "0001.mp3"), "first");
+    await writeFile(join(paths.segments, "0003.mp3"), "third");
+    const processor = new RecordingMaster();
+    await expect(masterStoredChapter({ root, story, chapter: 1, processor, force: true })).rejects.toThrow("missing or out of sequence");
+    expect(processor.calls).toBe(0);
+    expect(await readFile(paths.audio, "utf8")).toBe("master-1");
+  });
+
+  it("keeps the existing master when the staged replacement is empty", async () => {
+    const { root, story } = await masteredFixture();
+    const paths = storyPaths(root, story.slug, 1);
+    const processor: AudioMasteringProcessor = {
+      version: "empty-master",
+      async master(_inputs, output) {
+        await writeFile(output, "");
+        return { durationSeconds: 12, codec: "mp3", container: "mp3" };
+      },
+    };
+    await expect(masterStoredChapter({ root, story, chapter: 1, processor, force: true })).rejects.toThrow("empty output");
+    expect(await readFile(paths.audio, "utf8")).toBe("master-1");
+    const meta = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8")));
+    expect(meta.audio?.durationSeconds).toBe(11);
+  });
+
+  it("rejects rebuilding from speech fragments when assembled censored audio is missing", async () => {
+    const { root, story } = await masteredFixture();
+    const paths = storyPaths(root, story.slug, 1);
+    await mkdir(paths.segments, { recursive: true });
+    await writeFile(join(paths.segments, "0001.mp3"), "speech");
+    await writeFile(paths.censorManifest, "{}");
+    await rm(paths.audioRaw);
+    const processor = new RecordingMaster();
+    await expect(masterStoredChapter({ root, story, chapter: 1, processor, force: true })).rejects.toThrow("Assembled censored TTS audio is missing");
+    expect(processor.calls).toBe(0);
   });
 
   it("generates loudness, peak limiting, pause, and clean MP3 arguments", () => {

@@ -154,7 +154,7 @@ describe("QA authorized narration naming", () => {
   });
 
   it("records the bumped prompt version", () => {
-    expect(QA_PROMPT_VERSION).toBe("18-text-counts-in-story");
+    expect(QA_PROMPT_VERSION).toBe("19-chapter-content");
   });
 
   it("documents the output contract, severity rubric, and repair-routing phrasing", () => {

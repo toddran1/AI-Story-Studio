@@ -110,7 +110,7 @@ function authorizedVocalizations(text: string): Set<string> {
   const allowed = new Set<string>();
   for (const match of text.matchAll(/\[([^\]]+)\]/g)) {
     const cue = match[1]!.toLowerCase();
-    if (cue === "laugh" || cue === "laughing") allowed.add("laughter");
+    if (cue === "laugh" || cue === "laughing" || cue === "chuckle") allowed.add("laughter");
     if (cue === "clears throat" || cue === "cough") allowed.add("throat clear");
     if (cue === "gasp") allowed.add("gasp");
     if (cue === "sigh") allowed.add("sigh");
