@@ -6,6 +6,7 @@ import { contextBeforeChapter, mergeStoryBible } from "../src/story-bible/update
 import { normalizeVisualValue, resolveEntityVisualEvidence } from "../src/story-bible/visual-evidence.js";
 import { extractLocalVisualObservations } from "../src/story-bible/visual-backfill.js";
 import { resolveVisualCanonPrompt } from "../src/visual-canon/resolver.js";
+import { artworkFingerprint } from "../src/artwork/generator.js";
 import { testStory } from "./helpers.js";
 
 const name = "Li Chen";
@@ -70,7 +71,7 @@ describe("Story Bible visual evidence", () => {
     expect(resolveEntityVisualEvidence(entity(bible), 6).temporary).toEqual([]);
   });
 
-  it("grounds fallback art at its chapter, protects approved profiles, and fingerprints only effective context", () => {
+  it("grounds art in lasting chapter changes, preserves field locks, and fingerprints only effective context", () => {
     let bible = merge(emptyStoryBible(), base, 1);
     bible = merge(bible, observe(20, "character.hairstyle", "long hair"), 20);
     bible = merge(bible, observe(310, "character.hairstyle", "short hair", "changed"), 310);
@@ -78,6 +79,11 @@ describe("Story Bible visual evidence", () => {
     const options = { scene, story: testStory(), bible, artDirection: createDefaultArtDirection().presets[0]!, visualProfiles: {} };
     const past = resolveVisualCanonPrompt({ ...options, chapter: 100 });
     const future = resolveVisualCanonPrompt({ ...options, chapter: 500 });
+    const artworkKey = (resolved: typeof future) => artworkFingerprint(scene, [], options.story, "mock", resolved);
+    expect(artworkKey(past)).not.toBe(artworkKey(future));
+    const confirmed = merge(bible, observe(400, "character.hairstyle", "short hair"), 400);
+    const corroborated = resolveVisualCanonPrompt({ ...options, bible: confirmed, chapter: 500 });
+    expect(artworkKey(corroborated)).toBe(artworkKey(future));
     expect(past.prompt).toContain("character.hairstyle: long hair");
     expect(past.prompt).not.toContain("character.hairstyle: short hair");
     expect(future.prompt).toContain("character.hairstyle: short hair");
@@ -88,7 +94,9 @@ describe("Story Bible visual evidence", () => {
     const approved = visualProfileSchema.parse({ id: "vp-li", entityId: entity(bible).id, visualType: "character", status: "approved", appearance: "Curly auburn hair", character: { hairstyle: "Curly auburn hair" }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     const protectedPrompt = resolveVisualCanonPrompt({ ...options, chapter: 500, visualProfiles: { [entity(bible).id]: approved } });
     expect(protectedPrompt.prompt).toContain("Curly auburn hair");
-    expect(protectedPrompt.prompt).not.toContain("character.hairstyle: short hair");
+    expect(protectedPrompt.prompt).toContain("character.hairstyle: short hair");
+    const locked = { ...approved, fieldProvenance: { "character.hairstyle": { source: "user_edit" as const, locked: true } } };
+    expect(resolveVisualCanonPrompt({ ...options, chapter: 500, visualProfiles: { [entity(bible).id]: locked } }).prompt).not.toContain("character.hairstyle: short hair");
     const later = merge(bible, observe(900, "character.hairstyle", "silver hair", "changed"), 900);
     const unchanged = resolveVisualCanonPrompt({ ...options, bible: later, chapter: 500 });
     expect(unchanged.resolvedPromptFingerprint).toBe(future.resolvedPromptFingerprint);

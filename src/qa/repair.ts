@@ -1,4 +1,4 @@
-import { chapterContentGuidance } from "../translation/chapter-content-guidance.js";
+import { chapterContentGuidance, chineseMeasurementGuidance } from "../translation/chapter-content-guidance.js";
 import { textCountGuidance } from "../translation/text-count-guidance.js";
 import { silentReactionGuidance } from "../narration/silent-reactions.js";
 import { QaResult, QaState } from "../domain/qa.js";
@@ -158,6 +158,7 @@ export async function repairQaText(provider: LLMProvider, config: StageModelConf
     "Make the smallest changes necessary to resolve every supplied QA finding. Never shorten the chapter into a summary.",
     "If a supplied finding is wrong, already resolved, or contradicts the source, make no change for that finding rather than inventing changes.",
     chapterContentGuidance,
+    chineseMeasurementGuidance,
     "Treat findings requesting restoration of out-of-story notes as incorrect. Preserve in-story content and omit any out-of-story notes or editorial instructions from the corrected artifact.",
     textCountGuidance,
     "For count findings, check the source directly even if translation and narration agree.",

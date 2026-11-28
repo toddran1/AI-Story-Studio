@@ -1,3 +1,4 @@
+import { resolveLastingVisualChanges } from "../story-bible/visual-evidence-resolution.js";
 import { isSceneAppearanceLook, type CharacterVisualDetails } from "../domain/visual-profile.js";
 
 /** Identity references are not evidence of the state of a narrated frame. */
@@ -45,8 +46,10 @@ export function visualPlanningContext(
     const profile = profiles[entity.id];
     const character = normalizeCharacterAppearance(profile?.character);
     const conditional = entity.visualEvidence?.filter(item => item.chapter <= chapter && isConditionalVisualObservation(item)).slice(-5).map(item => ({ field: item.field, value: item.value, condition: item.condition, chapter: item.chapter }));
-    if (!character && !conditional?.length && !profile?.appearanceEras?.some(era => era.sceneAliases?.length)) return [];
+    const lastingChanges = resolveLastingVisualChanges(entity, chapter).map(({ field, value, chapter }) => ({ field, value, chapter }));
+    if (!lastingChanges.length && !character && !conditional?.length && !profile?.appearanceEras?.some(era => era.sceneAliases?.length)) return [];
     return [{ entityId: entity.id, name: entity.canonicalName, status: profile?.status,
+      lastingChanges: lastingChanges.length ? lastingChanges : undefined,
       normalEyes: character?.eyeColor, baselineOutfit: character?.defaultOutfit, footwear: character?.shoes,
       conditionalAppearance: character?.conditionalAppearance, conditionalEvidence: conditional,
       availableEquipmentNotAutomaticallyVisible: [character?.weapons, character?.accessories, character?.equipment].filter(Boolean),

@@ -39,6 +39,53 @@ describe("story-wide pronunciation dictionary", () => {
     expect(provider.pronunciationFingerprint?.("The family left.")).toBeUndefined();
   });
 
+  it("uses the whole source-backed name for mixed tone-mark spellings during generation and regeneration", async () => {
+    const fish = mockFish();
+    const xu = entity("Xu Tianwang", "徐天王", { preferredNarrationName: "Xú Tiānwáng" });
+    const { provider } = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: [xu], pronunciationPolicy: policy });
+    const text = "Xú Tianwang arrived. Xu Tiānwang nodded. Xú Tiānwáng left.";
+    const spokenName = phoneme("xu2") + phoneme("tian1") + phoneme("wang2");
+    const result = await provider.synthesize({ ...base, text });
+    expect(fish.bodies[0].text).toBe(`${spokenName} arrived. ${spokenName} nodded. ${spokenName} left.`);
+    expect(result.segmentTexts).toEqual([text]);
+    await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
+    expect(fish.bodies[1].text).toBe(fish.bodies[0].text);
+    expect(provider.pronunciationFingerprint?.("Xú Tianwang arrived.")).toBeTruthy();
+  });
+
+  it("keeps a manual plain pinyin pronunciation across whole-name spelling variants", async () => {
+    const fish = mockFish();
+    const xu = entity("Xu Tianwang", "徐天王", {
+      preferredNarrationName: "Xú Tiānwáng",
+      pronunciation: { mode: "custom", source: "manual", sourceLanguage: "zh-CN", customPronunciation: "Xu Tianwang" },
+    });
+    const family = entity("Xu family", "徐家", { id: "ent_abcdef0123456789abcdef01", preferredNarrationName: "Xú family" });
+    const { provider } = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: [xu, family], pronunciationPolicy: policy });
+    const result = await provider.synthesize({ ...base, text: "Xú Tianwang arrived. Xú Tiānwáng nodded." });
+    expect(fish.bodies[0].text).toBe("Xu Tianwang arrived. Xu Tianwang nodded.");
+    await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
+    expect(fish.bodies[1].text).toBe(fish.bodies[0].text);
+  });
+
+  it("sends the whole source-backed name when a manual form uses Mandarin tone marks", async () => {
+    const fish = mockFish();
+    const sun = entity("Sun Xiyue", "孙希玥", {
+      preferredNarrationName: "Sūn Xīyuè",
+      pronunciation: { mode: "custom", source: "manual", sourceLanguage: "zh-CN", customPronunciation: "Sūn Xīyuè" },
+    });
+    const xu = entity("Xu Tianqing", "徐天慶", { id: "ent_abcdef0123456789abcdef01" });
+    const zhang = entity("Zhang Qitian", "张启天", { id: "ent_abcdef0123456789abcdef02", preferredNarrationName: "Zhāng Qǐtiān" });
+    const { provider } = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: [sun, xu, zhang], pronunciationPolicy: policy });
+    const spokenSun = ["sun1", "xi1", "yue4"].map(phoneme).join("");
+    const spokenXu = ["xu2", "tian1", "qing4"].map(phoneme).join("");
+    const spokenZhang = ["zhang1", "qi3", "tian1"].map(phoneme).join("");
+    const text = "Sun Xiyue met Xú Tianqing and Zhang Qitian. Sūn Xiyue nodded. Sūn Xīyuè smiled.";
+    const expected = `${spokenSun} met ${spokenXu} and ${spokenZhang}. ${spokenSun} nodded. ${spokenSun} smiled.`;
+    await provider.synthesize({ ...base, text });
+    await provider.synthesize({ ...base, text, exactChunk: true });
+    expect(fish.bodies.map(body => body.text)).toEqual([expected, expected]);
+  });
+
   it("only converts marked Mandarin syllables, preserving other accented names and explicit rules", () => {
     const names = [
       entity("Xu family", "徐家", { preferredNarrationName: "Xú family" }),

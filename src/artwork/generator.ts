@@ -23,7 +23,7 @@ import { loadVisualProfiles } from "../visual-canon/profiles.js";
 import { loadStoryArtDirection, resolveActiveArtDirection } from "../visual-canon/art-direction.js";
 import { resolveVisualCanonPrompt, ResolvedSceneVisualPrompt, MATURE_ARTWORK_STYLING } from "../visual-canon/resolver.js";
 import { renderSceneContinuity, resolveChapterVisualContinuity, VisualContinuityReferenceDecision } from "../visual-canon/continuity.js";
-import { emptyStoryBible, storyBibleSchema, StoryBible } from "../domain/story-bible.js";
+import { loadStoryBibleWithCanonicalOverlay } from "../story-bible/canonical.js";
 import { assertImageModelCompatible, imageNativeTiers, MAX_REFERENCE_IMAGES, MAX_REFERENCE_IMAGE_BYTES, MAX_REFERENCE_TOTAL_BYTES, providerSupportsReferenceImages } from "./providers.js";
 import { loadReferenceSheetImage } from "../visual-canon/reference-identity.js";
 import { VisualReferenceImage } from "../domain/visual-profile.js";
@@ -129,8 +129,7 @@ export async function generateStoredArtwork(options: {
   if (stageFreshness(chapter, "scenePlanning") === "stale") warnings.push(stalePrerequisiteWarning("scenePlanning"));
   if (warnings.length) options.onProgress?.({ type: "artwork.prerequisites", chapter: options.chapter, warnings });
 
-  const rawBible = await readJsonIfExists<StoryBible>(paths.bible);
-  const bible = rawBible ? storyBibleSchema.parse(rawBible) : emptyStoryBible();
+  const bible = await loadStoryBibleWithCanonicalOverlay(options.root, options.story.slug);
 
   const artDirectionConfig = await loadStoryArtDirection(options.root, options.story.slug);
   const visualProfiles = await loadVisualProfiles(options.root, options.story.slug);

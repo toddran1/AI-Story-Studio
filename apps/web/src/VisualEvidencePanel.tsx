@@ -51,24 +51,28 @@ export function VisualEvidencePanel({ slug, entity, chapter, readOnly = false }:
       const visibleItems = expandedFields.includes(field) || items.length <= 40 ? items : [items[0]!, ...items.slice(-39)];
       const chosen = resolved.values[field];
       const conflict = resolved.conflicts[field];
+      const needsReview = resolved.needsReview[field];
       return <div className="visual-evidence-field" key={field}>
         <strong>{label(field)}</strong>
         {chosen
           ? <p><span>Current: {chosen.value}</span> <small>· Since Chapter {chosen.chapter}{chosen.lastObservedChapter > chosen.chapter ? `–${chosen.lastObservedChapter}` : ""} · {Math.round(chosen.confidence * 100)}% confidence · {chosen.provenance.length} source{chosen.provenance.length === 1 ? "" : "s"}</small></p>
           : <p><span>Current: Unresolved</span>{conflict ? <small className="visual-evidence-unresolved"> · Conflicting source observations</small> : <small className="visual-evidence-unresolved"> · No active source observation</small>}</p>}
+        {Boolean(needsReview?.length) && <p className="visual-evidence-unresolved">Needs review · The lasting change needs stronger source evidence or an editorial decision.</p>}
         {conflict && <p className="empty-text">Choose a current value or mark a later change to resolve this conflict.</p>}
         {items.length > 1 && <p className="empty-text">History / evidence: {items.slice(0, 5).map((item) => `Ch. ${item.chapter}: ${item.value}`).join(" → ")}{items.length > 10 ? ` → … ${items.length - 10} more → ` : items.length > 5 ? " → " : ""}{items.length > 5 ? items.slice(Math.max(5, items.length - 5)).map((item) => `Ch. ${item.chapter}: ${item.value}`).join(" → ") : ""}</p>}
         {visibleItems.map((item) => {
           const ignored = dismissedIds.has(item.id);
           const isConflict = conflict?.some((entry) => entry.id === item.id) ?? false;
+          const pending = needsReview?.some(entry => entry.id === item.id);
           const isCurrent = !ignored && chosen?.id === item.id;
           const editorial = isCurrent ? [...decisions].reverse().find((decision) => decision.evidenceId === item.id && decision.action !== "dismiss") : undefined;
           const status = ignored ? "IGNORED"
             : isConflict ? "CONFLICT"
+              : pending ? "NEEDS REVIEW"
               : editorial?.action === "change" ? "EDITORIAL CHANGE"
                 : editorial?.action === "select" ? "EDITORIAL CURRENT"
                   : isCurrent ? "CURRENT" : "HISTORICAL";
-          const statusClass = ignored || status === "HISTORICAL" ? "muted" : isConflict ? "warn" : isCurrent ? "ok" : "";
+          const statusClass = ignored || status === "HISTORICAL" ? "muted" : isConflict || pending ? "warn" : isCurrent ? "ok" : "";
           return <details key={item.id} className="visual-evidence-source">
             <summary>
               <span>Chapter {item.chapter}: {item.value}</span>
@@ -76,7 +80,7 @@ export function VisualEvidencePanel({ slug, entity, chapter, readOnly = false }:
             </summary>
             <p>{item.provenance.slice(-5).map((source) => `Ch. ${source.chapter}: ${source.excerpt}`).join(" · ")}</p>
             {!readOnly && <div className="visual-evidence-actions">
-              {!ignored && competingObservations && <>
+              {!ignored && (competingObservations || pending) && <>
                 <button disabled={busy} onClick={() => void decide(item, "select")}>Keep as current</button>
                 <button disabled={busy} onClick={() => void decide(item, "change")}>Mark later change</button>
               </>}

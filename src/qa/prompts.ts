@@ -1,4 +1,4 @@
-import { chapterContentGuidance } from "../translation/chapter-content-guidance.js";
+import { chapterContentGuidance, chineseMeasurementGuidance } from "../translation/chapter-content-guidance.js";
 import { textCountGuidance } from "../translation/text-count-guidance.js";
 import { narrationNameScopeGuidance } from "../narration/name-scope.js";
 import { preferShortNameGuidance } from "../narration/naming-guidance.js";
@@ -7,7 +7,7 @@ import type { NarrationProfanityMode } from "../domain/story.js";
 import type { CanonicalEntity, StoryBible } from "../domain/story-bible.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const QA_PROMPT_VERSION = "19-chapter-content";
+export const QA_PROMPT_VERSION = "21-chinese-measurements";
 
 export const qaIdentityInstructions = `CHARACTER IDENTITY VERIFICATION — REQUIRED SOURCE CHECK:
 Compare SOURCE -> TRANSLATION and SOURCE -> NARRATION independently. Agreement between the two English artifacts does not establish correctness: narration can inherit a translation's mistake. Check every clear character reference, not just the spelling of names or the first correct mention.
@@ -41,6 +41,8 @@ ${silentReactionGuidance}
 ${qaIdentityInstructions}
 
 ${chapterContentGuidance}
+
+${chineseMeasurementGuidance}
 Omitting out-of-story material is expected. Never flag its absence as a completeness issue. Flag out-of-story notes or added editorial instructions that remain in either artifact.
 
 ${textCountGuidance}

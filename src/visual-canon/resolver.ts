@@ -1,3 +1,4 @@
+import { resolveLastingVisualChanges } from "../story-bible/visual-evidence-resolution.js";
 import { referenceContext } from "./reference-selection.js";
 import { sequencePrompt } from "../scenes/sequence.js";
 import { NARRATIVE_APPEARANCE_POLICY, normalizeCharacterAppearance } from "./appearance-policy.js";
@@ -382,6 +383,17 @@ export function resolveVisualCanonPrompt(options: {
   const visibleItemNames = new Map([...held, ...worn].map(({ entity }) => [entity.id, entity.canonicalName]));
   const effects = visibleSceneEffects(scene, bible, visualProfiles, overrides.appearanceChapter ?? options.chapter, options.frameState);
   const effectsById = new Map(effects.map(effect => [effect.entity.id, effect]));
+  const appearanceChapter = overrides.appearanceChapter ?? options.chapter;
+  // Visible props can use source evidence even when there is no reference
+  // sheet to attach. Keep the profile preflight rules for those props intact.
+  if (appearanceChapter) {
+    const matchedIds = new Set(matchedEntities.map(entity => entity.id));
+    for (const { entity } of held) {
+      if (matchedIds.has(entity.id) || !resolveLastingVisualChanges(entity, appearanceChapter).length) continue;
+      matchedEntities.push(entity);
+      matchedIds.add(entity.id);
+    }
+  }
   const selectedWardrobe: Record<string, string> = {};
 
   const entityCanonLines: string[] = [];
@@ -411,6 +423,14 @@ export function resolveVisualCanonPrompt(options: {
       && era.status === "approved" && hasWornLookItems(era, entityId, worn));
     const appearanceEra = individualEra ?? (group || (savedProfile?.creatureIdentity ?? entity.visualIdentityKind) === "template" ? undefined : pinnedEra ?? (savedProfile && effectiveChapter ? resolveApprovedAppearanceEra(savedProfile, effectiveChapter) : undefined));
     const profile = savedProfile ? selectedForm ? effectiveVisualProfile(savedProfile, { ...selectedForm, startChapter: 1 }) : group && !individualEra && group.state !== "living" ? undefined : effectiveVisualProfile(savedProfile, appearanceEra) : undefined;
+    const lasting = group || eraOverride || !effectiveChapter ? [] : resolveLastingVisualChanges(entity, effectiveChapter).filter(item => {
+      const provenance = profile?.fieldProvenance?.[item.field];
+      return !provenance?.locked && provenance?.source !== "manual_override" && provenance?.source !== "user_edit" &&
+        (!appearanceEra || item.chapter > appearanceEra.startChapter);
+    });
+    if (lasting.length) entityCanonLines.push(`LASTING VISUAL STATE [${entity.canonicalName}] — use these changes over older descriptions and reference imagery for these fields. Preserve unaffected identity. In the chapter of a change, apply it only once the narrated change has occurred. Follow the current scene for temporary state: ${lasting.map(item => `${item.field}: ${item.value} (since chapter ${item.chapter})`).join(" | ")}`);
+    const lastingState = lasting.map(({ field, value, chapter }) => ({ field, value, chapter }));
+    const visualKey = group ? `${entityId}:${group.id}` : entityId;
     const isApproved = useVisualProfile && profile?.status === "approved";
 
     if (isApproved && profile) {
@@ -418,7 +438,7 @@ export function resolveVisualCanonPrompt(options: {
         entityNegativePrompts.push(profile.negativePrompt.trim());
       }
       // Calculate individual entity fingerprint (only for approved profiles)
-      entityVisualFingerprints[group ? `${entityId}:${group.id}` : entityId] = fingerprint({
+      entityVisualFingerprints[visualKey] = fingerprint({
         id: profile.id,
         entityId: profile.entityId,
         appearanceEraId: appearanceEra?.id,
@@ -430,6 +450,7 @@ export function resolveVisualCanonPrompt(options: {
         creature: profile.creature,
         item: profile.item,
         status: profile.status,
+        ...(lastingState.length ? { lasting: lastingState } : {}),
         references: profile.references.map((reference) => ({ id: reference.id, approved: reference.approved, role: reference.role, imagePath: reference.imagePath })),
       });
 
@@ -540,12 +561,13 @@ export function resolveVisualCanonPrompt(options: {
 
       entityCanonLines.push(`CANONICAL ${entity.type.toUpperCase()} [${groupLabel}]: ${description}${group ? `\nSCENE GROUP STATE: ${group.state}. ${group.appearance} Apply these references only to this group; keep other groups distinct.` : ""}`);
     } else {
+      // Fallback entities still affect image reuse when a lasting trait changes.
+      if (lastingState.length) entityVisualFingerprints[visualKey] = fingerprint(lastingState);
       // Fallback to Story Bible canonical description
       const namePrefix = entity.originalName ? `${entity.canonicalName} (${entity.originalName})` : entity.canonicalName;
       const visualDescription = group ? `${groupLabel}: ${group.appearance || group.state}. No approved form reference is available. Use only this group's narrated state; do not copy another group's living or undead appearance.` : entity.type === "character" ? fallbackArtworkDescription(entity.description ?? "") : entity.description;
       const evidence = resolveEntityVisualEvidence(entity, overrides.appearanceChapter ?? options.chapter ?? Number.MAX_SAFE_INTEGER);
       const persistent = group ? [] : Object.entries(evidence.values).filter(([, item]) => item.persistence === "persistent");
-      const changing = group || (savedProfile?.creatureIdentity ?? entity.visualIdentityKind) === "template" ? [] : Object.entries(evidence.values).filter(([, item]) => item.persistence === "changed");
       const draft = profile && profile.status !== "approved" ? profile : undefined;
       const manual = Object.entries(draft?.fieldProvenance ?? {}).flatMap(([path, provenance]) => {
         if (!provenance.locked && provenance.source !== "manual_override" && provenance.source !== "user_edit") return [];
@@ -559,7 +581,6 @@ export function resolveVisualCanonPrompt(options: {
         editorialFigure ? `EDITORIAL BODY CHOICE: ${editorialFigure}. Preserve this user-selected figure; do not replace it with the generic mature default.` : "",
         manual.length ? `MANUAL VISUAL DECISIONS: ${manual.join("; ")}` : "",
         persistent.length ? `PERSISTENT IDENTITY: ${lines(persistent).join("; ")}` : "",
-        changing.length ? `CURRENT CHAPTER VISUAL STATE: ${lines(changing).join("; ")}` : "",
         evidence.temporary.length || visualContinuity ? `CHAPTER OBSERVATIONS (apply only if this exact scene depicts the observation, never merely because it shares the chapter): ${evidence.temporary.map((item) => `${item.field}: ${item.value}`).join("; ")}${visualContinuity ? "; follow current visual continuity and scene overrides below" : ""}` : "",
         "UNKNOWN/UNSPECIFIED: Do not borrow another character's reference identity for details absent from this entity's evidence.",
       ].filter(Boolean).join("\n");

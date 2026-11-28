@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { buildPronunciationDictionary, buildToneMarkedPinyinRules, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
+import { buildPinyinSpellingMatcher, buildPronunciationDictionary, buildToneMarkedPinyinRules, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, optionalPinyinTonePattern, pinyinSpellingKey, sourceBackedToneMarkedName, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
 import { pronunciationSchema, hasActivePronunciation, type CanonicalEntity, type EntityPronunciation } from "../domain/story-bible.js";
 import type { LLMProvider } from "../llm/provider.js";
 import type { StageModelConfig } from "../domain/provider.js";
@@ -43,20 +43,23 @@ export type PronunciationCapabilities = { ipa?: boolean; dictionary?: boolean; s
 export function pronunciationProvider(provider: TTSProvider, entities: readonly CanonicalEntity[], policy: PronunciationPolicy = {}): TTSProvider {
   const conflicts: Record<string, string[]> = Object.create(null);
   const dictionary = buildPronunciationDictionary(entities, policy, conflicts);
+  const matchPinyinSpellings = provider.name === "fish" ? buildPinyinSpellingMatcher(entities, dictionary, policy) : undefined;
   const pinyinRules = provider.name === "fish" ? buildToneMarkedPinyinRules(entities, policy) : [];
   const rulesForText = (text: string, exactChunk = false, occurrences?: PronunciationOccurrence[]) => {
     const spoken = exactChunk ? text : adaptPronunciationText(text, occurrences ?? resolvePronunciations(text, entities), provider.pronunciationCapabilities ?? {});
     // A manual spoken form can introduce a dictionary key (Kyrie -> Kyree).
     // Select against both forms; final bounded replacement still happens only
     // after provider preparation, with protected manual names left intact.
-    return dictionaryForText(`${text}\n${spoken}`, dictionary);
+    const input = `${text}\n${spoken}`;
+    const exactRules = dictionaryForText(input, dictionary);
+    return matchPinyinSpellings?.(input, exactRules) ?? exactRules;
   };
   const pinyinForText = (text: string, exactChunk = false, occurrences?: PronunciationOccurrence[]) => {
     const spoken = exactChunk ? text : adaptPronunciationText(text, occurrences ?? resolvePronunciations(text, entities), provider.pronunciationCapabilities ?? {});
     return dictionaryForText(`${text}\n${spoken}`, pinyinRules);
   };
   const protectedTerms = entities.flatMap(entity => {
-    const configured = hasExplicitPronunciationGuidance(entity);
+    const configured = hasExplicitPronunciationGuidance(entity) && !sourceBackedToneMarkedName(entity, policy);
     return [
       ...(configured ? [entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, entity.pronunciation?.customPronunciation, entity.pronunciation?.phoneticHint] : []),
     ].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
@@ -99,7 +102,15 @@ export function resolvePronunciations(text: string, entities: readonly Canonical
     const names = new Set(forms.filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))));
     for (const name of names) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const form = guidance.mode === "custom" ? escaped.replace(/[ \t]+/gu, "[ \\t]+") : escaped;
+      // A plain-pinyin override for the same source-backed display name also
+      // applies when a chapter uses only some of that name's written tones.
+      const plainPinyinOverride = guidance.mode === "custom" && /^(?:zh|cmn)(?:-|$)/i.test(guidance.sourceLanguage ?? "")
+        && /^\p{Script=Han}{2,12}$/u.test(entity.originalName)
+        && name === entity.preferredNarrationName && /[\u0300\u0301\u0304\u030C]/u.test(name.normalize("NFD"))
+        && pinyinSpellingKey(name) === pinyinSpellingKey(entity.canonicalName)
+        && pinyinSpellingKey(name) === guidance.customPronunciation?.toLowerCase();
+      const form = plainPinyinOverride ? optionalPinyinTonePattern(name)
+        : guidance.mode === "custom" ? escaped.replace(/[ \t]+/gu, "[ \\t]+") : escaped;
       const pattern = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${form}(?![\\p{L}\\p{M}\\p{N}_])`, "giu");
       const localized = [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].some(value => value?.toLocaleLowerCase() === name.toLocaleLowerCase());
       const preferred = entity.preferredNarrationName?.toLocaleLowerCase() === name.toLocaleLowerCase() && name.toLocaleLowerCase() !== entity.canonicalName.toLocaleLowerCase();

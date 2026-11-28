@@ -28,13 +28,30 @@ function entityNames(entity: CanonicalEntity) {
   return [entity.canonicalName, entity.originalName, ...entity.aliases, entity.preferredNarrationName, entity.localizedNaming?.fullName, entity.localizedNaming?.shortName,
     ...entity.aliasNarrationRules.map(rule => rule.replacement)].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
 }
+/** A custom form can be an explicit request for the source pronunciation,
+ * written with tone marks. Keep other custom spellings under manual control. */
+export function sourceBackedToneMarkedName(entity: CanonicalEntity, policy: PronunciationPolicy): string | undefined {
+  const value = entity.pronunciation;
+  const custom = value?.customPronunciation?.normalize("NFC");
+  const language = value?.sourceLanguage ?? policy.sourceLanguage ?? "";
+  if (policy.sourceLanguagePronunciation === false || value?.mode !== "custom" || !custom
+    || !/^(?:zh|cmn)(?:-|$)/i.test(language) || !/^\p{Script=Han}{2,12}$/u.test(entity.originalName)
+    || withoutToneMarks(custom) === custom) return undefined;
+  const reading = pinyin(entity.originalName, { toneType: "symbol", type: "array",
+    surname: entity.type === "character" ? "head" : "off", toneSandhi: false, traditional: true }).join("");
+  const compact = (name: string) => name.toLowerCase().replace(/[ \t]+/gu, "");
+  return compact(reading) === compact(custom) ? custom : undefined;
+}
+
 /** Derived guidance is deliberately limited to source-backed Mandarin transliterations.
  * It never writes inferred pronunciations into protected canonical records. */
 export function buildPronunciationDictionary(entities: readonly CanonicalEntity[], policy: PronunciationPolicy, conflicts?: Record<string, string[]>): PronunciationRule[] {
   const explicit = policy.pronunciationDictionary ?? [];
   const candidates = new Map<string, PronunciationRule[]>();
+  const markedNames = new Map(entities.map(entity => [entity.id, sourceBackedToneMarkedName(entity, policy)]));
   const owners = new Map<string, Set<string>>();
-  for (const entity of entities) for (const name of entityNames(entity)) {
+  for (const entity of entities) for (const name of [...entityNames(entity), markedNames.get(entity.id)]) {
+    if (!name) continue;
     const key = name.toLowerCase();
     const ids = owners.get(key) ?? new Set<string>();
     ids.add(entity.id);
@@ -42,7 +59,8 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
   }
   if (policy.sourceLanguage && policy.sourceLanguagePronunciation !== false) for (const entity of entities) {
     const pronunciation = entity.pronunciation;
-    if (hasExplicitPronunciationGuidance(entity)) continue;
+    const markedName = markedNames.get(entity.id);
+    if (hasExplicitPronunciationGuidance(entity) && !markedName) continue;
     const language = pronunciation?.sourceLanguage ?? policy.sourceLanguage ?? "";
     // A Chinese source language is not evidence for Cantonese or another regional dialect.
     if (!/^(?:zh(?:-(?:CN|TW|HK|SG|Hant|Hans))?|cmn(?:-[A-Za-z0-9]+)*)$/i.test(language)) continue;
@@ -50,7 +68,7 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
     if (!/^\p{Script=Han}{2,12}$/u.test(original)) continue;
     const sounds = pinyin(original, { toneType: "num", type: "array", surname: entity.type === "character" ? "head" : "off", toneSandhi: false, traditional: true }).map(syllable => /[1-5]$/.test(syllable) ? syllable : `${syllable}5`);
     if (!sounds.every(syllable => /^[a-züv:]+[1-5]$/u.test(syllable))) continue;
-    for (const text of new Set([entity.canonicalName, ...entity.aliases, entity.preferredNarrationName].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))))) {
+    for (const text of new Set([entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, markedName].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))))) {
       if ([entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].some(name => name?.toLowerCase() === text.toLowerCase())) continue;
       const key = text.toLowerCase();
       if (owners.get(key)?.size !== 1) continue;
@@ -83,6 +101,77 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
 }
 export function dictionaryForText(text: string, rules: readonly PronunciationRule[]): PronunciationRule[] {
   return rules.filter(rule => pronunciationMatches(text, rule.text).length > 0);
+}
+
+const withoutToneMarks = (value: string) =>
+  value.normalize("NFD").replace(/[\u0300\u0301\u0304\u030C]/gu, "").normalize("NFC");
+
+export function pinyinSpellingKey(value: string) {
+  return withoutToneMarks(value).toLowerCase().replace(/[ \t]+/gu, " ");
+}
+
+export function optionalPinyinTonePattern(name: string) {
+  return name.split(/[ \t]+/u).map(word => [...word.normalize("NFC")].map(letter => {
+    const plain = withoutToneMarks(letter);
+    return plain === letter ? escaped(letter) : `(?:${escaped(letter)}|${escaped(plain)})`;
+  }).join("")).join("[ \t]+");
+}
+
+function sourceToneSpelling(rule: PronunciationRule): string | undefined {
+  if (withoutToneMarks(rule.text) !== rule.text) return rule.text;
+  if (!/^[a-zü]+(?:[ \t]+[a-zü]+)*$/iu.test(rule.text)) return undefined;
+  const tones = rule.phonemes.split(/\s+/u).map(syllable => convert(syllable, { format: "numToSymbol" })).join("");
+  if (pinyinSpellingKey(rule.text).replaceAll(" ", "") !== pinyinSpellingKey(tones)) return undefined;
+  let offset = 0;
+  return rule.text.replace(/\p{L}/gu, letter => {
+    const accented = tones[offset++]!;
+    return letter === letter.toUpperCase() ? accented.toUpperCase() : accented;
+  });
+}
+
+/** Match only spellings obtainable by dropping tone marks from an established
+ * source-backed name. The observed spelling is still an exact wire rule. */
+export function buildPinyinSpellingMatcher(
+  entities: readonly CanonicalEntity[], rules: readonly PronunciationRule[], policy: PronunciationPolicy,
+) {
+  const owners = new Map<string, Set<string>>();
+  for (const entity of entities) for (const name of [...entityNames(entity), sourceBackedToneMarkedName(entity, policy)]) {
+    if (!name) continue;
+    const key = pinyinSpellingKey(name);
+    const ids = owners.get(key) ?? new Set<string>();
+    ids.add(entity.id);
+    owners.set(key, ids);
+  }
+
+  const explicit = (policy.pronunciationDictionary ?? []).map(rule => pinyinSpellingKey(rule.text));
+  const candidates = rules.flatMap(rule => {
+    const key = pinyinSpellingKey(rule.text);
+    const nameOwners = owners.get(key);
+    if (rule.alphabet !== "pinyin" || nameOwners?.size !== 1
+      || explicit.some(name => pronunciationMatches(key, name).length > 0)) return [];
+    const spelling = sourceToneSpelling(rule);
+    if (!spelling || withoutToneMarks(spelling) === spelling) return [];
+    const pattern = optionalPinyinTonePattern(spelling);
+    return [{ rule, key, nameOwners, pattern: new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${pattern}(?![\\p{L}\\p{M}\\p{N}_])`, "giu") }];
+  });
+
+  return (text: string, exactRules: PronunciationRule[]) => {
+    if (!candidates.length) return exactRules;
+    const foldedText = pinyinSpellingKey(text);
+    const selected = new Map(exactRules.map(rule => [rule.text.toLowerCase(), rule]));
+    let presentNames: Array<[string, Set<string>]> | undefined;
+    for (const { rule, key, nameOwners, pattern } of candidates) for (const match of text.matchAll(pattern)) {
+      const spelling = match[0];
+      if (selected.has(spelling.toLowerCase())) continue;
+      // If a longer known identity is present, let its own rule or the literal
+      // text speak for it; don't guess from an overlapping name.
+      presentNames ??= [...owners].filter(([name]) => foldedText.includes(name) && pronunciationMatches(foldedText, name).length);
+      if (presentNames.some(([name, ids]) => name !== key && pronunciationMatches(name, key).length
+        && [...ids].some(id => !nameOwners.has(id)))) continue;
+      selected.set(spelling.toLowerCase(), { ...rule, text: spelling });
+    }
+    return [...selected.values()];
+  };
 }
 
 const pinyinInitials = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w", ""];

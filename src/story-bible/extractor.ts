@@ -29,8 +29,10 @@ export async function extractStoryBible(provider: LLMProvider, config: StageMode
     schemaName: "story_bible_update",
     schema: storyBibleUpdateSchema,
   });
-  const normalizedSource = (input.sourceOnly ? source : narration).replace(/\s+/g, " ").toLocaleLowerCase();
-  result.value.visualObservations = (result.value.visualObservations ?? []).filter((observation) => normalizedSource.includes(observation.excerpt.replace(/\s+/g, " ").toLocaleLowerCase()));
+  const normalizeExcerpt = (text: string) => text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const evidenceTexts = (input.sourceOnly ? [source] : [source, translation, narration]).map(normalizeExcerpt);
+  result.value.visualObservations = (result.value.visualObservations ?? []).filter((observation) =>
+    evidenceTexts.some((text) => text.includes(normalizeExcerpt(observation.excerpt))));
   const hasIdentityEvidence = (text: string, names: Array<string | undefined | null>) =>
     names.some((name) => Boolean(name && containsIdentityRendering(text, name)));
 
