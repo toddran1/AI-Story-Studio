@@ -102,7 +102,12 @@ export class JobManager {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return activeJobs[0] ? structuredClone(activeJobs[0]) : undefined;
   }
-  list(): Job[] { return [...this.jobs.values()].map((job) => structuredClone(job)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
+  list(activitySince?: number): Job[] {
+    return [...this.jobs.values()]
+      .filter((job) => activitySince === undefined || isActivityUpdate(job, activitySince))
+      .map((job) => structuredClone(job))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
   subscribe(id: string, listener: (job: Job) => void): (() => void) | undefined {
     const job = this.get(id); if (!job) return undefined;
     listener(job);
@@ -284,6 +289,9 @@ export class JobManager {
 }
 
 const isTerminal = (status: JobStatus) => status === "completed" || status === "failed" || status === "paused" || status === "cancelled";
+export function isActivityUpdate(job: Job, since: number): boolean {
+  return job.status === "paused" || !isTerminal(job.status) || Date.parse(job.updatedAt) >= since;
+}
 function logFailure(job: Job, diagnostic: ErrorDiagnostic) { logger.error({ event: "web.job.failed", jobId: job.id, type: job.type, story: job.story, diagnostic }); }
 
 function diagnosticFromResult(result: unknown): ErrorDiagnostic | undefined {

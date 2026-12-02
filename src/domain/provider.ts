@@ -79,8 +79,9 @@ export function ttsQualityMode(config: TTSStageConfig): "off" | "verify" | "auto
 
 /** Settings that change the initial synthesis. Verification policy fields
  * (qualityGuard, qualityMode, maxQualityRetries) are excluded so they never affect the
- * synthesis fingerprint or tts-stage staleness. */
+ * synthesis fingerprint or tts-stage staleness. Dictionary rules are fingerprinted
+ * separately against the text they match. */
 export function ttsSynthesisSettings(config: TTSStageConfig) {
-  const { qualityGuard: _qualityGuard, qualityMode: _qualityMode, maxQualityRetries: _maxQualityRetries, ...synthesis } = config;
+  const { qualityGuard: _qualityGuard, qualityMode: _qualityMode, maxQualityRetries: _maxQualityRetries, pronunciationDictionary: _dictionary, ...synthesis } = config;
   return synthesis;
 }

@@ -38,8 +38,16 @@ export type SceneArtworkState = {
  * (complete && no staleReason → current) and is reported, never enforced here.
  */
 export async function inspectStageArtifact(root: string, story: string, chapterNumber: number, stage: ArtifactStage): Promise<StageArtifactState> {
+  return (await inspectStageArtifacts(root, story, chapterNumber, [stage]))[0]!;
+}
+
+export async function inspectStageArtifacts(root: string, story: string, chapterNumber: number, stages: readonly ArtifactStage[]): Promise<StageArtifactState[]> {
   const paths = storyPaths(root, story, chapterNumber);
   const chapter = await readJsonIfExists<Chapter>(paths.chapterMeta);
+  return Promise.all(stages.map(stage => inspectArtifact(root, story, chapterNumber, paths, chapter, stage)));
+}
+
+async function inspectArtifact(root: string, story: string, chapterNumber: number, paths: ReturnType<typeof storyPaths>, chapter: Chapter | undefined, stage: ArtifactStage): Promise<StageArtifactState> {
   const freshness = stageFreshness(chapter, stage);
   if (stage !== "context" && chapter?.stages?.[stage]?.staleReason === SOURCE_NAME_HOLD_REASON) return { stage, availability: "invalid" };
   try {

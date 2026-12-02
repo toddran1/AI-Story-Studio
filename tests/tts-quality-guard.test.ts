@@ -467,6 +467,33 @@ describe("tts quality settings and fingerprints", () => {
     expect(meta.stages.tts.status).toBe("pending");
     expect(meta.stages.audioMastering.status).toBe("pending");
   });
+
+  it("invalidates audio only where a pronunciation dictionary rule applies", async () => {
+    const root = await mkdtemp(join(tmpdir(), "tts-dictionary-invalidation-"));
+    const base = testStory();
+    const story = { ...base, pipeline: { ...base.pipeline, tts: { ...base.pipeline.tts, model: "s2.1-pro" } } };
+    const now = new Date().toISOString();
+    const complete = { status: "complete" as const };
+    const affected = storyPaths(root, story.slug, 1);
+    const unaffected = storyPaths(root, story.slug, 2);
+    for (const [index, paths] of [affected, unaffected].entries()) {
+      await atomicWriteJson(paths.chapterMeta, chapterSchema.parse({
+        chapter: index + 1, sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage,
+        counts: { originalCharacters: 10, englishWords: 10, narrationWords: 10 }, createdAt: now, updatedAt: now,
+        stages: { ingestion: complete, translation: complete, narration: complete, storyBible: complete, tts: complete, audioMastering: complete },
+      }));
+    }
+    await atomicWrite(affected.narrationTts, "Two Tar-katens waited.");
+    await atomicWrite(unaffected.narration, "Two guards waited.");
+    const config = { ...story.pipeline.tts, pronunciationDictionary: [{ text: "Tar-katens", alphabet: "arpabet" as const, phonemes: "T AA1 R K AA0 T AA2 N Z" }] };
+    await invalidateStoryForConfigChange(root, story.slug, story, { ...story, pipeline: { ...story.pipeline, tts: config } });
+    const affectedMeta = chapterSchema.parse(JSON.parse(await readFile(affected.chapterMeta, "utf8")));
+    const unaffectedMeta = chapterSchema.parse(JSON.parse(await readFile(unaffected.chapterMeta, "utf8")));
+    expect(affectedMeta.stages.tts.status).toBe("pending");
+    expect(affectedMeta.stages.narration.status).toBe("complete");
+    expect(unaffectedMeta.stages.tts.status).toBe("complete");
+    expect(ttsSynthesisSettings(config)).toEqual(ttsSynthesisSettings(story.pipeline.tts));
+  });
 });
 
 describe("split safety for spoken instructions", () => {

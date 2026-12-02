@@ -37,7 +37,7 @@ it("keeps all job states when polling and emits one completion event without rem
 it("preserves a chapter editor draft when an unrelated job completes", async () => {
   const { App } = await import("../apps/web/src/App.js");
   const detail = {chapter:1,original:"原文",translation:"Saved translation",narration:"Saved narration",metadata:{stages:{translation:{status:"complete"},narration:{status:"complete"}}}};
-  vi.stubGlobal("fetch",vi.fn(async (url:string)=>new Response(JSON.stringify(String(url).endsWith("/stories") ? {stories:[]} : String(url).endsWith("/jobs") ? {jobs:[]} : detail),{headers:{"content-type":"application/json"}})));
+  vi.stubGlobal("fetch",vi.fn(async (url:string)=>new Response(JSON.stringify(String(url).endsWith("/stories") ? {stories:[]} : String(url).split("?")[0]!.endsWith("/jobs") ? {jobs:[]} : detail),{headers:{"content-type":"application/json"}})));
   window.history.replaceState({},"","/stories/a/chapters/1?tab=translation");
   await act(async()=>root.render(<App initialRoute={{page:"chapter",story:"a",chapter:1}}/>));
   const editor=host.querySelector<HTMLTextAreaElement>("textarea")!;expect(editor).not.toBeNull();

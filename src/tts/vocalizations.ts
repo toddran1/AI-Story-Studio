@@ -58,7 +58,7 @@ const lexicon: LexemeEntry[] = [
   { pattern: "urgh", vocalization: "groan", confidence: .8, spoken: fixed("urgh") },
   { pattern: "ugh", vocalization: "groan", confidence: .8, spoken: fixed("ugh") },
   { pattern: "gr+", vocalization: "growl", confidence: .85, spoken: collapsed() },
-  { pattern: "tsk(?:[, \\t-]+tsk)*", vocalization: "scoff", confidence: .75, spoken: fixed("tsk") },
+  { pattern: "tsk(?:[, \\t-]+tsk)*", vocalization: "scoff", confidence: .75, spoken: token => token },
   { pattern: "pf+t+", vocalization: "scoff", confidence: .8, spoken: collapsed() },
   { pattern: "sigh(?:[, \\t]+sigh)*", vocalization: "sigh", confidence: .8, spoken: fixed("sigh") },
   { pattern: "sob(?:[, \\t-]+sob)*", vocalization: "sob", confidence: .8, spoken: fixed("sob") },

@@ -7,7 +7,7 @@ import type { NarrationProfanityMode } from "../domain/story.js";
 import type { CanonicalEntity, StoryBible } from "../domain/story-bible.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const QA_PROMPT_VERSION = "21-chinese-measurements";
+export const QA_PROMPT_VERSION = "22-preserve-meters";
 
 export const qaIdentityInstructions = `CHARACTER IDENTITY VERIFICATION — REQUIRED SOURCE CHECK:
 Compare SOURCE -> TRANSLATION and SOURCE -> NARRATION independently. Agreement between the two English artifacts does not establish correctness: narration can inherit a translation's mistake. Check every clear character reference, not just the spelling of names or the first correct mention.

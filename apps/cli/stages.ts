@@ -11,7 +11,7 @@ import { withStoryLock } from "../../src/storage/story-lock.js";
 import { markCurrentStageSchema, markStagesCurrent } from "../../src/studio/stage-acceptance.js";
 import { executeStagePlan, planStageExecutionBatch, stageExecutionModeSchema, type StageExecutionBatchPlan, type StageExecutionMode } from "../../src/studio/stage-execution.js";
 import { batchStageSchema, type BatchStage } from "../../src/studio/stage-selection.js";
-import { parseChapterSelection, selectChapterNumbers } from "../../src/batch/range.js";
+import { parseChapterSelection } from "../../src/batch/range.js";
 
 type MarkCurrentCommand = { kind: "mark-current"; story: string; chapters: number[]; stages: Array<(typeof markCurrentStageSchema.options)[number]>; reason?: string };
 type RunCommand = { kind: "run"; story: string; chapters: number[]; stages: BatchStage[]; mode: StageExecutionMode; force: boolean; dryRun: boolean };
@@ -46,11 +46,12 @@ export function formatStagePlan(plan: StageExecutionBatchPlan) { const lines = [
 async function main() {
   const command = parseStagesArgs(process.argv.slice(2)); const env = loadEnvironment(); const root = resolveStudioRoot(env);
   if (command.kind === "mark-current") { const result = await markStagesCurrent(root, command.story, { chapters: command.chapters, stages: command.stages, reason: command.reason }); process.stdout.write(`${JSON.stringify(result)}\n`); return; }
-  const imported = await loadImportedChapters(root, command.story); const selected = selectChapterNumbers(imported.chapters, command.chapters);
-  const makePlan = () => planStageExecutionBatch({ root, story: command.story, chapters: selected.map((chapter) => chapter.chapter), selectedStages: command.stages, mode: command.mode, force: command.force });
-  if (command.dryRun) { process.stdout.write(formatStagePlan(await makePlan())); return; }
+  const loadSelection = () => loadImportedChapters(root, command.story, { chapters: command.chapters });
+  const makePlan = () => planStageExecutionBatch({ root, story: command.story, chapters: command.chapters, selectedStages: command.stages, mode: command.mode, force: command.force });
+  if (command.dryRun) { await loadSelection(); process.stdout.write(formatStagePlan(await makePlan())); return; }
   const runtime = createPipelineRuntime(env); const config = alignmentConfig(env, root);
   await withStoryLock(root, command.story, "manual stage processing", async () => {
+    const { chapters: selected } = await loadSelection();
     const story = await loadStory(storyPaths(root, command.story, 1).storyConfig); const plan = await makePlan(); process.stdout.write(formatStagePlan(plan));
     if (plan.summary.blockedOperations) throw new Error(`${plan.summary.blockedOperations} operation${plan.summary.blockedOperations === 1 ? " is" : "s are"} blocked. Use --mode prerequisites or provide the missing prerequisites.`);
     const sources = new Map(selected.map((chapter) => [chapter.chapter, chapter]));

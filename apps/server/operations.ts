@@ -351,7 +351,7 @@ export class StudioOperations {
     slugSchema.parse(slug); const input = stageExecutionInputSchema.parse(raw);
     if (input.executionPolicy === "chapter-stage" && (input.chapters.length !== 1 || input.stages.length !== 1)) throw new ConfigurationError("Chapter-stage execution requires one chapter and one stage.");
     const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
-    const imported = await loadImportedChapters(this.root, slug); const selected = selectChapterNumbers(imported.chapters, input.chapters, story.title);
+    const { chapters: selected } = await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: story.title });
     return planStageExecutionBatch({ root: this.root, story: slug, chapters: selected.map((chapter) => chapter.chapter), selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
   }
   startStageExecution(slug: string, raw: unknown, resumeProcessingRunId?: string) {
@@ -364,17 +364,20 @@ export class StudioOperations {
     const runner = async (control: import("./job-manager.js").JobControl) => {
       const shutdown = new ShutdownController();
       control.setPause(() => shutdown.request());
-      let story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const imported = await loadImportedChapters(this.root, slug);
-      let selected = selectChapterNumbers(imported.chapters, input.chapters, story.title); let batchPlan = await planStageExecutionBatch({ root: this.root, story: slug, chapters: selected.map((chapter) => chapter.chapter), selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
-      const reservedScope = jobOperationScope("stageExecution", { ...input, mode: "selected", stages: [...new Set(batchPlan.chapters.flatMap(chapter => chapter.runStages))] });
+      control.update({ type: "stage-execution.preparing", detail: "Checking selected chapters and prerequisites", completed: 0, total: input.chapters.length });
+      const makePlan = (story: Story) => planStageExecutionBatch({ root: this.root, story: slug, chapters: input.chapters, selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
+      const initialStory = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+      await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: initialStory.title });
+      const initialPlan = await makePlan(initialStory);
+      const reservedScope = jobOperationScope("stageExecution", { ...input, mode: "selected", stages: [...new Set(initialPlan.chapters.flatMap(chapter => chapter.runStages))] });
       await control.reserve?.(reservedScope);
       if (shutdown.isRequested) return { status: "paused", results: [] };
       return withStoryLock(this.root, slug, "manual stage processing", async () => {
       // Settings and source imports may change while a job waits in memory.
       // Re-read them only after the filesystem lease has been acquired.
-      story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
-      selected = selectChapterNumbers((await loadImportedChapters(this.root, slug)).chapters, input.chapters, story.title);
-      batchPlan = await planStageExecutionBatch({ root: this.root, story: slug, chapters: selected.map(chapter => chapter.chapter), selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
+      const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+      const { chapters: selected } = await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: story.title });
+      const batchPlan = await makePlan(story);
       const currentScope = jobOperationScope("stageExecution", { ...input, mode: "selected", stages: [...new Set(batchPlan.chapters.flatMap(chapter => chapter.runStages))] });
       if (currentScope.resources?.some(resource => !reservedScope.resources?.includes(resource))) throw new ConfigurationError("The execution plan changed while waiting and needs additional shared resources. Preview and retry the current plan.");
       if (input.expectedPlanFingerprint && input.expectedPlanFingerprint !== batchPlan.fingerprint) throw new ConfigurationError("The execution plan changed after preview. Preview the current plan before running it.");
@@ -396,7 +399,7 @@ export class StudioOperations {
         // this chapter's selected stages before honoring a pause request.
         if (shutdown.isRequested) break;
         const chapter = plan.chapter; const source = sources.get(chapter)!;
-        control.update({ type: "stage-execution.chapter.planned", chapter, plan, completed: results.length, index: results.length + 1, total: batchPlan.chapters.length });
+        control.update({ type: "stage-execution.chapter.planned", stage: "preparing", chapter, plan, detail: "Preparing selected stages", completed: results.length, index: results.length + 1, total: batchPlan.chapters.length });
         if (plan.blockedStages.length) { results.push({ chapter, status: "blocked", plan }); continue; }
         if (!plan.runStages.length) { results.push({ chapter, status: "reused", plan }); continue; }
         try {

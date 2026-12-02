@@ -84,6 +84,9 @@ describe("source ingestion", () => {
     await writeFile(join(root, "stories/novel/source/chapters/0001.txt"), latestSource!);
     expect(() => sourceManifestSchema.parse({ ...manifest, chapters: [{ ...manifest.chapters[0]!, ref: { ...manifest.chapters[0]!.ref, chapter: 2 } }] })).toThrow(/Reference chapter/);
     await writeFile(join(root, "stories/novel/source/chapters/0001.txt"), "tampered", "utf8");
+    expect((await loadImportedChapters(root, "novel", { chapters: [2] })).chapters.map(item => item.chapter)).toEqual([2]);
+    await expect(loadImportedChapters(root, "novel", { chapters: [1] })).rejects.toThrow(/references missing chapter files/);
+    await expect(loadImportedChapters(root, "novel", { chapters: [3], storyTitle: "Test Novel" })).rejects.toThrow(/Chapters 3 are not imported in “Test Novel”/);
     expect((await importSource(root, "novel", changedInspection)).status).toBe("updated");
     expect(await readFile(join(root, "stories/novel/source/chapters/0001.txt"), "utf8")).toContain("Revised");
     const broken = { ...changedInspection, fingerprint: "broken", chapters: [{ ...changedInspection.chapters[0]!, text: "" }] };

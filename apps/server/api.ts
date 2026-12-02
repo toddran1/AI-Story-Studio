@@ -19,7 +19,7 @@ import { chapterMusicExportPath, chapterMusicExportManifestSchema } from "../../
 import { atomicWriteJson } from "../../src/storage/atomic-write.js";
 import { withStoryLock, StoryLockConflictError } from "../../src/storage/story-lock.js";
 import { getAudioDashboard, getAudioSummary, getAudioChapterPage, getCanonicalEntitiesPage, getCanonicalEntityAudit, getCanonicalEntityDetail, getCanonicalEntityHistory, getCanonicalEntityUsage, getChapter, getChapterPage, getContinuityReview, getContinuityPage, getContinuitySummary, getMinorReferencesPage, getOutputsLibrary, getOutputsSummary, getOutputsPage, outputGroupSchema, getQaDashboard, getQaPage, getQaSummary, qaStatusFilterSchema, getScenesDashboard, getScenesIndex, getScenesIndexRow, getScenesChapter, getStoryBibleView, getStoryDashboard, getProductionStatus, getStoryOverview, getSummariesContext, getStoryBibleHealth, getStoryBibleReview, getStoryBibleReviewSummary, getSuppressedCanonicalEntities, getVideoDashboard, getVideoSummary, getVideoChapterPage, listStories, updateStorySettings, chapterFilterSchema, entityReadinessFilterSchema, bibleReviewKindSchema, bibleReviewStatusSchema } from "./catalog.js";
-import { JobConflictError } from "./job-manager.js";
+import { isActivityUpdate, JobConflictError } from "./job-manager.js";
 import { listJobErrors } from "./job-error-history.js";
 import { StudioOperations } from "./operations.js";
 import { exportPaths, mediaDownloadName, padChapterNumber, previewPaths, rangeMediaDownloadName, sanitizeFilenamePart, sceneImagePath, sceneVersionImagePath, storyPaths, videoExportPaths, visualProfileRefPath, voicePreviewPaths } from "../../src/storage/paths.js";
@@ -108,7 +108,8 @@ export function createApiHandler(operations: StudioOperations) {
       const backupDownload = /^\/api\/backups\/([a-f0-9-]{36})\.zip$/.exec(url.pathname);
       if (backupDownload && request.method === "GET") return sendFile(request, response, backupPath(operations.root, backupDownload[1]!), "application/zip");
       if (request.method === "GET" && url.pathname === "/api/jobs") {
-        const jobs = operations.jobs.list(); const warnings: string[] = [];
+        const activitySince = z.coerce.number().int().nonnegative().optional().parse(url.searchParams.get("activitySince") ?? undefined);
+        const jobs = operations.jobs.list(activitySince); const warnings: string[] = [];
         if (operations.queue) { try {
           const repository = operations.queue.repository;
           const pages = await Promise.all([undefined, "queued", "running", "paused"].map(async status => {
@@ -117,7 +118,8 @@ export function createApiHandler(operations: StudioOperations) {
             if (status) for (let page = 2; page <= first.pages; page++) items.push(...(await repository.listJobs({ page, pageSize: 100, status: status as "queued" | "running" | "paused" })).items);
             return items;
           }));
-          jobs.push(...[...new Map(pages.flat().map(job => [job.id, job])).values()].map(queueActivity));
+          const queueJobs = [...new Map(pages.flat().map(job => [job.id, job])).values()].map(queueActivity);
+          jobs.push(...(activitySince === undefined ? queueJobs : queueJobs.filter(job => isActivityUpdate(job, activitySince))));
         } catch (error) {
           logger.warn({ error }, "Production queue activity could not be loaded");
           warnings.push("Production queue activity is temporarily unavailable. Direct jobs are still updating.");

@@ -24,13 +24,18 @@ export function useActivityJobs(initial?: Job) {
   }, []);
   useEffect(() => {
     let active = true, timer: ReturnType<typeof setTimeout>;
+    let since = startedAt.current;
     const poll = async () => {
-      try { const value = await api<{ jobs: Job[]; warnings?: string[] }>("/jobs"); if (!active) return;
+      const requestStarted = Date.now();
+      try { const value = await api<{ jobs: Job[]; warnings?: string[] }>(`/jobs?activitySince=${since}`); if (!active) return;
         for (const job of value.jobs) {
           if (isTerminalJob(job) && seen.current.has(job.id) && !records.current.has(job.id)) continue;
           if (!isTerminalJob(job) || job.status === "paused" || records.current.has(job.id) || Date.parse(job.createdAt ?? "") >= startedAt.current) update(job);
         }
         setError(value.warnings?.join(" ") ?? "");
+        // Use request start so jobs updated while the response was in flight
+        // are still included on the next poll.
+        since = Math.max(since, requestStarted);
       } catch (value) { if (active) setError(value instanceof Error ? value.message : String(value)); }
       if (active) timer = setTimeout(poll, 2000);
     };

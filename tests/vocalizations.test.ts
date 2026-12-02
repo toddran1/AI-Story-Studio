@@ -13,7 +13,7 @@ describe("vocalization detection matrix", () => {
     ["Heh, heh, heh...", "chuckle", "Hehehe..."],
     ["Hehe...", "laugh", "Hehehe..."],
     ["Ahem, ahem, ahem, ahem...", "throat_clear", "Ahem..."],
-    ["Tsk, tsk, tsk, tsk.", "scoff", "Tsk."],
+    ["Tsk, tsk, tsk, tsk.", "scoff", "Tsk, tsk, tsk, tsk."],
     ["Sob sob sob...", "sob", "Sob..."],
     ["Sigh, sigh, sigh...", "sigh", "Sigh..."],
     ["Gasp, gasp, gasp...", "gasp", "Gasp..."],

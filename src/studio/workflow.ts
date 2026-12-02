@@ -18,20 +18,23 @@ const bibleMutationSchema = z.object({ id: z.string().uuid(), category: bibleCat
 const bibleOverlaySchema = z.object({ version: z.literal(1), mutations: z.array(bibleMutationSchema).default([]) });
 export type BibleEntry = { id: string; category: BibleCategory; key: string; value: Record<string, unknown>; manual: boolean };
 
-export async function applyManualBibleOverlay(root: string, slug: string, base: StoryBible, options: { includeCanonical?: boolean } = {}) {
+export async function applyManualBibleOverlay(root: string, slug: string, base: StoryBible, options: { includeCanonical?: boolean; includeReview?: boolean } = {}) {
   const overlay = bibleOverlaySchema.parse((await readJsonIfExists(storyPaths(root, slug, 1).bibleManual)) ?? { version: 1, mutations: [] });
   const result = structuredClone(base);
   const entries: BibleEntry[] = [];
+  const includeReview = options.includeReview !== false;
   for (const category of bibleCategorySchema.options) {
     const mutations = overlay.mutations.filter((item) => item.category === category);
     const automatic = (result[category] as Array<Record<string, unknown>>).filter((value) => !mutations.some((item) => item.key === entryKey(category, value)));
     const manual = mutations.filter((item) => item.action === "upsert" && item.value).map((item) => item.value!);
     (result as unknown as Record<string, unknown>)[category] = [...automatic, ...manual];
-    entries.push(...automatic.map((value) => ({ id: `auto-${fingerprint({ category, key: entryKey(category, value) }).slice(0, 16)}`, category, key: entryKey(category, value), value, manual: false })));
-    entries.push(...mutations.filter((item) => item.action === "upsert" && item.value).map((item) => ({ id: item.id, category, key: item.key, value: item.value!, manual: true })));
+    if (includeReview) {
+      entries.push(...automatic.map((value) => ({ id: `auto-${fingerprint({ category, key: entryKey(category, value) }).slice(0, 16)}`, category, key: entryKey(category, value), value, manual: false })));
+      entries.push(...mutations.filter((item) => item.action === "upsert" && item.value).map((item) => ({ id: item.id, category, key: item.key, value: item.value!, manual: true })));
+    }
   }
   const parsed = storyBibleSchema.parse(result); const canonical = options.includeCanonical === false ? { bible: parsed } : await applyCanonicalOverlay(root, slug, parsed);
-  return { bible: canonical.bible, entries, canonicalEntities: canonical.bible.canonicalEntities, canonicalRelationships: canonical.bible.canonicalRelationships, timeline: canonical.bible.entityTimeline, merges: canonical.bible.merges, duplicateSuggestions: findDuplicateSuggestions(canonical.bible.canonicalEntities, { bible: canonical.bible }) };
+  return { bible: canonical.bible, entries, canonicalEntities: canonical.bible.canonicalEntities, canonicalRelationships: canonical.bible.canonicalRelationships, timeline: canonical.bible.entityTimeline, merges: canonical.bible.merges, duplicateSuggestions: includeReview ? findDuplicateSuggestions(canonical.bible.canonicalEntities, { bible: canonical.bible }) : [] };
 }
 
 export async function addManualBibleEntry(root: string, slug: string, base: StoryBible, category: BibleCategory, value: Record<string, unknown>, replacementKey?: string) {

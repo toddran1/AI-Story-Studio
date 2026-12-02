@@ -2,7 +2,7 @@ import { queuedOpenAiModes, type QueuedOpenAiMode } from "../llm/openai/queued-p
 import { z } from "zod";
 import { StageName, stageNameSchema } from "../domain/chapter.js";
 import type { Story } from "../domain/story.js";
-import { inspectStageArtifact } from "./artifact-state.js";
+import { inspectStageArtifacts } from "./artifact-state.js";
 import type { PipelineOptions } from "../pipeline/chapter-pipeline.js";
 import { alignStoredChapter } from "../alignment/chapter-alignment.js";
 import type { AlignmentConfig, AlignmentEngine } from "../alignment/types.js";
@@ -19,6 +19,7 @@ import { BatchStage, batchStageSchema } from "./stage-selection.js";
 import { qaResultSchema } from "../domain/qa.js";
 import { readJsonIfExists } from "../storage/story-files.js";
 import { storyPaths } from "../storage/paths.js";
+import { mapLimit } from "../utils/map-limit.js";
 
 /** `context` is a local, derived artifact. It is deliberately visible in plans
  * even though it is not a user-selectable Chapter stage. */
@@ -165,7 +166,7 @@ export async function planStageExecution(options: { root: string; story: string;
     visit(stage); return allStageOrder.filter((node) => found.has(node));
   };
   const required = allStageOrder.filter((stage) => selectedNodes.some((node) => requiredFor(node).includes(stage)));
-  const artifacts = await Promise.all(required.map((stage) => inspectArtifact(options.root, options.story, options.chapter, stage)));
+  const artifacts = await inspectStageArtifacts(options.root, options.story, options.chapter, required);
   const byStage = new Map(artifacts.map((item) => [item.stage, item])); const selected = new Set<StageExecutionNode>(selectedNodes); const entries = new Map<StageExecutionNode, StageExecutionEntry>();
   const requiredBy = (stage: StageExecutionNode) => selectedStages.filter(() => selectedNodes.some((node) => requiredFor(node).includes(stage)));
   const qaNeeded = chapterPolicy && target !== "qa" && required.includes("qa");
@@ -225,7 +226,7 @@ export async function planStageExecution(options: { root: string; story: string;
 }
 
 export async function planStageExecutionBatch(options: { root: string; story: string; chapters: readonly number[]; selectedStages: readonly BatchStage[]; mode?: StageExecutionMode; force?: boolean; executionPolicy?: StageExecutionPolicy; storyConfig?: Story; openAiProcessing?: QueuedOpenAiMode }): Promise<StageExecutionBatchPlan> {
-  const chapters = await Promise.all(options.chapters.map(async (chapter) => ({ chapter, ...await planStageExecution({ ...options, chapter }) })));
+  const chapters = await mapLimit([...options.chapters], 4, async (chapter) => ({ chapter, ...await planStageExecution({ ...options, chapter }) }));
   const count = (actions: StageExecutionAction[]) => chapters.flatMap((chapter) => chapter.entries).filter((entry) => actions.includes(entry.action));
   const planned = count(["selected-run", "prerequisite-run"]); const reused = count(["reuse"]); const blocked = count(["blocked"]);
   const stageCounts = (entries: StageExecutionEntry[]) => entries.reduce<Partial<Record<StageExecutionNode, number>>>((result, item) => ({ ...result, [item.stage]: (result[item.stage] ?? 0) + 1 }), {});
@@ -240,10 +241,6 @@ function providerKind(stage: StageExecutionNode): "llm" | "tts" | "images" | und
   if (stage === "tts") return "tts";
   if (stage === "artwork") return "images";
   return undefined;
-}
-
-async function inspectArtifact(root: string, story: string, chapterNumber: number, stage: StageExecutionNode): Promise<StageArtifactState> {
-  return inspectStageArtifact(root, story, chapterNumber, stage);
 }
 
 export type StageExecutionProcessor = { run(options: PipelineOptions): Promise<unknown> };

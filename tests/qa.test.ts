@@ -154,7 +154,7 @@ describe("QA authorized narration naming", () => {
   });
 
   it("records the bumped prompt version", () => {
-    expect(QA_PROMPT_VERSION).toBe("21-chinese-measurements");
+    expect(QA_PROMPT_VERSION).toBe("22-preserve-meters");
   });
 
   it("documents the output contract, severity rubric, and repair-routing phrasing", () => {

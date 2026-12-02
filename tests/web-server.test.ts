@@ -345,11 +345,12 @@ describe("web service layer", () => {
   it("keeps direct activity available when the production queue cannot be reached",async()=>{
     const {root,story}=await storyFixture(), jobs=new JobManager();let release!:()=>void;const pending=new Promise<void>(resolve=>{release=resolve;});
     const operations=new StudioOperations(root,env,jobs,{queue:{repository:{listJobs:vi.fn(async()=>{throw new Error("Database offline");})}} as any});
+    const old=await waitForJob(jobs,jobs.create("audio",story.slug,async()=>({completed:1}),{chapter:2}).id);
     const job=jobs.create("audio",story.slug,async()=>pending,{chapter:1});
     try{
-      const req=Object.assign(Readable.from([]),{method:"GET",url:"/api/jobs",headers:{host:"localhost:3000"}});let status=0;const chunks:Buffer[]=[];const res=Object.assign(new PassThrough(),{writeHead(code:number){status=code;}});res.on("data",chunk=>chunks.push(Buffer.from(chunk)));const done=new Promise<void>(resolve=>res.on("finish",resolve));
+      const req=Object.assign(Readable.from([]),{method:"GET",url:`/api/jobs?activitySince=${Date.parse(old.updatedAt)+1}`,headers:{host:"localhost:3000"}});let status=0;const chunks:Buffer[]=[];const res=Object.assign(new PassThrough(),{writeHead(code:number){status=code;}});res.on("data",chunk=>chunks.push(Buffer.from(chunk)));const done=new Promise<void>(resolve=>res.on("finish",resolve));
       await createApiHandler(operations)(req as unknown as IncomingMessage,res as unknown as ServerResponse);await done;const body=JSON.parse(Buffer.concat(chunks).toString());
-      expect(status).toBe(200);expect(body.jobs).toEqual(expect.arrayContaining([expect.objectContaining({id:job.id})]));expect(body.warnings[0]).toContain("Direct jobs are still updating");
+      expect(status).toBe(200);expect(body.jobs).toEqual([expect.objectContaining({id:job.id})]);expect(jobs.get(old.id)?.result).toEqual({completed:1});expect(body.warnings[0]).toContain("Direct jobs are still updating");
     }finally{release();await vi.waitFor(()=>expect(jobs.get(job.id)?.status).toBe("completed"));await operations.close();await rm(root,{recursive:true,force:true});}
   });
   it("resumes a paused legacy batch without rerunning completed forced chapters",async()=>{
@@ -366,7 +367,7 @@ describe("web service layer", () => {
     const listJobs=vi.fn(async(options:any)=>({items:options.status==="paused"?[queueRow(options.page===1?"recent-paused":oldId)]:[],pages:options.status==="paused"?2:1}));
     const operations=new StudioOperations(root,env,new JobManager(),{queue:{repository:{listJobs}} as any});
     try{
-      const req=Object.assign(Readable.from([]),{method:"GET",url:"/api/jobs",headers:{host:"localhost:3000"}});let status=0;const chunks:Buffer[]=[];const res=Object.assign(new PassThrough(),{writeHead(code:number){status=code;}});res.on("data",chunk=>chunks.push(Buffer.from(chunk)));const done=new Promise<void>(resolve=>res.on("finish",resolve));
+      const req=Object.assign(Readable.from([]),{method:"GET",url:`/api/jobs?activitySince=${Date.now()}`,headers:{host:"localhost:3000"}});let status=0;const chunks:Buffer[]=[];const res=Object.assign(new PassThrough(),{writeHead(code:number){status=code;}});res.on("data",chunk=>chunks.push(Buffer.from(chunk)));const done=new Promise<void>(resolve=>res.on("finish",resolve));
       await createApiHandler(operations)(req as unknown as IncomingMessage,res as unknown as ServerResponse);await done;const body=JSON.parse(Buffer.concat(chunks).toString());expect(status).toBe(200);expect(body.jobs).toEqual(expect.arrayContaining([expect.objectContaining({id:`queue-${oldId}`,status:"paused"})]));expect(listJobs).toHaveBeenCalledWith(expect.objectContaining({status:"paused",page:2}));
     }finally{await operations.close();await rm(root,{recursive:true,force:true});}
   });

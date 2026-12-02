@@ -80,8 +80,13 @@ describe("Story Bible chronological reconstruction", () => {
       const paths = storyPaths(root, slug, index + 1); await mkdir(dirname(paths.bibleUpdate), { recursive: true }); await writeFile(paths.bibleUpdate, JSON.stringify(update)); await writeFile(paths.chapterMeta, JSON.stringify({ stages: { storyBible: { status: "complete" } } }));
     }
     const replacement = storyBibleUpdateSchema.parse({ characters: [{ canonicalEnglishName: "Early revised", originalName: "Early", description: "Revised", firstSeenChapter: 1, lastSeenChapter: 1 }], chapterSummary: "Early revised" });
+    const prior = await rebuildStoryBibleBeforeChapter(root, slug, 3);
+    expect(prior.chapterSummaries).toEqual({ "1": "Early", "2": "Later" });
     const rebuilt = await rebuildStoryBibleBeforeChapter(root, slug, Number.MAX_SAFE_INTEGER, { chapterOverride: { chapter: 1, update: replacement } });
     expect(rebuilt.canonicalEntities.map((entity) => entity.canonicalName)).toEqual(expect.arrayContaining(["Early revised", "Later", "Latest"]));
+    expect((await rebuildStoryBibleBeforeChapter(root, slug, 4)).chapterSummaries).toEqual({ "1": "Early", "2": "Later", "3": "Latest" });
+    await writeFile(storyPaths(root, slug, 1).bibleUpdate, JSON.stringify(replacement));
+    expect((await rebuildStoryBibleBeforeChapter(root, slug, 4)).chapterSummaries).toEqual({ "1": "Early revised", "2": "Later", "3": "Latest" });
   });
 
   it("keeps Story Bible updates whose imported source fingerprint is stale", async () => {

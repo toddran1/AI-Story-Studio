@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { fixedVoiceDirectory, planFixedVocalizations } from "../src/tts/fish/fixed-vocalizations.js";
+import { normalizeSpeechText } from "../src/tts/speech-normalization.js";
 
 it("inserts only approved clips, preserves speech order, and resumes the active voice", async () => {
   const root = await mkdtemp(join(tmpdir(), "fixed-voice-test-"));
@@ -29,6 +30,30 @@ it("inserts only approved clips, preserves speech order, and resumes the active 
     ]);
     expect(await planFixedVocalizations(root, '“[laughing]”', ["narrator"])).toEqual([{ clip: laugh }]);
     expect(await planFixedVocalizations(root, "[chuckle] Hi.", ["narrator"])).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("uses the approved tongue click for Tsk reactions and preserves repetitions and dialogue", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fixed-tsk-test-"));
+  const tsk = Buffer.from("voice tongue click");
+  try {
+    const directory = fixedVoiceDirectory(root, "dialogue");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "tsk.mp3"), tsk);
+    expect(await planFixedVocalizations(root, '“Tsk!”', ["dialogue"])).toEqual([{ clip: tsk }]);
+    expect(await planFixedVocalizations(root, '“Tsk!”', ["narrator"])).toBeUndefined();
+    expect(await planFixedVocalizations(root, 'The transcript contained “tsk, tsk.”', ["dialogue"])).toBeUndefined();
+    expect(await planFixedVocalizations(root, 'She paused to tsk at him.', ["dialogue"])).toBeUndefined();
+    const text = '<|speaker:0|>He hesitated.\n<|speaker:1|>[soft] “Tsk, tsk! You missed.”';
+    expect(normalizeSpeechText(text, "en-US").text).toBe(text);
+    expect(await planFixedVocalizations(root, text, ["narrator", "dialogue"])).toEqual([
+      { text: "<|speaker:0|>He hesitated." },
+      { clip: tsk },
+      { clip: tsk },
+      { text: "<|speaker:1|>[soft] “You missed.”" },
+    ]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

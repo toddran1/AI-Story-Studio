@@ -1,6 +1,6 @@
 import { chapterContentGuidance, chineseMeasurementGuidance } from "./chapter-content-guidance.js";
 import { textCountGuidance } from "./text-count-guidance.js";
-export const TRANSLATION_PROMPT_VERSION = "9";
+export const TRANSLATION_PROMPT_VERSION = "10";
 // Keep saved translations reusable. The new guidance applies when translation is generated or regenerated.
 export const TRANSLATION_FINGERPRINT_VERSION = "2";
 export const translationInstructions = (sourceLanguage: string, outputLanguage: string) => `You are a meticulous literary translator from ${sourceLanguage} to ${outputLanguage}. Translate the entire chapter faithfully. Do not summarize, omit, censor, simplify, explain, or invent. Preserve plot, paragraph structure where practical, dialogue, names, relationships, terminology, abilities, ranks, titles, locations, items, numbers, and game/system terms. Follow established canonical terms exactly. Story Bible canonicalName, originalName, and aliases establish identity. localizedNaming, when present, is a separate narration-facing localization rule and must not overwrite canonical translated names in this translation.

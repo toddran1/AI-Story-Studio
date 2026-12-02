@@ -67,7 +67,9 @@ export function mergeStoryBible(
   chapter: number,
   options?: { overlay?: CanonicalOverlay } | CanonicalOverlay,
 ): StoryBible {
-  const result = structuredClone(existing) as Record<string, unknown>;
+  // Each merge copies the collections it edits, and schema parsing copies the
+  // returned snapshot. Avoid a second deep copy of the entire prior chapter.
+  const result = { ...existing } as Record<string, unknown>;
   const overlay = options && "version" in options ? options : options?.overlay;
   const canonical = mergeCanonicalHistory(existing, update, chapter, overlay);
   const legacyIdentity = buildEffectiveIdentityIndex(existing.canonicalEntities, overlay);

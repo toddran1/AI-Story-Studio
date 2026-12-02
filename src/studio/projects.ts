@@ -14,10 +14,16 @@ import { Chapter, chapterSchema } from "../domain/chapter.js";
 import { Story, storySchema } from "../domain/story.js";
 import { atomicWrite, atomicWriteJson } from "../storage/atomic-write.js";
 import { storyPaths } from "../storage/paths.js";
-import { exists, readJsonIfExists } from "../storage/story-files.js";
+import { exists, readJsonIfExists, readTextIfExists } from "../storage/story-files.js";
 import { withStoryLock, withStoryResource } from "../storage/story-lock.js";
 import { alignmentConfig, createAlignmentEngine } from "../alignment/config.js";
 import { ttsProviderNameSchema, ttsSynthesisSettings } from "../domain/provider.js";
+import { loadPronunciationEntities } from "../story-bible/pronunciation.js";
+import { FishAudioProvider } from "../tts/fish/fish-audio.provider.js";
+import { isFishS2Model } from "../tts/fish/control-cues.js";
+import { storyPronunciationPolicy } from "../tts/pronunciation-dictionary.js";
+import { pronunciationProvider } from "../tts/pronunciation.js";
+import { normalizeSpeechForProvider } from "../tts/speech-normalization.js";
 
 const MAX_BACKUP_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_BACKUP_ENTRY_BYTES = 4 * 1024 * 1024 * 1024;
@@ -120,15 +126,45 @@ export async function invalidateStoryForConfigChange(root: string, slug: string,
   if (before.pipeline.tts.deliveryIntensity !== after.pipeline.tts.deliveryIntensity) add("narration", "qa", "storyBible", "continuity");
   // Verification-only TTS settings change whether post-generation verification
   // runs, not what is synthesized, so they must not stale existing audio.
-  if (changed(ttsSynthesisSettings(before.pipeline.tts), ttsSynthesisSettings(after.pipeline.tts))) add("tts", "audioMastering", "alignment", "subtitles", "scenePlanning", "artwork", "video");
+  const audioStages = ["tts", "audioMastering", "alignment", "subtitles", "scenePlanning", "artwork", "video"];
+  if (changed(ttsSynthesisSettings(before.pipeline.tts), ttsSynthesisSettings(after.pipeline.tts))) add(...audioStages);
   if (changed(before.audio, after.audio)) add("audioMastering", "alignment", "subtitles", "scenePlanning", "artwork", "video");
   if (changed(before.subtitles, after.subtitles)) add("subtitles", "video");
   if (changed(before.video, after.video)) add("video");
   if (changed(before.pipeline.scenePlanner, after.pipeline.scenePlanner) || changed(before.scenes, after.scenes)) add("scenePlanning", "artwork", "video");
   if (changed(before.artwork, after.artwork)) add("artwork", "video");
   const exportMetadataChanged = before.title !== after.title || before.author !== after.author;
-  if (stages.size) { const chapters = join(storyPaths(root, slug, 1).story, "chapters"); for (const entry of await readdir(chapters, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory() && /^\d+$/.test(entry.name)) await markPending(storyPaths(root, slug, Number(entry.name)).chapterMeta, [...stages]); }
-  if (stages.size || exportMetadataChanged) await invalidateExportManifests(root, slug);
+  const dictionaryChanged = !stages.has("tts") && after.pipeline.tts.provider === "fish" && isFishS2Model(after.pipeline.tts.model)
+    && changed(before.pipeline.tts.pronunciationDictionary ?? [], after.pipeline.tts.pronunciationDictionary ?? []);
+  let dictionaryAffects: ((text: string) => boolean) | undefined;
+  if (dictionaryChanged) {
+    const entities = await loadPronunciationEntities(root, slug);
+    // Settings saves only prepare text locally. The provider is never invoked.
+    const baseProvider = new FishAudioProvider();
+    const previous = pronunciationProvider(baseProvider, entities, storyPronunciationPolicy(before));
+    const updated = pronunciationProvider(baseProvider, entities, storyPronunciationPolicy(after));
+    dictionaryAffects = text => {
+      const { normalized } = normalizeSpeechForProvider(text, after.outputLanguage, after.narrationSettings, updated, after.pipeline.tts.model);
+      return previous.pronunciationFingerprint?.(normalized.text) !== updated.pronunciationFingerprint?.(normalized.text);
+    };
+  }
+  let chapterWasInvalidated = false;
+  if (stages.size || dictionaryAffects) {
+    const chapters = join(storyPaths(root, slug, 1).story, "chapters");
+    for (const entry of await readdir(chapters, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+      const paths = storyPaths(root, slug, Number(entry.name));
+      const chapterStages = [...stages];
+      if (dictionaryAffects) {
+        const text = await readTextIfExists(paths.narrationTts) || await readTextIfExists(paths.narration) || "";
+        if (dictionaryAffects(text)) chapterStages.push(...audioStages);
+      }
+      if (!chapterStages.length) continue;
+      await markPending(paths.chapterMeta, chapterStages);
+      chapterWasInvalidated = true;
+    }
+  }
+  if (stages.size || chapterWasInvalidated || exportMetadataChanged) await invalidateExportManifests(root, slug);
 }
 
 export function slugify(value: string) { return value.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80) || "untitled-story"; }

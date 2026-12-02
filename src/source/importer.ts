@@ -9,6 +9,7 @@ import { ChapterReference, chapterReferenceSchema, SourceInspection, SourceManif
 import { chapterWarnings } from "./inspection.js";
 import { Chapter, chapterSchema, StageName } from "../domain/chapter.js";
 import { SourceConflictError, SourceValidationError } from "./errors.js";
+import { selectChapterNumbers } from "../batch/range.js";
 
 export const SOURCE_ADAPTER_VERSION = "milestone-3-v1";
 export type ImportResult = {
@@ -202,19 +203,23 @@ async function recoverInterruptedImport(storyRoot: string, sourceRoot: string) {
   }
 }
 
-export async function loadImportedChapters(root: string, story: string) {
+export async function loadImportedChapters(root: string, story: string, selection?: { chapters: readonly number[]; storyTitle?: string }) {
   const paths = storyPaths(root, story, 1); const raw = await readJsonIfExists<SourceManifest>(paths.sourceManifest);
   if (!raw) throw new Error(`No imported source exists for story '${story}'. Pass --input or run story:import first.`);
   const manifest = sourceManifestSchema.parse(raw);
-  if (!(await manifestFilesExist(paths.source, manifest))) throw new Error(`Imported source manifest for '${story}' references missing chapter files`);
-  return { manifest, directory: paths.sourceChapters, chapters: manifest.chapters.map((item) => ({
+  const chapters = manifest.chapters.map((item) => ({
     chapter: item.chapter, filename: basename(item.file), path: resolve(paths.source, item.file),
     source: { type: item.ref.sourceType, sourceId: item.ref.sourceId, originalTitle: item.ref.originalTitle, fingerprint: item.contentFingerprint ?? item.fingerprint, metadata: item.ref.metadata },
-  })) };
+  }));
+  const selected = selection ? selectChapterNumbers(chapters, selection.chapters, selection.storyTitle) : chapters;
+  const requested = selection ? new Set(selected.map(item => item.chapter)) : undefined;
+  if (!(await manifestFilesExist(paths.source, manifest, requested))) throw new Error(`Imported source manifest for '${story}' references missing chapter files`);
+  return { manifest, directory: paths.sourceChapters, chapters: selected };
 }
 
-async function manifestFilesExist(sourceRoot: string, manifest: SourceManifest) {
+async function manifestFilesExist(sourceRoot: string, manifest: SourceManifest, requested?: ReadonlySet<number>) {
   for (const chapter of manifest.chapters) {
+    if (requested && !requested.has(chapter.chapter)) continue;
     const path = resolve(sourceRoot, chapter.file); if (!(await exists(path))) return false;
     const text = await readFile(path, "utf8");
     if (importedChapterFingerprint(chapter.ref, text) !== chapter.fingerprint) return false;

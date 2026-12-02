@@ -3,15 +3,36 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FfmpegTools } from "../../audio/ffmpeg.js";
 import { fingerprint } from "../../utils/hash.js";
+import { scanVocalizations } from "../vocalizations.js";
 import { FISH_S2_CONTROL_CUES } from "./control-cues.js";
 import type { TTSRequest } from "../types.js";
 
-export type FixedVocalizationCue = "laughing" | "chuckle";
+export const FIXED_VOCALIZATION_CUES = ["laughing", "chuckle", "tsk"] as const;
+export type FixedVocalizationCue = (typeof FIXED_VOCALIZATION_CUES)[number];
 const controlCues = new Set<string>(FISH_S2_CONTROL_CUES);
 const closingQuotes: Record<string, string> = { "“": "”", '"': '"', "‘": "’", "「": "」", "『": "』", "«": "»" };
 type Part = { text: string } | { clip: Buffer };
+type FixedVocalizationEvent = { index: number; speaker: number } | { index: number; length: number; cue: FixedVocalizationCue; count: number };
 export const fixedVoiceDirectory = (root: string, referenceId: string) =>
   join(root, "fish-vocalizations", fingerprint(referenceId));
+
+function fixedVocalizationEvents(text: string) {
+  const events = [...text.matchAll(/<\|speaker:([01])\|>|\[(laughing|chuckle)\]/gi)].map((match): FixedVocalizationEvent => match[1]
+    ? { index: match.index, speaker: Number(match[1]) }
+    : { index: match.index, length: match[0].length, cue: match[2]!.toLowerCase() === "laughing" ? "laughing" : "chuckle", count: 1 });
+  if (!/\btsk\b/i.test(text)) return events;
+  for (const item of scanVocalizations(text)) {
+    if (item.vocalization !== "scoff" || !/^tsk\b/iu.test(item.sourceText)) continue;
+    const before = text.slice(Math.max(0, item.start - 80), item.start);
+    const after = text.slice(item.end);
+    // A reaction begins a line, utterance or quoted turn. Leave prose mentions to Fish.
+    if (!(item.start === 0 || /[.!?…\n“"‘「『«]\s*$/u.test(before) || /(?:\[[^\]\r\n]+\]|<\|speaker:[01]\|>)[ \t]*$/u.test(before))) continue;
+    if (!/[,.!?…]$/u.test(item.sourceText) && !/^[ \t]*(?:[”"’」』»]|\r?\n|$)/u.test(after)) continue;
+    if (/\b(?:word|text|transcript|term|wrote|typed|spelled|literal(?:ly)?)\b[^.!?\n]{0,45}$/iu.test(before)) continue;
+    events.push({ index: item.start, length: item.end - item.start, cue: "tsk", count: (item.sourceText.match(/\btsk\b/gi) ?? []).length });
+  }
+  return events.sort((left, right) => left.index - right.index);
+}
 
 export async function planFixedVocalizations(
   root: string, text: string, voices: readonly (string | undefined)[],
@@ -22,14 +43,14 @@ export async function planFixedVocalizations(
   let start = 0;
   let resumeSpeaker: string | undefined;
   let resumeDialogue = "";
-  for (const match of text.matchAll(/<\|speaker:([01])\|>|\[(laughing|chuckle)\]/gi)) {
-    if (match[1]) {
-      speaker = Number(match[1]);
+  for (const event of fixedVocalizationEvents(text)) {
+    if ("speaker" in event) {
+      speaker = event.speaker;
       continue;
     }
     const voice = voices[speaker];
     if (!voice) continue;
-    const path = join(fixedVoiceDirectory(root, voice), match[2]!.toLowerCase() + ".mp3");
+    const path = join(fixedVoiceDirectory(root, voice), `${event.cue}.mp3`);
     if (!clips.has(path)) {
       const clip = await readFile(path).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
@@ -39,8 +60,8 @@ export async function planFixedVocalizations(
     }
     const clip = clips.get(path);
     if (!clip) continue;
-    let before = text.slice(start, match.index);
-    start = match.index + match[0].length;
+    let before = text.slice(start, event.index);
+    start = event.index + event.length;
     const opening = /(?:(\[(?:soft|calm)\])[ \t]*)?([“"‘「『«])[ \t]*$/iu.exec(before);
     const after = text.slice(start);
     const closing = closingQuotes[opening?.[2] ?? ""];
@@ -50,7 +71,7 @@ export async function planFixedVocalizations(
     if (opening && closes >= 0) before = before.slice(0, opening.index);
     // Keep the opening quote with its dialogue and consume punctuation-only quotes.
     addSpeech(resumeDialogue + before.trimStart(), resumeSpeaker);
-    parts.push({ clip });
+    for (let repeat = 0; repeat < event.count; repeat++) parts.push({ clip });
     resumeDialogue = opening && quotedWords ? (opening[1] ? opening[1] + " " : "") + opening[2]! : "";
     if (opening && closes >= 0 && !quotedWords) start += closes + 1;
     resumeSpeaker = voices.length > 1 ? `<|speaker:${speaker}|>` : undefined;

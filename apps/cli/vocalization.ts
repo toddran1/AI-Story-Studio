@@ -8,14 +8,14 @@ import { loadStory } from "../../src/config/load-config.js";
 import { atomicWrite } from "../../src/storage/atomic-write.js";
 import { storyPaths } from "../../src/storage/paths.js";
 import { FishAudioProvider } from "../../src/tts/fish/fish-audio.provider.js";
-import { fixedVoiceDirectory } from "../../src/tts/fish/fixed-vocalizations.js";
+import { FIXED_VOCALIZATION_CUES, fixedVoiceDirectory } from "../../src/tts/fish/fixed-vocalizations.js";
 
 const { values } = parseArgs({ options: {
   story: { type: "string" }, cue: { type: "string" }, voice: { type: "string", default: "narrator" },
   preview: { type: "string" }, approve: { type: "string" },
 } });
 const slug = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).parse(values.story);
-const cue = z.enum(["laughing", "chuckle"]).parse(values.cue);
+const cue = z.enum(FIXED_VOCALIZATION_CUES).parse(values.cue);
 const voice = z.enum(["narrator", "dialogue"]).parse(values.voice);
 if (Boolean(values.preview) === Boolean(values.approve)) throw new Error("Pass either --preview OUTPUT.mp3 or --approve APPROVED.mp3.");
 
@@ -29,7 +29,7 @@ if (!referenceId) throw new Error(`The selected story has no configured Fish ${v
 
 if (values.preview) {
   const result = await provider.synthesize({
-    ...tts, referenceId, text: `[${cue}]`, exactChunk: true, voiceMode: "narrator-only",
+    ...tts, referenceId, text: cue === "tsk" ? "[clicks tongue once in disapproval]" : `[${cue}]`, exactChunk: true, voiceMode: "narrator-only",
     singleAttempt: true,
   });
   await atomicWrite(values.preview, result.audio);
