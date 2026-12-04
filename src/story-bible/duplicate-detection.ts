@@ -1,3 +1,4 @@
+import { hasUnverifiedSharedTitle, isGenericCharacterLabel } from "./entity-identity.js";
 import { CanonicalEntity, EntityType, StoryBible } from "../domain/story-bible.js";
 import {
   normalizeEntityName,
@@ -220,6 +221,14 @@ export function duplicateScore(
   b: CanonicalEntity,
   context?: DuplicateContext,
 ): DuplicateScoreResult {
+  if ((a.type === "character" || b.type === "character") &&
+      [a.canonicalName, b.canonicalName].some(isGenericCharacterLabel)) {
+    const original = normalizeEntityName(a.originalName);
+    if (!original || original !== normalizeEntityName(b.originalName) || isGenericCharacterLabel(a.originalName) || isGenericCharacterLabel(b.originalName)) {
+      return { confidence: 0, reason: "A shared title alone does not identify a character", recommendation: "needs_review" };
+    }
+  }
+
   // 1. Established Relationship Check:
   // If an established relationship exists between a and b, they are distinct entities.
   const relationships = context?.relationships ?? context?.bible?.canonicalRelationships ?? [];
@@ -248,10 +257,10 @@ export function duplicateScore(
   // Extract all names (with title stripping)
   const aNormCanonical = normalizeEntityName(a.canonicalName);
   const bNormCanonical = normalizeEntityName(b.canonicalName);
-  const aNormOriginal = a.originalName ? normalizeEntityName(a.originalName) : "";
-  const bNormOriginal = b.originalName ? normalizeEntityName(b.originalName) : "";
-  const aNormAliases = a.aliases.map(normalizeEntityName).filter(Boolean);
-  const bNormAliases = b.aliases.map(normalizeEntityName).filter(Boolean);
+  const aNormOriginal = a.originalName && (a.type !== "character" || !isGenericCharacterLabel(a.originalName)) ? normalizeEntityName(a.originalName) : "";
+  const bNormOriginal = b.originalName && (b.type !== "character" || !isGenericCharacterLabel(b.originalName)) ? normalizeEntityName(b.originalName) : "";
+  const aNormAliases = a.aliases.filter(name => a.type !== "character" || !isGenericCharacterLabel(name)).map(normalizeEntityName).filter(Boolean);
+  const bNormAliases = b.aliases.filter(name => b.type !== "character" || !isGenericCharacterLabel(name)).map(normalizeEntityName).filter(Boolean);
 
   const aAllNames = [aNormCanonical, aNormOriginal, ...aNormAliases].filter(Boolean);
   const bAllNames = [bNormCanonical, bNormOriginal, ...bNormAliases].filter(Boolean);
@@ -484,6 +493,7 @@ export function findDuplicateSuggestions(
   const exactIndex = new Map<string, CanonicalEntity[]>();
   for (const entity of entities) {
     const names = [entity.canonicalName, entity.originalName, ...entity.aliases, ...narrationRenderings(entity).map((item) => item.value)]
+      .filter(name => entity.type !== "character" || !isGenericCharacterLabel(name))
       .map(normalizeEntityName)
       .filter(Boolean);
     for (const name of names) {
@@ -540,6 +550,7 @@ export function findDuplicateSuggestions(
   const output: DuplicateSuggestion[] = [];
 
   for (const [id, [a, b]] of pairs) {
+    if (hasUnverifiedSharedTitle(a, b)) continue;
     const scored = duplicateScore(a, b, context);
     // Preserve strict merge scoring while still surfacing identical labels of
     // different classes as a review-only suggestion in the editor.

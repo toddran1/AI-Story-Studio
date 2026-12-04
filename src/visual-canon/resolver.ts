@@ -1,3 +1,5 @@
+import { hasRoleCast, safeSceneEntityIds, scopeRoleFrameState } from "../scenes/role-cast.js";
+import { isSharedCharacterTitle } from "../story-bible/entity-identity.js";
 import { resolveLastingVisualChanges } from "../story-bible/visual-evidence-resolution.js";
 import { referenceContext } from "./reference-selection.js";
 import { sequencePrompt } from "../scenes/sequence.js";
@@ -130,7 +132,7 @@ export function effectiveVisualProfile(profile: VisualEntityProfile, era: Visual
 export function sceneAppearanceLook(scene: Scene, profile: VisualEntityProfile, chapter?: number) {
   const explicit = scene.overrides?.appearanceEraOverrides?.[profile.entityId];
   if (explicit) return profile.appearanceEras?.find(era => era.id === explicit && isSceneAppearanceLook(era));
-  const cast = new Set(scene.characters.map(name => name.trim().toLowerCase()));
+  const cast = new Set(scene.characters.filter(name => !isSharedCharacterTitle(name)).map(name => name.trim().toLowerCase()));
   const matches = profile.appearanceEras?.filter(era => era.sceneAliases?.some(alias => cast.has(alias.toLowerCase()))
     && (chapter === undefined || (era.startChapter <= chapter && (era.endChapter === undefined || chapter <= era.endChapter)))) ?? [];
   if (matches.length > 1) throw new Error("Several scene looks match the cast. Select the intended appearance in the scene preview.");
@@ -140,7 +142,7 @@ export function sceneAppearanceLook(scene: Scene, profile: VisualEntityProfile, 
 function sceneCast(scene: Scene, bible: StoryBible, profiles: Record<string, VisualEntityProfile>, chapter?: number) {
   const cast = new Map<string, { name: string; entityId?: string }>();
   for (const name of scene.characters) {
-    const roleOwner = bible.canonicalEntities.find(entity => profiles[entity.id] && sceneAppearanceLook(scene, profiles[entity.id]!, chapter)?.sceneAliases?.some(alias => alias.toLowerCase() === name.trim().toLowerCase()));
+    const roleOwner = isSharedCharacterTitle(name) ? undefined : bible.canonicalEntities.find(entity => profiles[entity.id] && sceneAppearanceLook(scene, profiles[entity.id]!, chapter)?.sceneAliases?.some(alias => alias.toLowerCase() === name.trim().toLowerCase()));
     const person = roleOwner ?? resolveVisualEntities([name], bible.canonicalEntities).find(entity => entity.type === "character");
     const actor = { name, entityId: person?.id };
     cast.set(name.trim().toLowerCase(), actor);
@@ -278,7 +280,7 @@ export function resolveVisuallyRelevantCanonicalEntities(scene: Scene, bible: St
     }
     matchedEntities.set(entity.id, entity);
   }
-  for (const id of scene.entityIds ?? []) {
+  for (const id of safeSceneEntityIds(scene, bible.canonicalEntities)) {
     const found = bible.canonicalEntities.find((entity) => entity.id === id || entity.mergedFromIds?.includes(id));
     // An attached ID is explicit visual evidence only for things an image can
     // depict directly. Context-only concepts, abilities, and organizations do
@@ -366,7 +368,10 @@ export function resolveVisualCanonPrompt(options: {
   chapter?: number;
   allowUnprofiledEntityIds?: readonly string[];
 }): ResolvedSceneVisualPrompt {
-  const { scene, story, bible, artDirection, visualProfiles, visualContinuity } = options;
+  const { scene, story, bible, artDirection, visualProfiles } = options;
+  const ambiguousTitle = hasRoleCast(scene);
+  const visualContinuity = ambiguousTitle ? undefined : options.visualContinuity;
+  if (ambiguousTitle) options = { ...options, frameState: scopeRoleFrameState(options.frameState, scene, bible.canonicalEntities), visualContinuity: undefined };
 
   // 1. Resolve canonical entities in the scene
   const matchedEntities = resolveVisuallyRelevantCanonicalEntities(scene, bible, visualProfiles, options.chapter, options.frameState);
@@ -655,7 +660,8 @@ export function resolveVisualCanonPrompt(options: {
 
   // Layer 3: Scene Content
   if (scene.sequence) promptParts.push(sequencePrompt(scene));
-  promptParts.push(`NAMED ON-SCREEN CAST: ${scene.characters.length ? scene.characters.join(", ") : "No named characters established"}. Do not add other named people solely because they appear in inherited continuity or reference images. Depict additional crowds or creature groups only when the scene establishes them.`);
+  if (ambiguousTitle) promptParts.push("Treat any unresolved title as an unnamed participant. Apply only appearance details established in this scene.");
+  promptParts.push(`NAMED ON-SCREEN CAST: ${scene.characters.length ? scene.characters.map(name => bible.canonicalEntities.find(entity => entity.id === name)?.canonicalName ?? name).join(", ") : "No named characters established"}. Do not add other named people solely because they appear in inherited continuity or reference images. Depict additional crowds or creature groups only when the scene establishes them.`);
   promptParts.push(`SCENE BEAT: ${scene.visualPrompt}`);
   if (scene.narrationText?.trim()) promptParts.push(`EXACT NARRATED FRAME CONTEXT (authoritative for clothing, visibility and skill activation): ${scene.narrationText.slice(0, 8000)}`);
   if (scene.summary) {

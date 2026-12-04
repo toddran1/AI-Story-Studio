@@ -1,4 +1,9 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { canonicalEntitySchema, emptyStoryBible } from "../src/domain/story-bible.js";
+import { roleAssignmentsPath, roleSceneAnchor } from "../src/scenes/role-cast.js";
+import { selectChapterVideo } from "../src/video/video-export.js";
+import { renderStoredChapterVideo } from "../src/video/chapter-video.js";
+import type { VideoProcessor } from "../src/video/renderer.js";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -102,6 +107,58 @@ async function fixture() {
 }
 
 describe("Artwork Multi-Version Management", () => {
+  it("reports cast review before billing and blocks intact artwork after the verified holder changes", async () => {
+    const { root, story, paths } = await fixture();
+    try {
+      const plan = await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+      const role = { ...plan.manifest.scenes[0]!, endSeconds: 30, characters: [], narrationText: "The Captain enters.", visualPrompt: "The Captain opens the gate." };
+      await atomicWriteJson(paths.scenesManifest, { ...plan.manifest, scenes: [role] });
+      const people = ["Hu Zhenbang", "Nong Guanghe"].map((canonicalName, index) => canonicalEntitySchema.parse({
+        id: `ent_${String(index + 1).padStart(24, "0")}`, canonicalName, type: "character", firstAppearance: 1, lastKnownAppearance: 1,
+        visualProfilePolicy: { mode: "skip" },
+      }));
+      await atomicWriteJson(paths.bible, { ...emptyStoryBible(), canonicalEntities: people });
+      const images = new VersionedFakeImages();
+      const request = { root, story, chapter: 1, provider: images };
+      const preflight = await generateStoredArtwork({ ...request, dryRun: true });
+      expect(preflight.preflight).toMatchObject({ ready: false, castReviews: [{ title: "Captain", chapter: 1, sceneId: role.id }] });
+      await expect(generateStoredArtwork(request)).rejects.toThrow(/Verify the cast/);
+      expect(images.calls).toHaveLength(0);
+      const verification = { title: "Captain", chapter: 1, sceneId: role.id, sceneAnchor: roleSceneAnchor(role, ["Captain"]), slot: 0 };
+      const overridden = { ...role, overrides: { wardrobeOverrides: {}, customVisualPrompt: "Depict Nong Guanghe opening the gate." } };
+      await atomicWriteJson(paths.scenesManifest, { ...plan.manifest, scenes: [overridden] });
+      await atomicWriteJson(roleAssignmentsPath(root, story.slug), [{ ...verification, sceneAnchor: roleSceneAnchor(overridden, ["Captain"]), entityId: people[0]!.id }]);
+      await expect(generateStoredArtwork(request)).rejects.toThrow(/unverified cast member \(Nong Guanghe\)/);
+      expect(images.calls).toHaveLength(0);
+      await atomicWriteJson(paths.scenesManifest, { ...plan.manifest, scenes: [role] });
+      await atomicWriteJson(roleAssignmentsPath(root, story.slug), [{ ...verification, entityId: people[0]!.id }]);
+      await generateStoredArtwork(request);
+      expect(images.calls).toHaveLength(1);
+      expect(images.calls[0].prompt).toContain(people[0]!.canonicalName);
+      const savedPlan = sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8")));
+      await expect(generateStoredArtwork({ ...request, sceneId: role.id, force: true,
+        repair: { sourceVersionId: savedPlan.scenes[0]!.artwork.versions[0]!.id, instruction: "Replace the captain with Nong Guanghe." },
+      })).rejects.toThrow(/unverified cast member \(Nong Guanghe\)/);
+      expect(images.calls).toHaveLength(1);
+      let renders = 0;
+      const processor: VideoProcessor = { version: "test", async render(input, output, settings) {
+        renders++;
+        await atomicWrite(output, "mock-video");
+        return { durationSeconds: input.audioDurationSeconds + settings.introDurationSeconds, width: settings.width, height: settings.height, videoCodec: "h264", audioCodec: "aac", container: "mp4" };
+      } };
+      const video = { root, story, chapter: 1, processor, allowMissingSubtitles: true };
+      const rendered = await renderStoredChapterVideo(video);
+      await expect(selectChapterVideo(root, story.slug, 1)).resolves.toMatchObject({ chapter: 1 });
+      await atomicWriteJson(paths.chapterMeta, { ...rendered.chapter, video: { ...rendered.chapter.video, castArtworkFingerprint: undefined } });
+      await expect(selectChapterVideo(root, story.slug, 1)).rejects.toThrow(/needs a new video for the verified cast/);
+      await atomicWriteJson(paths.chapterMeta, rendered.chapter);
+      await atomicWriteJson(roleAssignmentsPath(root, story.slug), [{ ...verification, entityId: people[1]!.id }]);
+      await expect(renderStoredChapterVideo(video)).rejects.toThrow(/artwork for the verified cast/);
+      await expect(selectChapterVideo(root, story.slug, 1)).rejects.toThrow(/artwork for the verified cast/);
+      expect(renders).toBe(1);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("creates Version 1 on initial generation and writes versioned image file", async () => {
     const { root, story, paths } = await fixture();
     await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });

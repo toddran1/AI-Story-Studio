@@ -1,3 +1,4 @@
+import { SharedRolesPanel } from "./SharedRolesPanel";
 import { IdentityRevealPanel } from "./IdentityRevealPanel";
 import { watchJob } from "./job-watch.js";
 import { ActivityDock, useActivityJobs, activityJobForChapter, useActivityRefresh } from "./ActivityDock.js";
@@ -2508,6 +2509,7 @@ export function ContinuityPage({ slug, navigate }: { slug: string; navigate: (pa
   return <section className="page continuity-page">
     <div className="section-heading"><div><span className="eyebrow">Historical consistency</span><h2>Continuity Review</h2><p>Review contradictions without silently rewriting canonical history.</p></div><button className="button" onClick={() => navigate(`/stories/${slug}/bible`)}>Open Story Bible</button></div>
     <IdentityRevealPanel key={slug} slug={slug} />
+    <SharedRolesPanel key={`roles-${slug}`} slug={slug} />
     {error && <ErrorBox text={error} />}{pageError && <ErrorBox text={pageError} />}
     {(summary?.needsReanalysis ?? view?.needsReanalysis) && <div className="naming-notice">Canonical identities changed since this continuity review. Re-run analysis before acting on older findings; no paid work starts automatically.</div>}
     <div className="review-summary"><span><b>{counts.open}</b> open</span><span><b>{counts.resolved}</b> resolved</span><span><b>{summary?.analyzedThroughChapter ?? view?.analyzedThroughChapter ?? 0}</b> analyzed through</span></div>

@@ -1,3 +1,5 @@
+import { chapterVideoCastArtworkFingerprint, loadVideoCastContext, summaryVideoCastArtworkFingerprint } from "./cast-artwork.js";
+import { sceneManifestSchema } from "../scenes/types.js";
 import { mkdir, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { summaryIdSchema, summarySchema } from "../summaries/types.js";
@@ -26,6 +28,8 @@ export async function selectSummaryVideo(root: string, slug: string, id: string)
   const path = join(summaryPath(root, slug, id).slice(0, -5), "video.mp4");
   const actual = await fileFingerprint(path);
   if (!summary || summary.video?.status !== "current" || !summary.video.durationSeconds || !actual || actual !== summary.video.outputFingerprint) throw new VideoError(`Summary "${summary?.title ?? id}" needs a current video. Render it in Summaries before building this edition.`);
+  const cast = await exportCastFingerprint(`Summary "${summary.title}"`, () => summaryVideoCastArtworkFingerprint(root, slug, summary));
+  if (cast !== summary.video.castArtworkFingerprint) throw new VideoError(`Summary "${summary.title}" needs a new video for the verified cast. Render it in Summaries before building this edition.`);
   return { id, title: summary.title, path, durationSeconds: summary.video.durationSeconds, fingerprint: actual };
 }
 export async function listSummaryVideos(root: string, slug: string) {
@@ -97,7 +101,52 @@ export async function assembleVideoExport(options: { root: string; story: Story;
   await mkdir(paths.directory, { recursive: true }); const staged = `${paths.output}.stage-${randomUUID()}.mp4`; options.onProgress?.({ type: "videoExport.started", total: chapters.length });
   try { const probe = await options.processor.assemble(segments, staged, options.story.title); const expected = segments.reduce((sum, chapter) => sum + chapter.durationSeconds, 0); if (probe.videoCodec !== "h264" || probe.audioCodec !== "aac" || !probe.container.toLowerCase().includes("mp4") || probe.durationSeconds < expected * .9 || probe.durationSeconds > expected * 1.1 + 1) throw new VideoError("Combined video failed H.264/AAC MP4 stream or duration validation"); await rename(staged, paths.output); const outputFingerprint = await fileFingerprint(paths.output); if (!outputFingerprint) throw new VideoError("Combined video output is empty"); const manifest = videoExportManifestSchema.parse({ version: 1, fingerprint: inputFingerprint, outputFingerprint, story: options.story.slug, from: options.from, to: options.to, createdAt: new Date().toISOString(), output: paths.output, durationSeconds: probe.durationSeconds, chapters, summaries, edition }); await atomicWriteJson(paths.manifest, manifest); options.onProgress?.({ type: "videoExport.completed", total: chapters.length }); return { manifest, reused: false }; } catch (error) { await rm(staged, { force: true }); throw new VideoError(`Combined video export failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
 }
-export async function selectVideoChapters(root: string, story: Story, from: number, to: number) { if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) throw new VideoError("Video export range must satisfy from <= to"); const chaptersRoot = `${storyPaths(root, story.slug, 1).story}/chapters`; let numbers: number[] = []; try { numbers = (await readdir(chaptersRoot, { withFileTypes: true })).filter((entry) => entry.isDirectory() && /^\d+$/.test(entry.name)).map((entry) => Number(entry.name)).filter((chapter) => chapter >= from && chapter <= to).sort((a, b) => a - b); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } if (!numbers.length) throw new VideoError(`No chapters found in range ${from}-${to}`); const result: ExportVideoChapter[] = []; for (const chapter of numbers) { const paths = storyPaths(root, story.slug, chapter); const raw = await readJsonIfExists<Chapter>(paths.chapterMeta); const metadata = raw ? chapterSchema.parse(raw) : undefined; const actualFingerprint = await fileFingerprint(paths.video); if (!metadata || !actualFingerprint || !metadata.video) throw new VideoError(`Chapter ${chapter} has no retained video to export`); result.push({ chapter, title: metadata.translatedTitle ?? metadata.originalTitle ?? `Chapter ${chapter}`, path: paths.video, durationSeconds: metadata.video.durationSeconds, fingerprint: actualFingerprint }); } return result; }
+async function exportCastFingerprint(label: string, verify: () => Promise<string | undefined>) {
+  try {
+    return await verify();
+  } catch (error) {
+    throw new VideoError(`${label} cannot be reused for video export. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+export async function selectChapterVideo(root: string, slug: string, chapter: number, getContext = () => loadVideoCastContext(root, slug)): Promise<ExportVideoChapter> {
+  const paths = storyPaths(root, slug, chapter);
+  const [raw, actual, rawPlan] = await Promise.all([
+    readJsonIfExists<Chapter>(paths.chapterMeta), fileFingerprint(paths.video), readJsonIfExists(paths.scenesManifest),
+  ]);
+  const metadata = raw ? chapterSchema.parse(raw) : undefined;
+  if (!metadata?.video || !actual) throw new VideoError(`Chapter ${chapter} has no retained video to export`);
+  const stage = metadata.stages.video;
+  if (stage.status !== "complete" || stage.staleReason || (stage.outputFingerprint && actual !== stage.outputFingerprint)) {
+    throw new VideoError(`Chapter ${chapter} needs a current video. Render it again before building this edition.`);
+  }
+  const cast = await exportCastFingerprint(`Chapter ${chapter}`, async () => {
+    const scenes = rawPlan === undefined ? [] : sceneManifestSchema.parse(rawPlan).scenes.filter(scene => !scene.disabled);
+    return scenes.length ? chapterVideoCastArtworkFingerprint(root, slug, chapter, scenes, await getContext()) : undefined;
+  });
+  if (cast !== metadata.video.castArtworkFingerprint) {
+    throw new VideoError(`Chapter ${chapter} needs a new video for the verified cast. Render it again before building this edition.`);
+  }
+  return { chapter, title: metadata.translatedTitle ?? metadata.originalTitle ?? `Chapter ${chapter}`,
+    path: paths.video, durationSeconds: metadata.video.durationSeconds, fingerprint: actual };
+}
+
+export async function selectVideoChapters(root: string, story: Story, from: number, to: number) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) throw new VideoError("Video export range must satisfy from <= to");
+  const chaptersRoot = join(storyPaths(root, story.slug, 1).story, "chapters");
+  const entries = await readdir(chaptersRoot, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const numbers = entries.filter(entry => entry.isDirectory() && /^\d+$/.test(entry.name))
+    .map(entry => Number(entry.name)).filter(chapter => chapter >= from && chapter <= to).sort((a, b) => a - b);
+  if (!numbers.length) throw new VideoError(`No chapters found in range ${from}-${to}`);
+  let context: ReturnType<typeof loadVideoCastContext> | undefined;
+  const getContext = () => context ??= loadVideoCastContext(root, story.slug);
+  const result: ExportVideoChapter[] = [];
+  for (const chapter of numbers) result.push(await selectChapterVideo(root, story.slug, chapter, getContext));
+  return result;
+}
 export function buildVideoExportArgs(concatPath: string, output: string, metadata: string) { return ["-f", "concat", "-safe", "0", "-i", concatPath, "-f", "ffmetadata", "-i", metadata, "-map", "0:v", "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1", "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output]; }
 export function buildVideoConcatManifest(chapters: ExportVideoChapter[]) { if (!chapters.length) throw new VideoError("Video export requires at least one chapter"); return `ffconcat version 1.0\n${chapters.map((chapter) => `file '${chapter.path.replaceAll("'", "'\\''")}'`).join("\n")}\n`; }
 function buildVideoMetadata(chapters: ExportVideoChapter[], title: string) { let cursor = 0; const lines = [";FFMETADATA1", `title=${escapeMeta(title)}`]; for (const chapter of chapters) { const start = Math.round(cursor * 1000); cursor += chapter.durationSeconds; lines.push("[CHAPTER]", "TIMEBASE=1/1000", `START=${start}`, `END=${Math.round(cursor * 1000)}`, `title=${escapeMeta(chapter.title)}`); } return `${lines.join("\n")}\n`; }

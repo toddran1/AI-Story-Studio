@@ -1,3 +1,4 @@
+import { narrationNamePattern } from "../narration/name-scope.js";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CanonicalEntity } from "../domain/story-bible.js";
@@ -46,7 +47,7 @@ export function nameMatcher(text: string) {
     const value = name.trim().normalize("NFKC");
     if (value.length < 2) return false;
     if (!/^[\p{Script=Latin}\p{N}]/u.test(value)) return lower.includes(value.toLowerCase());
-    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escaped = narrationNamePattern(value);
     return new RegExp(`(?<![\\p{Script=Latin}\\p{N}_])${escaped}(?![\\p{Script=Latin}\\p{N}_])`, "iu").test(normalized);
   };
 }
@@ -99,8 +100,8 @@ export async function inspectEntityReferenceChapters(root: string, slug: string,
   const names = entityNames(entities);
   const matches = await mapBounded(available, 16, async (chapter) => {
     if (provenance.has(chapter)) return chapter;
-    const text = await readChapterAuthoredText(root, slug, chapter);
-    return names.some((name) => containsName(text, name)) ? chapter : undefined;
+    const inChapter = nameMatcher(await readChapterAuthoredText(root, slug, chapter));
+    return names.some(inChapter) ? chapter : undefined;
   });
   return matches.filter((chapter): chapter is number => chapter !== undefined).sort((a, b) => a - b);
 }
@@ -116,8 +117,8 @@ export async function inspectNarrationNamingImpact(root: string, slug: string, b
   const affected = new Set([...before.provenance, ...after.provenance].map((item) => item.chapter));
   const names = entityNames([before, after]);
   const matches = await mapBounded(available, 16, async (chapter) => {
-    const text = await readChapterAuthoredText(root, slug, chapter);
-    return names.some((name) => containsName(text, name)) ? chapter : undefined;
+    const inChapter = nameMatcher(await readChapterAuthoredText(root, slug, chapter));
+    return names.some(inChapter) ? chapter : undefined;
   });
   for (const chapter of matches) if (chapter !== undefined) affected.add(chapter);
   if (!affected.size && available.length) for (const chapter of available) if (chapter >= Math.min(before.firstAppearance, after.firstAppearance) && chapter <= Math.max(before.lastKnownAppearance, after.lastKnownAppearance)) affected.add(chapter);
@@ -186,12 +187,6 @@ export async function invalidateCanonicalIdentityChange(root: string, slug: stri
     throw error;
   }
   return prepared.map((item) => item.next.chapter);
-}
-
-function containsName(text: string, name: string) {
-  if (!/^[a-z0-9][a-z0-9 .'-]*$/i.test(name)) return text.includes(name);
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(text);
 }
 
 async function mapBounded<T, U>(items: T[], concurrency: number, work: (item: T) => Promise<U>): Promise<U[]> {

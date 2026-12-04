@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { canonicalEntitySchema, type StoryBible } from "../domain/story-bible.js";
 import { storyPaths } from "../storage/paths.js";
-import { readJsonIfExists } from "../storage/story-files.js";
+import { readJsonIfExists, readTextIfExists } from "../storage/story-files.js";
 import { tokenizeNarration } from "../alignment/quality.js";
 
 const entityId = z.string().regex(/^ent_[a-f0-9]{24}$/);
@@ -221,12 +221,15 @@ export function verifySceneReveal(
   alignedWords?: readonly AlignedWord[],
   recapChapters?: readonly number[],
   allowUnalignedDraft = false,
+  scopeOnly = false,
 ) {
   const depictedChapter = scene.overrides?.appearanceChapter;
-  if (depictedChapter === undefined && scene.visualChanges?.transition === "flashback" &&
+  const undatedFlashback = depictedChapter === undefined && scene.visualChanges?.transition === "flashback";
+  if (undatedFlashback && !scopeOnly &&
       links.some(link => depictsRevealPersona(scene, link) || showsHiddenIdentity({ characters: scene.characters, entityIds: scene.entityIds, summary: scene.summary, visualPrompt: scene.visualPrompt }, [link]))) {
     throw new IdentityRevealError(`Scene ${scene.id}: set the appearance chapter for this flashback so the identity reveal can be checked.`);
   }
+  if (undatedFlashback) return [...links];
   const scopes = recapChapters ? recapRevealChapters(links, depictedChapter === undefined ? recapChapters
     : [...recapChapters, ...(links.some(link => depictedChapter < link.revealChapter) ? [depictedChapter] : [])])
     : links.filter(link => activeIdentityReveals([link], chapter).length ||
@@ -251,12 +254,19 @@ export function verifySceneReveal(
       (alignedWords?.length === words.length && alignedStart !== undefined &&
         scene.startSeconds !== undefined && scene.startSeconds + 0.000001 >= alignedStart));
     if (unlocked) continue;
-    if (showsIdentity) {
+    if (showsIdentity && !scopeOnly) {
       throw new IdentityRevealError(`Chapter ${chapter}, ${id}: the scene exposes a hidden identity before the transformation or lacks verified timing. Bind the scene to narration and align it after the transformation.`);
     }
     hidden.push(link);
   }
   return hidden;
+}
+
+export async function chapterRevealFrame(root: string, slug: string, chapter: number, links: readonly IdentityReveal[], scopeOnly = false) {
+  if (!links.length) return (_scene: RevealScene) => [];
+  const narration = await readTextIfExists(storyPaths(root, slug, chapter).narration) ?? "";
+  const words = links.some(link => link.revealChapter === chapter) ? await readRevealAlignment(root, slug, chapter, narration) : undefined;
+  return (scene: RevealScene) => verifySceneReveal(scene, narration, links, chapter, words, undefined, false, scopeOnly);
 }
 
 /** Dissolves begin ahead of the nominal boundary. Use a cut when the next

@@ -5,6 +5,14 @@ import { canonicalEntitySchema } from '../src/domain/story-bible.js';
 import { needsContextualNameResolution } from '../src/narration/name-scope.js';
 
 describe('identity-scoped narration names', () => {
+  it('applies the preferred ability name with either apostrophe style', () => {
+    const context = { canonicalEntities: [{
+      canonicalName: "Death God's Curse",
+      preferredNarrationName: 'Curse of the Dead',
+    }] };
+    expect(applyNarrationNamingPreferences("Death God’s Curse and Death God's Curse", context))
+      .toBe('Curse of the Dead and Curse of the Dead');
+  });
   it('leaves shared family and age labels contextual even with a custom alias rule', () => {
     const nong = { canonicalName: 'Nong Guanghe', aliases: ['Family Head', 'Old Family Head', 'Grandpa', 'Nong Family Head'], preferredNarrationName: 'Big Bank Guanghe', aliasNarrationRules: [{alias:'Old Family Head',behavior:'custom',replacement:'Family head'},{alias:'Nong Family Head',behavior:'custom',replacement:'Big Bank Guanghe'}] };
     const context = { canonicalEntities: [nong] };

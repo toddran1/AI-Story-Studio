@@ -1,6 +1,6 @@
 import type { CanonicalEntity } from "../domain/story-bible.js";
 import type { VisualEntityProfile } from "../domain/visual-profile.js";
-import { normalizeEntityName } from "../story-bible/updater.js";
+import { isGenericCharacterLabel, normalizeEntityName } from "../story-bible/entity-identity.js";
 
 export type CharacterResolutionKind =
   | "exact_id"
@@ -39,7 +39,7 @@ export function resolveSceneVisualEntity(
   }
 
   const normalized = normalizeEntityName(trimmed);
-  if (!normalized) {
+  if (!normalized || isGenericCharacterLabel(trimmed)) {
     return { name, resolution: "unresolved" };
   }
 

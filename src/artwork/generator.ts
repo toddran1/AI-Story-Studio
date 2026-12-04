@@ -1,3 +1,4 @@
+import { prepareRoleCastDraft, bindSceneRoles, hasRoleCast, loadRoleAssignments, requireCurrentArtworkCast, requireVerifiedSceneRoles, scopeRoleContinuity, verifyRoleArtworkPrompt, type SceneCastRequest } from "../scenes/role-cast.js";
 import { activeIdentityReveals, loadIdentityReveals, readRevealAlignment, scopeIdentityBible, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal } from "../story-bible/identity-reveals.js";
 import { continuitySnapshot, type ContinuitySnapshot } from "../visual-canon/continuity-state.js";
 import { prepareArtworkRepair, type ArtworkRepair } from "./repair.js";
@@ -204,21 +205,34 @@ export async function generateStoredArtwork(options: {
     continuitySnapshot?: ContinuitySnapshot;
     loadedReferences: SceneReferencePayload;
     inputFingerprint: string;
+    castFingerprint?: string;
+    verifyCastPrompt: (prompt: string) => void;
   }> = [];
 
+  const needsCastReview = new Map<string, readonly SceneCastRequest[]>();
+  const roleAssignments = await loadRoleAssignments(options.root, options.story.slug);
   for (const scene of selected) {
     const hidden = verifySceneReveal(scene, revealNarration, reveals, options.chapter, revealAlignment);
     const sceneBible = scopeIdentityBible(bible, hidden);
     const sceneProfiles = hidden.length
       ? Object.fromEntries(Object.entries(visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
       : visualProfiles;
-    const refs = await loadCharacterVisualReferences(options.root, options.story.slug, scene.characters);
+    const castDraft = prepareRoleCastDraft(scene, sceneBible.canonicalEntities);
+    const roleCast = bindSceneRoles(scene, sceneBible.canonicalEntities, roleAssignments, options.chapter);
+    if (roleCast.unresolved.length) {
+      if (!options.dryRun) requireVerifiedSceneRoles(scene, roleCast.unresolved, options.chapter);
+      needsCastReview.set(scene.id, roleCast.requests);
+      continue;
+    }
+    const refs = await loadCharacterVisualReferences(options.root, options.story.slug, castDraft.characters);
     const activePreset = resolveActiveArtDirection(artDirectionConfig, scene.overrides?.artDirectionPresetId);
-    const sceneContinuity = hidden.length ? undefined : continuityByScene.get(scene.id);
+    const inherited = continuityByScene.get(scene.id);
+    const sceneContinuity = hidden.length ? undefined : hasRoleCast(castDraft)
+      ? scopeRoleContinuity(inherited, roleCast.scene, sceneBible.canonicalEntities) : inherited;
     const continuityText = sceneContinuity ? renderSceneContinuity(sceneContinuity) : undefined;
     const continuityReference = sceneContinuity?.referenceDecision?.used ? sceneContinuity.referenceDecision : undefined;
     const resolved = resolveVisualCanonPrompt({
-      scene,
+      scene: roleCast.scene,
       story: options.story,
       bible: sceneBible,
       artDirection: activePreset,
@@ -255,10 +269,14 @@ export async function generateStoredArtwork(options: {
       scene.artwork.status !== "complete" ||
       !validFile ||
       scene.artwork.fingerprint !== inputFingerprint ||
+      roleCast.castFingerprint !== backingArtworkVersion(scene)?.provenance?.castFingerprint ||
       ["needs-regeneration", "rejected"].includes(scene.artwork.review);
 
     if (needs) {
-      candidates.push({ scene, prompt: resolved.prompt, resolved, refs, continuityReference: sceneContinuity?.referenceDecision, continuitySnapshot: sceneContinuity && continuitySnapshot(sceneContinuity), loadedReferences, inputFingerprint });
+      const verifyCastPrompt = (prompt: string) => verifyRoleArtworkPrompt(roleCast, sceneBible.canonicalEntities, prompt);
+      verifyCastPrompt(resolved.prompt);
+      if (options.repair) verifyCastPrompt(options.repair.instruction);
+      candidates.push({ scene, prompt: resolved.prompt, resolved, refs, continuityReference: sceneContinuity?.referenceDecision, continuitySnapshot: sceneContinuity && continuitySnapshot(sceneContinuity), loadedReferences, inputFingerprint, castFingerprint: roleCast.castFingerprint, verifyCastPrompt });
     }
   }
 
@@ -268,7 +286,8 @@ export async function generateStoredArtwork(options: {
     root: options.root,
     slug: options.story.slug,
     chapters: [options.chapter],
-    sceneIds: candidates.map((candidate) => candidate.scene.id),
+    sceneIds: [...candidates.map((candidate) => candidate.scene.id), ...needsCastReview.keys()],
+    castRequests: needsCastReview,
     allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
   });
   if (!preflight.ready && !options.dryRun) {
@@ -336,7 +355,7 @@ export async function generateStoredArtwork(options: {
     if (options.dryRun) return { dryRun: true as const, chapter: options.chapter, provider: options.story.artwork.provider, model: options.story.artwork.model, planned: manifest.scenes.length, enabled: enabledScenes.length, selected: selected.length, imagesToGenerate: 0, sceneIds: [], skippedDisabledSceneIds, warnings, preflight };
     chapter.stages.artwork = {
       ...chapter.stages.artwork,
-      status: allGenerated && (!remaining || remaining.imagesToGenerate === 0) ? "complete" : "pending",
+      status: allGenerated && (!remaining || remaining.imagesToGenerate === 0 && remaining.preflight?.ready) ? "complete" : "pending",
       outputFingerprint: fingerprint(enabledScenes.map((scene) => ({ id: scene.id, fingerprint: scene.artwork.fingerprint, imageFingerprint: scene.artwork.imageFingerprint, review: scene.artwork.review, approvedVersionId: scene.artwork.approvedVersionId }))),
       completedAt: new Date().toISOString(),
     };
@@ -392,9 +411,11 @@ export async function generateStoredArtwork(options: {
       if (options.repair) {
         const version = item.scene.artwork.versions.find(v => v.id === options.repair!.sourceVersionId);
         if (!version) throw new ArtworkError("Repair source artwork version was not found");
+        requireCurrentArtworkCast(item.scene, item.castFingerprint, version.provenance?.castFingerprint);
         const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, item.prompt);
         providerPrompt = repair.prompt; referenceImages = repair.references;
       }
+      item.verifyCastPrompt(providerPrompt);
       verifySceneReveal({ ...item.scene, visualPrompt: providerPrompt }, revealNarration, reveals, options.chapter, revealAlignment);
       const result = await generateSceneImage(options.provider, options.story, providerPrompt, {
         negativePrompt: item.resolved.negativePrompt || undefined,
@@ -448,6 +469,7 @@ export async function generateStoredArtwork(options: {
           : {}),
         provenance: {
           ...(options.repair ? { repair: options.repair } : {}),
+          ...(item.castFingerprint ? { castFingerprint: item.castFingerprint } : {}),
           referencesUsed: referenceImages.length ? "images" : references.mode,
           referenceImageCount: referenceImages.length,
           availableReferenceCount: references.available + Number(Boolean(options.repair)),
@@ -529,7 +551,7 @@ export async function generateStoredArtwork(options: {
   const remaining = options.sceneId || options.sceneIds ? await generateStoredArtwork({ ...options, sceneId: undefined, sceneIds: undefined, force: false, repair: undefined, dryRun: true, onProgress: undefined }) : undefined;
   chapter.stages.artwork = {
     ...chapter.stages.artwork,
-    status: allGenerated && (!remaining || remaining.imagesToGenerate === 0) ? "complete" : "pending",
+    status: allGenerated && (!remaining || remaining.imagesToGenerate === 0 && remaining.preflight?.ready) ? "complete" : "pending",
     outputFingerprint,
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - started,

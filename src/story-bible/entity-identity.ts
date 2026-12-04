@@ -13,7 +13,23 @@ export function normalizeEntityName(value?: string | null): string {
 export function isGenericCharacterLabel(value?: string | null): boolean {
   if (!value) return false;
   const label = value.normalize("NFKC").toLocaleLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/gu, " ").trim();
+  if (isSharedCharacterTitle(value)) return true;
   return /^(?:(?:old|young|little|elder|senior|junior) )?(?:family head|clan head|house head|patriarch|matriarch|master|mistress|grandpa|grandfather|grandma|grandmother|granny|granddad|father|mother|dad|mom|uncle|aunt|brother|sister|son|daughter|boy|girl|kid|child|baby|man|woman|old man|old woman)$/.test(label);
+}
+
+/** A role label can describe several holders even within one chapter. */
+export function isSharedCharacterTitle(value?: string | null): boolean {
+  const label = value?.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").trim().replace(/\s+/gu, " ") ?? "";
+  return /^(?:(?:the|old|former|acting|current|new|first|second|third|fourth|fifth|eldest|youngest|senior|junior|deputy|vice|\d+(?:st|nd|rd|th)) )*(?:young master|young mistress|family head|head of the family|clan head|house head|captain|guild master|guild leader|family patriarch|clan patriarch|patriarch|matriarch|vice president|president|commander|team leader|sect master|sect leader|guild)$/u.test(label)
+    || /^(?:第?[一二三四五六七八九十兩两0-9]+)?(?:少[爺爷]|少主|家主|族[長长]|[隊队][長长]|副?[會会][長长]|副?[團团][長长]|副?宗主|副?掌[門门]|副?幫主)$/u.test(label);
+}
+
+export function hasUnverifiedSharedTitle(a: CanonicalEntity, b: CanonicalEntity) {
+  if (a.type !== "character" && b.type !== "character") return false;
+  if (![a.canonicalName, b.canonicalName].some(isSharedCharacterTitle)) return false;
+  const original = normalizeEntityName(a.originalName);
+  return !original || original !== normalizeEntityName(b.originalName) ||
+    isGenericCharacterLabel(a.originalName) || isGenericCharacterLabel(b.originalName);
 }
 
 export const PERSON_HONORIFICS = new Set([

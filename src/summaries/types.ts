@@ -35,6 +35,7 @@ export const summaryDerivativeSchema = z.object({
   quality: ttsQualityReportSchema.optional(),
   width: z.number().int().positive().optional(), height: z.number().int().positive().optional(), sceneCount: z.number().int().positive().optional(),
   subtitleMode: z.enum(["none", "burn", "soft", "both"]).optional(),
+  castArtworkFingerprint: z.string().optional(),
 });
 export type SummaryDerivative = z.infer<typeof summaryDerivativeSchema>;
 

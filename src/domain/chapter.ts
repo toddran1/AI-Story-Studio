@@ -83,7 +83,7 @@ const rawChapterSchema = z.object({
   audio: z.object({ durationSeconds: z.number().positive(), codec: z.string(), container: z.string(), sampleRate: z.number().positive().optional(), bitrate: z.number().positive().optional() }).optional(),
   alignment: z.object({ mode: z.enum(["aligned", "estimated"]), engine: z.string(), matchedWordPercentage: z.number().min(0).max(100), averageConfidence: z.number().min(0).max(1).optional(), unmatchedWordCount: z.number().int().nonnegative(), audioDurationSeconds: z.number().positive(), warning: z.string().optional() }).optional(),
   subtitle: z.object({ cueCount: z.number().int().positive(), durationSeconds: z.number().positive(), timingMode: z.enum(["aligned", "estimated"]).default("estimated"), engine: z.string().optional(), manual: z.boolean().default(false), warning: z.string().optional() }).optional(),
-  video: z.object({ durationSeconds: z.number().positive(), codec: z.string(), width: z.number().int().positive(), height: z.number().int().positive() }).optional(),
+  video: z.object({ castArtworkFingerprint: z.string().optional(), durationSeconds: z.number().positive(), codec: z.string(), width: z.number().int().positive(), height: z.number().int().positive() }).optional(),
   scenes: z.object({ total: z.number().int().positive(), generated: z.number().int().nonnegative(), approved: z.number().int().nonnegative() }).optional(),
 });
 

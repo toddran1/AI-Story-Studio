@@ -24,7 +24,8 @@ import { loadStoryArtDirection } from "../../src/visual-canon/art-direction.js";
 import { rebuildStoryBibleBeforeChapter, computeStaleExtractionChapters } from "../../src/story-bible/rebuild.js";
 import { resolveEntityVisualEvidence } from "../../src/story-bible/visual-evidence.js";
 import { exportManifestSchema } from "../../src/audio/audiobook.js";
-import { selectSummaryVideo, videoExportManifestSchema } from "../../src/video/video-export.js";
+import { loadVideoCastContext } from "../../src/video/cast-artwork.js";
+import { selectChapterVideo, selectSummaryVideo, videoExportManifestSchema } from "../../src/video/video-export.js";
 import { chapterMusicExportManifestSchema, chapterMusicExportPath } from "../../src/music/chapter-export.js";
 import { SceneManifest, artworkSettingsSchema, sceneManifestSchema, sceneSettingsSchema } from "../../src/scenes/types.js";
 import { sceneContentFingerprint, sceneEditFingerprint } from "../../src/scenes/manifest.js";
@@ -1575,7 +1576,12 @@ async function intactAudioExport(root: string, slug: string, manifest: z.infer<t
 async function currentVideoExport(root: string, slug: string, manifest: z.infer<typeof videoExportManifestSchema>) {
   if (await fileFingerprint(videoExportPaths(root, slug, manifest.from, manifest.to, manifest.edition).output) !== manifest.outputFingerprint) return false;
   for (const clip of manifest.summaries) { try { if ((await selectSummaryVideo(root, slug, clip.id)).fingerprint !== clip.fingerprint) return false; } catch { return false; } }
-  for (const chapter of manifest.chapters) { const paths = storyPaths(root, slug, chapter.chapter); const raw = await readJsonIfExists<Chapter>(paths.chapterMeta); const parsed = raw ? chapterSchema.safeParse(raw) : undefined; if (!parsed?.success || parsed.data.stages.video.status !== "complete" || await fileFingerprint(paths.video) !== chapter.fingerprint) return false; }
+  let context: ReturnType<typeof loadVideoCastContext> | undefined;
+  const getContext = () => context ??= loadVideoCastContext(root, slug);
+  for (const chapter of manifest.chapters) {
+    try { if ((await selectChapterVideo(root, slug, chapter.chapter, getContext)).fingerprint !== chapter.fingerprint) return false; }
+    catch { return false; }
+  }
   return true;
 }
 

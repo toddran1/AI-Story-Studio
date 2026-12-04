@@ -1,4 +1,4 @@
-import { needsContextualNameResolution, identitySpans } from "../narration/name-scope.js";
+import { needsContextualNameResolution, identitySpans, narrationNamePattern } from "../narration/name-scope.js";
 import { Story } from "../domain/story.js";
 import { CanonicalEntity, hasActivePronunciation } from "../domain/story-bible.js";
 import { continuityReviewSchema } from "../story-bible/continuity.js";
@@ -17,19 +17,22 @@ import { authorizedNarrationNames } from "../narration/naming-preferences.js";
 export type AcceptedContinuity = { id: string; entityIds: string[]; explanation: string };
 export type DeterministicQaResult = { detections: FreshQaDetection[]; acceptedContinuity: AcceptedContinuity[] };
 
+function namePattern(name: string, flags: string): RegExp {
+  const escaped = narrationNamePattern(name);
+  const pattern = /^[\p{Script=Latin}\p{N}]/u.test(name)
+    ? `(?<![\\p{Script=Latin}\\p{N}_])${escaped}(?![\\p{Script=Latin}\\p{N}_])`
+    : escaped;
+  return new RegExp(pattern, flags);
+}
+
 function containsName(text: string, name: string): boolean {
-  if (!name.trim()) return false;
-  if (!/^[a-z0-9][a-z0-9 .'-]*$/i.test(name)) return text.includes(name);
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(text);
+  return Boolean(name.trim()) && namePattern(name, "iu").test(text);
 }
 
 function nameOccurrences(text: string, name: string): Array<{ start: number; end: number }> {
   if (!name.trim()) return [];
-  const pattern = /^[a-z0-9][a-z0-9 .'-]*$/i.test(name)
-    ? new RegExp(`(?<![a-z0-9])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "gi")
-    : new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gu");
-  return [...text.matchAll(pattern)].map((match) => ({ start: match.index!, end: match.index! + match[0].length }));
+  return [...text.matchAll(namePattern(name, "giu"))]
+    .map((match) => ({ start: match.index, end: match.index + match[0].length }));
 }
 
 function hasUnauthorizedOccurrence(text: string, written: string, authorized: string[], protectedNames: Array<{start:number;end:number;nameLength:number}>): boolean {

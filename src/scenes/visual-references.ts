@@ -1,9 +1,12 @@
+import { isSharedCharacterTitle } from "../story-bible/entity-identity.js";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fingerprint } from "../utils/hash.js";
 import { characterVisualProfileSchema } from "./types.js";
 
 export async function loadCharacterVisualReferences(root: string, slug: string, names: string[]) {
+  names = names.filter(name => !isSharedCharacterTitle(name));
+  if (!names.length) return [];
   const base = join(root, "stories", slug, "assets", "characters"); const results: Array<{ name: string; description: string; fingerprint: string }> = [];
   let directories: string[] = []; try { directories = (await readdir(base, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   for (const directory of directories) {

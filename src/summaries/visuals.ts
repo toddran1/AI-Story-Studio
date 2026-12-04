@@ -1,4 +1,7 @@
-import { cutAtIdentityReveals, IdentityRevealError, loadIdentityReveals, recapRevealChapters, scopeIdentityBible, showsHiddenIdentity, verifyRecapReveal, verifySceneReveal, type IdentityReveal } from "../story-bible/identity-reveals.js";
+import { summaryRevealFrame } from "./reveal-frame.js";
+import { summaryVideoCastArtworkFingerprint } from "../video/cast-artwork.js";
+import { bindSceneRoles, loadRoleAssignments, requireCurrentArtworkCast, requireVerifiedSceneRoles, RoleCastError, scopeRoleFrameState, verifyRoleArtworkPrompt, type SceneCastRequest } from "../scenes/role-cast.js";
+import { cutAtIdentityReveals, IdentityRevealError, loadIdentityReveals, scopeIdentityBible, showsHiddenIdentity } from "../story-bible/identity-reveals.js";
 import { commitRenderedVideo } from "../video/commit.js";
 import { selectedMotionAsset } from "../video/motion-assets.js";
 import { sceneMotionContext } from "../video/scene-motion.js";
@@ -57,7 +60,7 @@ import { loadVisualProfiles } from "../visual-canon/profiles.js";
 import { loadStoryArtDirection } from "../visual-canon/art-direction.js";
 import { resolveVisualCanonPrompt } from "../visual-canon/resolver.js";
 import { inspectArtworkVisualPreflightForScenes } from "../visual-canon/preflight.js";
-import { continuityCanonicalEntities, loadVisualContinuityHistory, renderSceneContinuity, resolveVisualContinuity } from "../visual-canon/continuity.js";
+import { continuityCanonicalEntities, loadVisualContinuityHistory, renderContinuityForPlanner, renderSceneContinuity, resolveVisualContinuity } from "../visual-canon/continuity.js";
 import { visualContinuityOverlaySchema, visualContinuityOverrideEntrySchema, type VisualContinuityOverlay, type VisualContinuityReferenceDecision } from "../visual-canon/continuity-state.js";
 import { MAX_REFERENCE_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, providerSupportsReferenceImages } from "../artwork/providers.js";
 import { resolveSummarySceneArtDirection } from "./art-direction.js";
@@ -113,19 +116,6 @@ export type SummaryVisualProgress = (event: {
 
 /** Source adapter only. Image generation, prompts, alignment quality, captions,
  * TTS/mastering and video rendering all use the chapter production engines. */
-export async function summaryRevealFrame(root: string, slug: string, summary: StorySummary, links: readonly IdentityReveal[]) {
-  const narration = summary.narration?.text ?? "";
-  const chapter = Math.min(...summary.chapters);
-  const related = recapRevealChapters(links, summary.chapters);
-  if (related.length) verifyRecapReveal(narration, links, summary.chapters);
-  const alignment = summary.alignment;
-  const audioFingerprint = summary.audio?.outputFingerprint;
-  const words = related.length && alignment?.mode === "aligned" && audioFingerprint &&
-    alignment.audioFingerprint === audioFingerprint && alignment.narrationFingerprint === fingerprint(narration) &&
-    await fileFingerprint(summaryMediaPaths(root, slug, summary.id).audio) === audioFingerprint ? alignment.words : undefined;
-  return (scene: Scene) => verifySceneReveal(scene, narration, links, chapter, words, summary.chapters);
-}
-
 export class SummaryVisualService {
   constructor(
     private readonly root: string,
@@ -257,17 +247,28 @@ export class SummaryVisualService {
     const summary = reveals.length ? summarySchema.parse(await readJsonIfExists(summaryPath(this.root, slug, id))) : undefined;
     const verifyFrame = summary ? await summaryRevealFrame(this.root, slug, summary, reveals) : undefined;
     const hidden = verifyFrame?.(effectiveScene) ?? [];
+    const bible = scopeIdentityBible(context.bible, hidden);
+    const roleAssignments = await loadRoleAssignments(this.root, slug);
+    const roles = bindSceneRoles(scene, bible.canonicalEntities, roleAssignments, undefined, id);
+    requireVerifiedSceneRoles(scene, roles.unresolved, undefined, roles.requests);
     if (hidden.length) {
       visualContinuity = undefined;
       continuityDecision = undefined;
       frameState = undefined;
+    } else if (roles.castFingerprint) {
+      visualContinuity = undefined;
+      continuityDecision = undefined;
+      frameState = scopeRoleFrameState(frameState, roles.scene, bible.canonicalEntities);
+      visualContinuity = frameState ? renderContinuityForPlanner(frameState) : undefined;
     }
-    const bible = scopeIdentityBible(context.bible, hidden);
     const visualProfiles = hidden.length
       ? Object.fromEntries(Object.entries(context.visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
       : context.visualProfiles;
-    const resolved = resolveVisualCanonPrompt({ scene: effectiveScene, story: context.story, bible, artDirection, visualProfiles, visualContinuity, frameState, chapter, allowUnprofiledEntityIds });
+    const resolved = resolveVisualCanonPrompt({ scene: { ...roles.scene, direction: effectiveScene.direction }, story: context.story, bible, artDirection, visualProfiles, visualContinuity, frameState, chapter, allowUnprofiledEntityIds });
+    const verifyCastPrompt = (prompt: string) => verifyRoleArtworkPrompt(roles, bible.canonicalEntities, prompt);
+    verifyCastPrompt(resolved.prompt);
     verifyFrame?.({ ...effectiveScene, visualPrompt: resolved.prompt });
+    const castFingerprint = roles.castFingerprint;
     const references = await loadApprovedVisualProfileReferences(this.root, context.story, resolved, { maxImages: continuityDecision?.used && resolved.resolvedEntities.filter(e => e.references?.some(r => r.approved)).length < MAX_REFERENCE_IMAGES ? MAX_REFERENCE_IMAGES - 1 : MAX_REFERENCE_IMAGES });
     const continuityReference = { kind: continuityDecision?.kind ?? "none", used: false, reason: continuityDecision?.reason } as { kind: string; used: boolean; reason?: string; sourceSceneId?: string; versionId?: string; versionNumber?: number; imageFingerprint?: string };
     if (continuityDecision?.used && continuityDecision.sourceSceneId && continuityDecision.versionNumber) {
@@ -305,6 +306,8 @@ export class SummaryVisualService {
     }
     const bookStyle = effectiveDirection.source === "disabled" ? "" : context.story.artwork.stylePrompt?.trim() ? `BOOK ART STYLE: ${context.story.artwork.stylePrompt.trim()}` : "";
     const prompt = [resolved.prompt, bookStyle, referenceAssignmentPrompt(resolved, references.images), references.images.length ? REFERENCE_USAGE_INSTRUCTION : "", mixedCastIdentityPrompt(resolved, references.images)].filter(Boolean).join("\n\n");
+    verifyCastPrompt(prompt);
+    verifyFrame?.({ ...effectiveScene, visualPrompt: prompt });
     const { provider: pName, model, quality, aspectRatio, size, stylePrompt, outputFormat } = context.story.artwork;
     // Provenance keeps the attempted source and diagnostic reason. Fingerprints
     // include only the image actually sent; a text-only fallback has a stable
@@ -334,6 +337,8 @@ export class SummaryVisualService {
         profileRevision: entity.profileRevision,
         appearanceEra: entity.appearanceEra,
       })),
+      castFingerprint,
+      verifyCastPrompt,
       inputFingerprint: fingerprint({
         version: "summary-visual-canon-v3-mixed-cast",
         prompt,
@@ -356,12 +361,12 @@ export class SummaryVisualService {
     return new Map(await Promise.all((summary.scenePlan?.scenes ?? []).map(async (scene) => {
       const visual = continuity.get(scene.id);
       const input = await this.imageInput(slug, summary.id, scene, visual?.text, visual?.decision, summary.artDirectionOverride, Math.min(...summary.chapters), context, undefined, visual?.resolved?.endState).catch(error => {
-        if (error instanceof IdentityRevealError) return undefined;
+        if (error instanceof IdentityRevealError || error instanceof RoleCastError) return undefined;
         throw error;
       });
       const actual = await validPngFingerprint(paths.image(scene.id));
       const hasImage = Boolean(actual && scene.artwork.imageFingerprint === actual);
-      const current = Boolean(input) && hasImage && scene.artwork.status === "complete" && scene.artwork.fingerprint === input?.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
+      const current = Boolean(input) && input?.castFingerprint === backingArtworkVersion(scene)?.provenance?.castFingerprint && hasImage && scene.artwork.status === "complete" && scene.artwork.fingerprint === input?.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
       return [scene.id, { input, actual, hasImage, current }] as const;
     })));
   }
@@ -379,14 +384,16 @@ export class SummaryVisualService {
       let motionAssets: Array<readonly [string, Awaited<ReturnType<typeof selectedMotionAsset>>]> | undefined;
       let motionIntact = true;
       let renderScenes: Scene[] | undefined;
+      let castArtworkFingerprint: string | undefined;
       try {
         const scenes = (summary.scenePlan?.scenes ?? []).filter(scene => !scene.disabled);
+        castArtworkFingerprint = await summaryVideoCastArtworkFingerprint(this.root, slug, summary);
         motionAssets = await Promise.all(scenes.map(async scene => [scene.id, await selectedMotionAsset(this.root, slug, { summaryId: summary.id, sceneId: scene.id }, scene)] as const));
         const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
         renderScenes = cutAtIdentityReveals(scenes, scenes.map(scene => verifyFrame({ ...scene, visualPrompt: backingArtworkVersion(scene)?.prompt ?? scene.artwork.prompt ?? scene.visualPrompt })));
       }
       catch { motionIntact = false; }
-      const videoCurrent = motionIntact && summary.audio?.status === "current" && summary.scenes?.status === "current" && intact &&
+      const videoCurrent = motionIntact && summary.video.castArtworkFingerprint === castArtworkFingerprint && summary.audio?.status === "current" && summary.scenes?.status === "current" && intact &&
         summary.video.inputFingerprint === this.videoFingerprint(summary, settings, motionAssets, renderScenes) && summary.video.outputFingerprint === await fileFingerprint(paths.video);
       summary.video.status = videoCurrent ? "current" : "stale";
     }
@@ -600,9 +607,18 @@ export class SummaryVisualService {
       backingVersion?: ArtworkVersion;
     };
     const planItems: PlanItem[] = [];
+    const needsCastReview = new Map<string, readonly SceneCastRequest[]>();
 
     for (const scene of selected) {
-      const visual = continuity.get(scene.id); const input = await this.imageInput(slug, id, scene, visual?.text, visual?.decision, summary.artDirectionOverride, Math.min(...summary.chapters), context, options.allowUnprofiledEntityIds, visual?.resolved?.endState);
+      const visual = continuity.get(scene.id); const input = await this.imageInput(slug, id, scene, visual?.text, visual?.decision, summary.artDirectionOverride, Math.min(...summary.chapters), context, options.allowUnprofiledEntityIds, visual?.resolved?.endState).catch(error => {
+        if (options.dryRun && error instanceof RoleCastError && error.castRequests.length) {
+          needsCastReview.set(scene.id, error.castRequests);
+          return undefined;
+        }
+        throw error;
+      });
+      if (!input) continue;
+      if (options.repair) input.verifyCastPrompt(options.repair.instruction);
       const backing = backingArtworkVersion(scene);
       let intactOriginal = false;
       if (backing) {
@@ -619,9 +635,10 @@ export class SummaryVisualService {
         }
       }
 
-      const isCurrent = scene.artwork.status === "complete" && intactOriginal && scene.artwork.fingerprint === input.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
+      const castCurrent = input.castFingerprint === backing?.provenance?.castFingerprint;
+      const isCurrent = castCurrent && scene.artwork.status === "complete" && intactOriginal && scene.artwork.fingerprint === input.inputFingerprint && !["rejected", "needs-regeneration"].includes(scene.artwork.review);
       const isProtected = scene.artwork.review === "approved" || scene.artwork.manuallyEdited;
-      const skipGeneration = (!options.force && isCurrent) || (options.missingOnly && intactOriginal && scene.artwork.status === "complete") || (!options.force && isProtected);
+      const skipGeneration = (!options.force && isCurrent) || (options.missingOnly && castCurrent && intactOriginal && scene.artwork.status === "complete") || (!options.force && isProtected && castCurrent);
 
       if (skipGeneration) {
         reusable++;
@@ -646,11 +663,13 @@ export class SummaryVisualService {
       root: this.root,
       slug,
       context,
-      candidates: planItems.filter((item) => item.needsGeneration).map((item) => ({
-        id: item.scene.id,
-        scene: item.scene,
+      candidates: [...planItems.filter((item) => item.needsGeneration).map(item => item.scene), ...selected.filter(scene => needsCastReview.has(scene.id))].map((scene) => ({
+        summaryId: id,
+        castRequests: needsCastReview.get(scene.id),
+        id: scene.id,
+        scene,
         chapter: Math.min(...summary.chapters),
-        frameState: continuity.get(item.scene.id)?.resolved?.endState,
+        frameState: continuity.get(scene.id)?.resolved?.endState,
       })),
       allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
     });
@@ -743,11 +762,13 @@ export class SummaryVisualService {
           if (options.repair) {
             const source = scene.artwork.versions.find(v => v.id === options.repair!.sourceVersionId);
             if (!source) throw new Error("Repair source artwork version was not found");
+            requireCurrentArtworkCast(scene, input.castFingerprint, source.provenance?.castFingerprint);
             const repair = await prepareArtworkRepair(input.story, input.provider, paths.sceneVersionImage(scene.id, source.versionNumber), options.repair, referenceImages, input.resolved.prompt);
             prompt = repair.prompt; referenceImages = repair.references;
             const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
             verifyFrame({ ...scene, visualPrompt: prompt });
           }
+          input.verifyCastPrompt(prompt);
           const result = await withUsageScope({ story: slug, stage: "artwork" }, () => generateSceneImage(input.provider, input.story, prompt, {
             negativePrompt: input.resolved.negativePrompt || undefined,
             referenceImages,
@@ -782,6 +803,7 @@ export class SummaryVisualService {
             original: dims ? { width: dims.width, height: dims.height, fingerprint: fingerprint(result.data.toString("base64")), provider: input.provider.name, model: input.story.artwork.model } : undefined,
             provenance: {
               ...(options.repair ? { repair: options.repair } : {}),
+              ...(input.castFingerprint ? { castFingerprint: input.castFingerprint } : {}),
               referencesUsed: referenceImages.length ? "images" : input.references.mode,
               referenceImageCount: referenceImages.length,
               availableReferenceCount: input.references.available + Number(Boolean(options.repair)),
@@ -999,6 +1021,7 @@ export class SummaryVisualService {
     if (!summary.scenePlan || !summaryScenePlanAvailable(summary) || !summary.audio?.outputFingerprint || !summary.audio.durationSeconds || (await fileFingerprint(paths.audio)) !== summary.audio.outputFingerprint) throw new Error("Usable mastered audio and a scene plan are required for summary video");
     const scenes = summary.scenePlan.scenes.filter((scene) => !scene.disabled);
     if (!scenes.length) throw new Error("At least one enabled scene is required for summary video");
+    const castArtworkFingerprint = await summaryVideoCastArtworkFingerprint(this.root, slug, summary);
     for (const scene of scenes) {
       const actual = await validPngFingerprint(paths.image(scene.id));
       if (!actual || actual !== scene.artwork.imageFingerprint || ["rejected", "needs-regeneration"].includes(scene.artwork.review)) {
@@ -1011,7 +1034,9 @@ export class SummaryVisualService {
     const settings = { ...resolveVideoSettings(story.video), ...(subtitleMode ? { subtitleMode } : {}), introDurationSeconds: 0 };
     const motionAssets = new Map(await Promise.all(scenes.map(async scene => [scene.id, await selectedMotionAsset(this.root, slug, { summaryId: id, sceneId: scene.id }, scene)] as const)));
     const inputFingerprint = this.videoFingerprint(summary, settings, [...motionAssets], renderScenes);
-    if (!force && summary.video?.status === "current" && summary.video.inputFingerprint === inputFingerprint) return summary;
+    if (!force && summary.video?.status === "current" && summary.video.castArtworkFingerprint === castArtworkFingerprint &&
+      summary.video.inputFingerprint === inputFingerprint && summary.video.outputFingerprint &&
+      summary.video.outputFingerprint === await fileFingerprint(paths.video)) return summary;
     let subtitles: string | undefined;
     if (settings.subtitleMode !== "none") {
       const document = summary.alignment?.mode === "aligned"
@@ -1063,6 +1088,7 @@ export class SummaryVisualService {
           sceneCount: scenes.length,
           subtitleMode: settings.subtitleMode,
           sourceFingerprint: audioSourceFingerprint,
+          castArtworkFingerprint,
           generatedAt: new Date().toISOString(),
           manuallyEdited: false,
           reviewRequired: false,
@@ -1130,7 +1156,7 @@ export class SummaryVisualService {
   }
   private produceBlocked(id: string, preflight: Awaited<ReturnType<typeof inspectArtworkVisualPreflightForScenes>>, beforeUpstream: boolean) {
     return { id, status: "blocked" as const, reason: "visual-profile-decisions-required" as const, beforeUpstream,
-      message: "Visual Profile decisions are required before summary artwork can be generated.", preflight };
+      message: preflight.castReviews.length ? "Verify the scene cast in Continuity Review → Shared titles." : "Visual Profile decisions are required before summary artwork can be generated.", preflight };
   }
   private async planProduce(slug: string, id: string, options: z.infer<typeof summaryProduceInputSchema>) {
     // This path deliberately reads metadata and existing files only. It must never call a

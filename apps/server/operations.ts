@@ -1,4 +1,6 @@
-import { readRevealAlignment, scopeIdentityBible, showsHiddenIdentity, verifySceneReveal, identityRevealCandidates, identityRevealPath, identityRevealSchema, loadIdentityReveals, verifyIdentitySource } from "../../src/story-bible/identity-reveals.js";
+import { prepareRoleCastDraft, auditSceneRoles, auditSharedRoleLabels, bindSceneRoles, hasRoleCast, loadRoleAssignments, roleAssignmentsPath, roleVerificationInputSchema, roleSceneAnchor, replaceRoleVerification, scopeRoleContinuity, verifyRoleArtworkPrompt } from "../../src/scenes/role-cast.js";
+import { hasUnverifiedSharedTitle, isSharedCharacterTitle } from "../../src/story-bible/entity-identity.js";
+import { chapterRevealFrame, readRevealAlignment, type IdentityReveal, scopeIdentityBible, showsHiddenIdentity, verifySceneReveal, identityRevealCandidates, identityRevealPath, identityRevealSchema, loadIdentityReveals, verifyIdentitySource } from "../../src/story-bible/identity-reveals.js";
 import { withQueuedOpenAi } from "../../src/llm/openai/queued-processing.js";
 import { TomatoMtlSource } from "../../src/source/tomatomtl/tomatomtl-source.js";
 import { loadReferenceSheetImage } from "../../src/visual-canon/reference-identity.js";
@@ -164,7 +166,8 @@ import { validateChapterQuality } from "../../src/qa/validator.js";
 import { canonicalEntitySchema, emptyStoryBible, entityTypeSchema, storyBibleSchema, visualEvidenceDecisionSchema, type CanonicalEntity } from "../../src/domain/story-bible.js";
 import { SummaryService } from "../../src/summaries/service.js";
 import { SummaryMediaService, summaryMediaInputSchema, summaryNarrationEditSchema } from "../../src/summaries/media.js";
-import { summaryRevealFrame, SummaryVisualService, summaryVisualInputSchema, summaryProduceInputSchema, summaryReupscaleInputSchema, summaryTimingInputSchema } from "../../src/summaries/visuals.js";
+import { summaryRevealFrame } from "../../src/summaries/reveal-frame.js";
+import { SummaryVisualService, summaryVisualInputSchema, summaryProduceInputSchema, summaryReupscaleInputSchema, summaryTimingInputSchema } from "../../src/summaries/visuals.js";
 import type { SummaryArtDirectionOverride } from "../../src/summaries/types.js";
 import { generateLocalizedNameSuggestions, localizationSuggestionRequestSchema } from "../../src/story-bible/localization.js";
 import { inspectStagesForCurrent, markCurrentInputSchema, markStagesCurrent } from "../../src/studio/stage-acceptance.js";
@@ -1666,6 +1669,10 @@ export class StudioOperations {
       throw new Error("This character is part of a protected identity reveal.");
     }
     const changedEntities = before.canonicalEntities.filter((entity) => entity.id === targetEntityId || sourceEntityIds.includes(entity.id));
+    const target = changedEntities.find(entity => entity.id === targetEntityId);
+    if (target && changedEntities.some(entity => entity.id !== target.id && hasUnverifiedSharedTitle(target, entity))) {
+      throw new Error("A shared title cannot identify a merge. Use a scoped role assignment or establish a specific identity first.");
+    }
     const prepared = await prepareVisualCanonMerge(this.root, slug, targetEntityId, sourceEntityIds);
     const base = await getStoryBible(this.root, slug, { includeCanonicalOverlay: false });
     const result = await mergeCanonicalEntities(this.root, slug, base, targetEntityId, sourceEntityIds, reason, { kind });
@@ -1786,6 +1793,88 @@ export class StudioOperations {
       await atomicWriteJson(path, overlay);
       invalidateCatalogCache(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug);
       return { keptSeparate: true };
+    });
+  }
+
+  async getRoleCastReview(slug: string) {
+    slugSchema.parse(slug);
+    const [bible, assignments, profiles, reveals] = await Promise.all([
+      getStoryBible(this.root, slug), loadRoleAssignments(this.root, slug), loadVisualProfiles(this.root, slug), loadIdentityReveals(this.root, slug),
+    ]);
+    const entities = bible.canonicalEntities;
+    const reviewScene = (scene: Scene, hidden: readonly IdentityReveal[], chapter?: number, summaryId?: string) => {
+      const scoped = scopeIdentityBible(bible, hidden).canonicalEntities;
+      const row = auditSceneRoles(scene, scoped, assignments, chapter, summaryId);
+      if (!row) return undefined;
+      const eligibleIds = new Set(scoped.map(entity => entity.id));
+      return { ...row, ineligibleEntityIds: hidden.length ? entities.filter(entity => entity.type === "character" && !eligibleIds.has(entity.id)).map(entity => entity.id) : [] };
+    };
+    const list = (await readdir(join(storyPaths(this.root, slug, 1).story, "chapters")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    })).filter(name => /^\d+$/.test(name)).map(Number).sort((a, b) => a - b);
+    const chapterRows = (await mapLimit(list, 12, async chapter => {
+      const plan = sceneManifestSchema.safeParse(await readJsonIfExists(storyPaths(this.root, slug, chapter).scenesManifest));
+      if (!plan.success) return [];
+      const scope = await chapterRevealFrame(this.root, slug, chapter, reveals, true);
+      return plan.data.scenes.flatMap(scene => {
+        const row = reviewScene(scene, scope(scene), chapter);
+        return row ? [{ ...row, chapter }] : [];
+      });
+    })).flat();
+    const summaries = await this.listSummaries(slug);
+    const summaryRows = (await mapLimit(summaries, 12, async summary => {
+      if (!summary.scenePlan) return [];
+      const scope = await summaryRevealFrame(this.root, slug, summary, reveals, true);
+      return summary.scenePlan.scenes.flatMap(scene => {
+        const row = reviewScene(scene, scope(scene), undefined, summary.id);
+        return row ? [{ ...row, summaryId: summary.id, summaryTitle: summary.title }] : [];
+      });
+    })).flat();
+    return {
+      assignments: assignments.map(assignment => ({ ...assignment, id: fingerprint(assignment) })),
+      characters: entities.filter(entity => entity.type === "character" && !isSharedCharacterTitle(entity.canonicalName)).map(entity => ({ id: entity.id, name: entity.canonicalName })),
+      labels: auditSharedRoleLabels(entities).map(row => ({ ...row, holders: row.holders.map(holder => ({
+        ...holder, hasVisualProfile: Boolean(profiles[holder.id]),
+      })) })),
+      scenes: [...chapterRows, ...summaryRows],
+    };
+  }
+
+  async saveRoleAssignment(slug: string, raw: unknown) {
+    slugSchema.parse(slug);
+    const verification = roleVerificationInputSchema.parse(raw);
+    return withStoryLock(this.root, slug, "verify scene cast", async () => {
+      const [bible, reveals, assignments] = await Promise.all([
+        getStoryBible(this.root, slug), loadIdentityReveals(this.root, slug), loadRoleAssignments(this.root, slug),
+      ]);
+      const summary = verification.summaryId ? await new SummaryService(this.root, this.llm).get(slug, verification.summaryId) : undefined;
+      const plan = summary ? summary.scenePlan
+        : sceneManifestSchema.parse(await readJsonIfExists(storyPaths(this.root, slug, verification.chapter!).scenesManifest));
+      const savedScene = plan?.scenes.find(item => item.id === verification.sceneId && !item.disabled);
+      if (!savedScene) throw new Error("This scene changed. Refresh the cast review and verify the current passage.");
+      const scope = summary ? await summaryRevealFrame(this.root, slug, summary, reveals, true)
+        : await chapterRevealFrame(this.root, slug, verification.chapter!, reveals, true);
+      const entities = scopeIdentityBible(bible, scope(savedScene)).canonicalEntities;
+      const scene = prepareRoleCastDraft(savedScene, entities);
+      if (roleSceneAnchor(savedScene, scene.characters) !== verification.sceneAnchor || scene.characters[verification.slot] !== verification.title) {
+        throw new Error("This scene changed. Refresh the cast review and verify the current passage.");
+      }
+      if (verification.entityId !== null && !entities.some(entity =>
+        entity.id === verification.entityId && entity.type === "character" && !isSharedCharacterTitle(entity.canonicalName))) {
+        throw new Error("Choose a character whose identity is available in this scene, or mark the role as unnamed.");
+      }
+      await atomicWriteJson(roleAssignmentsPath(this.root, slug), replaceRoleVerification(assignments, verification));
+      return { id: fingerprint(verification) };
+    });
+  }
+
+  async removeRoleAssignment(slug: string, id: string) {
+    slugSchema.parse(slug);
+    return withStoryLock(this.root, slug, "remove character role", async () => {
+      const assignments = await loadRoleAssignments(this.root, slug);
+      await atomicWriteJson(roleAssignmentsPath(this.root, slug), assignments.filter(item => fingerprint(item) !== id));
+      return { id };
     });
   }
 
@@ -2314,7 +2403,8 @@ export class StudioOperations {
     }
     const all = [...entities.values()];
     const requiresDecision = all.filter((entity) => (entity.state === "missing_profile" || entity.state === "draft_profile") && !input.allowUnprofiledEntityIds.includes(entity.entityId));
-    return { ready: requiresDecision.length === 0, entities: all, requiresDecision, fingerprint: fingerprint({ reports: preflights.map((preflight) => preflight.fingerprint) }), imageCountEstimate: reports.reduce((total, report) => total + report.imagesToGenerate, 0) };
+    const castReviews = preflights.flatMap(preflight => preflight.castReviews);
+    return { ready: requiresDecision.length === 0 && castReviews.length === 0, entities: all, requiresDecision, castReviews, fingerprint: fingerprint({ reports: preflights.map((preflight) => preflight.fingerprint) }), imageCountEstimate: reports.reduce((total, report) => total + report.imagesToGenerate, 0) };
   }
 
   async updateEntityVisualProfilePolicy(slug: string, entityId: string, raw: unknown) {
@@ -2685,7 +2775,7 @@ export class StudioOperations {
         const estimate = source.chapter ? await generateStoredArtwork({ root: this.root, story, chapter: source.chapter, sceneIds, provider, dryRun: true }) : await this.summaryVisuals().artwork(slug, source.summaryId!, { scenes: sceneIds, dryRun: true });
         if ("candidateFingerprints" in estimate) generationInputs.push(estimate.candidateFingerprints);
         if ("imagesToGenerate" in estimate) minimumImages += estimate.imagesToGenerate ?? 0;
-        if ("preflight" in estimate && estimate.preflight && !estimate.preflight.ready) blocked.push({ label: source.label, reason: `Visual profiles need review: ${estimate.preflight.requiresDecision.map(e => e.name).join(", ")}` });
+        if ("preflight" in estimate && estimate.preflight && !estimate.preflight.ready) blocked.push({ label: source.label, reason: estimate.preflight.castReviews.length ? "Scene cast needs verification in Continuity Review → Shared titles." : `Visual profiles need review: ${estimate.preflight.requiresDecision.map(e => e.name).join(", ")}` });
       } catch (error) { blocked.push({ label: source.label, reason: error instanceof Error ? error.message : String(error) }); }
     }
     if (!this.llm.forStage(story.pipeline.qa).supportsImageInputs) blocked.push({ label: "Image continuity review", reason: "Select an image-capable QA provider before running the automatic draft." });
@@ -3284,11 +3374,15 @@ export class StudioOperations {
     const verifyFrame = summary && reveals.length ? await summaryRevealFrame(this.root, slug, summary, reveals)
       : (frame: Scene) => input.chapter ? verifySceneReveal(frame, narration, reveals, input.chapter, revealAlignment) : [];
     const hidden = verifyFrame(scene);
-    if (hidden.length) continuity = undefined;
     const scopedBible = scopeIdentityBible(bible, hidden);
+    const roleAssignments = await loadRoleAssignments(this.root, slug);
+    const roles = bindSceneRoles(scene, scopedBible.canonicalEntities, roleAssignments, input.chapter, summary?.id);
+    if (hidden.length) continuity = undefined;
+    else if (roles.castFingerprint) continuity = scopeRoleContinuity(continuity, roles.scene, scopedBible.canonicalEntities);
     const scopedProfiles = hidden.length
       ? Object.fromEntries(Object.entries(profiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden))) : profiles;
-    const resolved = resolveVisualCanonPrompt({ scene, frameState: continuity?.endState, visualContinuity: continuity ? renderSceneContinuity(continuity) : undefined, chapter: summary ? Math.min(...summary.chapters) : input.chapter, bible: scopedBible, story, visualProfiles: scopedProfiles, artDirection: summaryDirection?.preset ?? resolveActiveArtDirection(direction, input.scene.overrides?.artDirectionPresetId) });
+    const resolved = resolveVisualCanonPrompt({ scene: roles.scene, frameState: continuity?.endState, visualContinuity: continuity ? renderSceneContinuity(continuity) : undefined, chapter: summary ? Math.min(...summary.chapters) : input.chapter, bible: scopedBible, story, visualProfiles: scopedProfiles, artDirection: summaryDirection?.preset ?? resolveActiveArtDirection(direction, input.scene.overrides?.artDirectionPresetId) });
+    if (!roles.unresolved.length) verifyRoleArtworkPrompt(roles, scopedBible.canonicalEntities, resolved.prompt);
     verifyFrame({ ...scene, visualPrompt: resolved.prompt });
     const references = await loadApprovedVisualProfileReferences(this.root, story, resolved);
     const unavailable = new Set(references.unavailableReferenceIds);
@@ -3312,7 +3406,8 @@ export class StudioOperations {
       const personaNames = [link.personaName, ...link.sharedLabels].map(name => name.toLowerCase());
       return scene.entityIds?.includes(link.personaId) || scene.characters.some(name => personaNames.includes(name.toLowerCase()));
     }).map(link => ({ depictedPersona: link.personaName, details: link.hiddenVisualDetails })).filter(item => item.details.length);
-    return { ...resolved, sceneLooks, continuityReview, withheldIdentityDetails, continuityIssues: continuityPreflight(scene, continuity, scopedBible), references: { decisions, mode: references.mode, available: references.available, unavailableCount: unavailable.size, loadedReferenceIds: references.loadedReferenceIds, loadedReferences: references.images.map(image => ({ entityId: image.entityId, referenceId: image.referenceId })) } };
+    return { ...resolved, sceneLooks, continuityReview, withheldIdentityDetails, continuityIssues: [...continuityPreflight(roles.scene, continuity, scopedBible),
+      ...roles.unresolved.map(label => `Verify who “${label}” refers to in Continuity Review → Shared titles before generating artwork.`)], references: { decisions, mode: references.mode, available: references.available, unavailableCount: unavailable.size, loadedReferenceIds: references.loadedReferenceIds, loadedReferences: references.images.map(image => ({ entityId: image.entityId, referenceId: image.referenceId })) } };
   }
 
   async visualImpact(slug: string, entityId: string) {

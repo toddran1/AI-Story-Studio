@@ -11,8 +11,16 @@ export function identityNames(entity: NameIdentity): string[] {
   return [entity.canonicalName, entity.originalName, ...(Array.isArray(entity.aliases) ? entity.aliases : []), entity.preferredNarrationName, localized?.fullName, localized?.shortName]
     .filter((name): name is string => typeof name === 'string' && Boolean(name.trim())).map(name => name.trim());
 }
+export function narrationNameKey(name: string): string {
+  return name.replace(/’/g, "'").toLocaleLowerCase();
+}
+
+export function narrationNamePattern(name: string): string {
+  return name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/['’]/g, "['’]");
+}
+
 export function nameOccurrences(text: string, name: string): Array<{ start: number; end: number }> {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = narrationNamePattern(name);
   return [...text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu'))]
     .map(match => ({ start: match.index, end: match.index + match[0].length }));
 }

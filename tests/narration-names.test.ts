@@ -10,7 +10,7 @@ import { LLMProvider } from "../src/llm/provider.js";
 import { atomicWriteJson } from "../src/storage/atomic-write.js";
 import { storyPaths } from "../src/storage/paths.js";
 import { applyCanonicalOverlay, updateCanonicalEntity } from "../src/story-bible/canonical.js";
-import { invalidateNarrationNamingChange, loadNarrationNamingEntities, narrationNamingChanged, selectNarrationNamingEntities } from "../src/story-bible/narration-names.js";
+import { inspectNarrationNamingImpact, invalidateNarrationNamingChange, loadNarrationNamingEntities, narrationNamingChanged, selectNarrationNamingEntities } from "../src/story-bible/narration-names.js";
 import { retrieveRelevantContext } from "../src/story-bible/retrieval.js";
 import { mergeStoryBible } from "../src/story-bible/updater.js";
 import { qaInstructions } from "../src/qa/prompts.js";
@@ -51,6 +51,20 @@ describe("preferred narration names", () => {
     const naming = await loadNarrationNamingEntities(root, "demo-story"); const source = `Mike adjusted Coach Johnson's jacket.`; const context = retrieveRelevantContext(emptyStoryBible(), source, 1, { narrationNamingEntities: naming, maxCharacters: 1600 });
     expect(context.canonicalEntities[0]).toMatchObject({ canonicalName: "Michael Johnson", preferredNarrationName: "Big Mike", aliasNarrationRules: [{ alias: "Mike", behavior: "use_preferred" }] });
     expect(source).toBe(`Mike adjusted Coach Johnson's jacket.`); expect(JSON.stringify(context).length).toBeLessThanOrEqual(1600);
+  });
+
+  it("finds affected chapters when saved text uses a different apostrophe", async () => {
+    const root = await mkdtemp(join(tmpdir(), "narration-apostrophe-"));
+    const base = mergeStoryBible(emptyStoryBible(), update(), 1);
+    const before = { ...base.canonicalEntities[0]!, aliases: ["Coach's Champion"] };
+    const after = { ...before, preferredNarrationName: "Big Mike" };
+    const paths = storyPaths(root, "demo-story", 2);
+    await mkdir(paths.chapterDir, { recursive: true });
+    await writeFile(paths.narration, "Coach’s Champion arrived.");
+
+    expect(selectNarrationNamingEntities([after], "Coach’s Champion arrived.", 2)).toHaveLength(1);
+    expect(await inspectNarrationNamingImpact(root, "demo-story", before, after))
+      .toEqual({ affectedChapters: [2] });
   });
 
   it("marks AI narration stale while preserving manual narration and downstream invalidation", async () => {

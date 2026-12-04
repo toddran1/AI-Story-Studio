@@ -1,3 +1,4 @@
+import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -22,7 +23,7 @@ const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$
 
 export function profileEvidenceAnchors(entity: CanonicalEntity) {
   return [...new Set([entity.canonicalName, entity.originalName, entity.preferredNarrationName, entity.localizedNaming?.fullName, ...entity.aliases]
-    .filter((value): value is string => Boolean(value?.trim())).map(value => value.trim()))].sort((a, b) => b.length - a.length);
+    .filter((value): value is string => Boolean(value?.trim()) && (entity.type !== "character" || !isGenericCharacterLabel(value))).map(value => value.trim()))].sort((a, b) => b.length - a.length);
 }
 
 export async function collectProfileSourceEvidence(root: string, slug: string, bible: StoryBible, entity: CanonicalEntity, range?: EvidenceRange): Promise<SourceEvidence[]> {

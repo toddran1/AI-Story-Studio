@@ -1,3 +1,4 @@
+import { bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft } from "./role-cast.js";
 import { activeIdentityReveals, loadIdentityReveals, scopeIdentityBible, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal, visualRevealWord } from "../story-bible/identity-reveals.js";
 import { alignmentArtifactSchema } from "../alignment/types.js";
 import { groupVisualSequences, normalizeSequence } from "./sequence.js";
@@ -84,9 +85,19 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
   const alignment = alignmentArtifactSchema.safeParse(await readJsonIfExists(paths.alignment));
   const aligned = alignment.success && alignment.data.mode === "aligned" && alignment.data.audioFingerprint === audioFileFingerprint && alignment.data.narrationFingerprint === fingerprint(narration) ? alignment.data : undefined;
   const spokenTiming = aligned?.words.slice(0, 10000).map((word, index) => `${index}: ${word.start.toFixed(2)}-${word.end.toFixed(2)} ${word.text}`).join("\n");
+  const roleAssignments = await loadRoleAssignments(options.root, options.story.slug);
   const inputFingerprint = scenePlanningFingerprint(fingerprint(narration), fingerprint({ bible, visualProfileContext, spokenTiming, sceneCanon, ...(allReveals.length ? { identityReveals: allReveals } : {}) }), audioFileFingerprint, options.story.scenes, config.provider, config.model, continuityInput, options.targetSceneCount);
   const cachedRaw = await readJsonIfExists<SceneManifest>(paths.scenesManifest); const cached = cachedRaw ? sceneManifestSchema.safeParse(cachedRaw) : undefined;
-  if (!options.force && cached?.success && cached.data.planningFingerprint === inputFingerprint && chapter.stages.scenePlanning.status === "complete") { await persistChapterVisualContinuity({ root: options.root, slug: options.story.slug, chapter: options.chapter, manifest: cached.data }); return { manifest: cached.data, reused: true, warnings }; }
+  if (!options.force && cached?.success && cached.data.planningFingerprint === inputFingerprint && chapter.stages.scenePlanning.status === "complete") {
+    for (const scene of cached.data.scenes.filter(item => !item.disabled)) {
+      const hidden = verifySceneReveal(scene, narration, allReveals, options.chapter, undefined, undefined, true, true);
+      const entities = scopeIdentityBible(fullBible, hidden).canonicalEntities;
+      const { unresolved } = bindSceneRoles(scene, entities, roleAssignments, options.chapter);
+      if (unresolved.length) warnings.push(`${scene.id}: verify ${unresolved.join(", ")} in Continuity Review → Shared titles.`);
+    }
+    await persistChapterVisualContinuity({ root: options.root, slug: options.story.slug, chapter: options.chapter, manifest: cached.data });
+    return { manifest: cached.data, reused: true, warnings };
+  }
   const started = Date.now(); chapter.stages.scenePlanning = { status: "running", provider: config.provider, model: config.model, promptVersion: SCENE_PLANNER_PROMPT_VERSION, fingerprint: inputFingerprint, startedAt: new Date().toISOString() }; await persistChapter(paths.chapterMeta, chapter);
   try {
     const chapterTitle = chapter.translatedTitle ?? chapter.originalTitle;
@@ -107,6 +118,14 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
       const hidden = verifySceneReveal(depiction, narration, allReveals, options.chapter, undefined, undefined, true);
       const castBible = scopeIdentityBible(fullBible, hidden);
       scene.entityIds = resolveVisualEntities(scene.characters, castBible.canonicalEntities).map(entity => entity.id);
+    }
+    for (const [index, scene] of scenes.entries()) {
+      const hidden = verifySceneReveal(scene, narration, allReveals, options.chapter, undefined, undefined, true);
+      const entities = scopeIdentityBible(fullBible, hidden).canonicalEntities;
+      const draft = prepareRoleCastDraft(scene, entities);
+      const roles = bindSceneRoles(scene, entities, roleAssignments, options.chapter);
+      scenes[index] = { ...draft, entityIds: roles.scene.entityIds };
+      if (roles.unresolved.length) warnings.push(`${scene.id}: verify ${roles.unresolved.join(", ")} in Continuity Review → Shared titles.`);
     }
     const previousById = new Map(cached?.success ? cached.data.scenes.map((scene) => [scene.id, scene]) : []);
     for (const scene of scenes) { const previous = previousById.get(scene.id); if (!previous) continue; scene.videoTreatment = previous.videoTreatment; if (fingerprint(sceneArtworkContentState(previous)) === fingerprint(sceneArtworkContentState(scene))) scene.artwork = previous.artwork; }

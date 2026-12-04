@@ -1,3 +1,4 @@
+import { bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft } from "../scenes/role-cast.js";
 import { loadIdentityReveals, recapRevealChapters, recapRevealGuidance, scopeIdentityBible, showsHiddenIdentity, verifyRecapReveal, verifySceneReveal, visualRevealWord } from "../story-bible/identity-reveals.js";
 import { groupVisualSequences, normalizeSequence } from "../scenes/sequence.js";
 import { NARRATIVE_APPEARANCE_POLICY, visualPlanningContext } from "../visual-canon/appearance-policy.js";
@@ -177,6 +178,7 @@ export class SummaryMediaService {
     const identities = input.context.canonicalEntities.map((entity) => ({ entityId: entity.id, canonicalName: entity.canonicalName,
       originalName: entity.originalName, narrationNames: [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName, entity.preferredNarrationName].filter((value): value is string => Boolean(value)) }));
     const visualProfileContext = visualPlanningContext(await loadVisualProfiles(this.root, slug), input.context, Math.max(...summary.chapters));
+    const roleAssignments = await loadRoleAssignments(this.root, slug);
     const inputFingerprint = fingerprint({ version: SCENE_PLANNER_PROMPT_VERSION, visualProfileContext, narration: summary.narration.text, context: input.context,
       identities, estimate, pacing, config: input.story.pipeline.scenePlanner, settings: input.story.scenes });
     if (!force && summary.scenes?.status === "current" && summary.scenes.inputFingerprint === inputFingerprint && summary.scenePlan) return summary;
@@ -203,8 +205,11 @@ export class SummaryMediaService {
         manualRevision: 0, manuallyEdited: false, createdAt: summary.scenePlan?.createdAt ?? now, updatedAt: now,
         scenes: groupVisualSequences(bindNarrationSpans(normalizeProductionSceneTiming(planned.value.scenes.map((s) => ({ ...s, sequence: normalizeSequence(s.sequence), narrationStartWord: s.narrationStartWord ?? undefined, narrationEndWord: s.narrationEndWord ?? undefined, overrides: s.appearanceChapter ? { appearanceChapter: s.appearanceChapter, wardrobeOverrides: {} } : undefined, location: s.location ?? undefined, creatureGroups: s.creatureGroups ?? undefined, visualChanges: normalizeVisualContinuityChange(s.visualChanges) })), estimate.durationSeconds), summary.narration.text)).map((scene) => ({ ...scene,
           visualType: "image", entityIds: resolveVisualEntities(scene.characters, input.context.canonicalEntities).map((entity) => entity.id) })) };
-      for (const scene of summary.scenePlan.scenes) {
+      for (const [index, scene] of summary.scenePlan.scenes.entries()) {
         verifySceneReveal(scene, summary.narration.text, input.reveals, Math.min(...summary.chapters), undefined, summary.chapters, true);
+        const draft = prepareRoleCastDraft(scene, input.context.canonicalEntities);
+        const roles = bindSceneRoles(scene, input.context.canonicalEntities, roleAssignments, undefined, id);
+        summary.scenePlan.scenes[index] = { ...draft, entityIds: roles.scene.entityIds };
       }
       // Retain image provenance atomically with the new plan. A restart between
       // planning and artwork must never discard protected/approved image metadata.

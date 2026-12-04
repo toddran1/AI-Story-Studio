@@ -188,7 +188,11 @@ function mergeCanonicalHistory(existing: StoryBible, update: StoryBibleUpdate, c
   const ensure = (name: string, type: EntityType = "concept", originalName = "", description = "", aliases: string[] = [], status = "unknown", confidence?: number) => {
     // Preserve existing protected aliases, but never add an extracted role or
     // kinship word to a person's global identity.
-    if (type === "character") aliases = aliases.filter((alias) => !isGenericCharacterLabel(alias));
+    if (type === "character") {
+      aliases = aliases.filter(alias => !isGenericCharacterLabel(alias));
+      if (isGenericCharacterLabel(originalName)) originalName = "";
+      if (!originalName && isGenericCharacterLabel(name)) return undefined;
+    }
     const rawEntityId = stableId("ent", { type, identity: normalizeName(originalName || name) });
     const resolution = identityIndex.resolve([name, originalName, ...aliases], { expectedType: type });
     // A prior concept can have been promoted to a character without changing
@@ -210,7 +214,7 @@ function mergeCanonicalHistory(existing: StoryBible, update: StoryBibleUpdate, c
         identityChanged = true;
       }
       const currentAliases = entity.aliases;
-      const updatedAliases = uniqueNames([...currentAliases, ...aliases, ...(normalizeName(name) !== normalizeName(entity.canonicalName) && !narrationMatchKinds.has(resolution.status === "matched" ? resolution.matchKind : "canonical") ? [name] : [])]);
+      const updatedAliases = uniqueNames([...currentAliases, ...aliases, ...((type !== "character" || !isGenericCharacterLabel(name)) && normalizeName(name) !== normalizeName(entity.canonicalName) && !narrationMatchKinds.has(resolution.status === "matched" ? resolution.matchKind : "canonical") ? [name] : [])]);
       if (updatedAliases.length !== currentAliases.length || updatedAliases.some((a, idx) => a !== currentAliases[idx])) {
         entity.aliases = updatedAliases;
         identityChanged = true;

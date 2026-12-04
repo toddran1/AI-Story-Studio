@@ -1,3 +1,5 @@
+import { selectSummaryVideo } from "../src/video/video-export.js";
+import { roleAssignmentsPath, roleSceneAnchor } from "../src/scenes/role-cast.js";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +12,7 @@ import { TTSProviderRouter } from "../src/tts/router.js";
 import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
 import { storyPaths } from "../src/storage/paths.js";
 import { saveVisualProfiles } from "../src/visual-canon/profiles.js";
-import { emptyStoryBible, storyBibleUpdateSchema } from "../src/domain/story-bible.js";
+import { canonicalEntitySchema, emptyStoryBible, storyBibleSchema, storyBibleUpdateSchema } from "../src/domain/story-bible.js";
 import { mergeStoryBible } from "../src/story-bible/updater.js";
 import { tokenizeNarration } from "../src/alignment/quality.js";
 import { FakeUpscaler, MockLLM, MockTTS, pngWithDims, testStory } from "./helpers.js";
@@ -196,6 +198,40 @@ describe("summary visual production M23 parity", () => {
 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("reports recap cast review and rejects a frame made for a previous verified holder", async () => {
+    const slug = "demo-story";
+    const summary = await summaries.get(slug, id);
+    const scene = summary.scenePlan!.scenes[0]!;
+    scene.characters = ["Vice Guild Master"];
+    scene.narrationText = "The Vice Guild Master enters.";
+    const paths = storyPaths(root, slug, 1);
+    const bible = storyBibleSchema.parse(JSON.parse(await readFile(paths.bible, "utf8")));
+    const people = ["First Holder", "Second Holder"].map((canonicalName, index) => canonicalEntitySchema.parse({
+      id: `ent_${String(index + 100).padStart(24, "0")}`, type: "character", canonicalName, firstAppearance: 1,
+      lastKnownAppearance: 1, visualProfilePolicy: { mode: "skip" },
+    }));
+    await atomicWriteJson(paths.bible, { ...bible, canonicalEntities: [...bible.canonicalEntities, ...people] });
+    await atomicWriteJson(summaryPath(root, slug, id), summary);
+    const estimate = await visuals.artwork(slug, id, { dryRun: true });
+    expect(estimate).toMatchObject({ preflight: { ready: false, castReviews: [{
+      sceneId: scene.id, summaryId: id, title: "Vice Guild Master", slot: 0,
+    }] } });
+    expect(imageCalls).toHaveLength(0);
+    const verification = { title: "Vice Guild Master", summaryId: id, sceneId: scene.id, slot: 0, sceneAnchor: roleSceneAnchor(scene) };
+    await atomicWriteJson(roleAssignmentsPath(root, slug), [{ ...verification, entityId: people[0]!.id }]);
+    await visuals.artwork(slug, id);
+    const rendered = await visuals.video(slug, id);
+    await expect(selectSummaryVideo(root, slug, id)).resolves.toMatchObject({ id });
+    await atomicWriteJson(summaryPath(root, slug, id), { ...rendered, video: { ...rendered.video, castArtworkFingerprint: undefined } });
+    await expect(selectSummaryVideo(root, slug, id)).rejects.toThrow(/needs a new video for the verified cast/);
+    await atomicWriteJson(summaryPath(root, slug, id), rendered);
+    expect(renderCalls).toHaveLength(1);
+    await atomicWriteJson(roleAssignmentsPath(root, slug), [{ ...verification, entityId: people[1]!.id }]);
+    await expect(visuals.video(slug, id)).rejects.toThrow(/artwork for the verified cast/);
+    await expect(selectSummaryVideo(root, slug, id)).rejects.toThrow(/artwork for the verified cast/);
+    expect(renderCalls).toHaveLength(1);
   });
 
   it("preserves the approved summary image and metadata on successful and failed replacements", async () => {

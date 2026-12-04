@@ -1,3 +1,4 @@
+import { bindSceneRoles, hasRoleCast, loadRoleAssignments, prepareRoleCastDraft, requireVerifiedSceneRoles, scopeRoleContinuity } from "../scenes/role-cast.js";
 import { MOTION_SAMPLE_VERSION } from "./motion-tools.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
@@ -79,7 +80,11 @@ export async function motionAssetBinding(root: string, slug: string, target: Mot
     const overlay = await readJsonIfExists(join(directory, "visual-continuity-manual.json"));
     continuity = resolveVisualContinuity({ scenes: summary.scenePlan!.scenes.filter(s => !s.disabled).map(s => ({ id: s.id, sequence: s.sequence, appearanceChapter: s.overrides?.appearanceChapter, location: s.location, visualChanges: s.visualChanges, contentFingerprint: fingerprint(sceneEditableState(s)) })), manualOverrides: overlay ? importOverlay(overlay) : undefined }).perScene.find(s => s.sceneId === scene.id);
   }
-  const resolved = resolveVisualCanonPrompt({ scene: effectiveScene, story, bible, visualProfiles: profiles, artDirection, chapter, frameState: continuity?.endState, visualContinuity: continuity ? renderSceneContinuity(continuity) : undefined });
+  const draft = prepareRoleCastDraft(effectiveScene, bible.canonicalEntities);
+  const roles = bindSceneRoles(scene, bible.canonicalEntities, await loadRoleAssignments(root, slug), target.chapter, target.summaryId);
+  requireVerifiedSceneRoles(scene, roles.unresolved);
+  if (hasRoleCast(draft)) continuity = scopeRoleContinuity(continuity, roles.scene, bible.canonicalEntities);
+  const resolved = resolveVisualCanonPrompt({ scene: { ...roles.scene, direction: effectiveScene.direction }, story, bible, visualProfiles: profiles, artDirection, chapter, frameState: continuity?.endState, visualContinuity: continuity ? renderSceneContinuity(continuity) : undefined });
   return fingerprint({ version: "motion-binding-v1", scene: sceneArtworkContentState(scene), narration: scene.narrationText, source: scene.artwork.imageFingerprint, resolved: resolved.resolvedPromptFingerprint });
 }
 export function motionAssetReady(asset: MotionAsset, binding: string) {

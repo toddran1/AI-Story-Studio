@@ -9,7 +9,7 @@ import { readJsonIfExists } from "../storage/story-files.js";
 import { normalizeEntityName } from "./updater.js";
 import { rebuildStoryBibleBeforeChapter } from "./rebuild.js";
 import { boundedMinorReferenceEvidence } from "./minor-reference-evidence.js";
-import { effectiveEntityIdentity, normalizeAliasSpelling, uniqueIdentityNames } from "./entity-identity.js";
+import { effectiveEntityIdentity, hasUnverifiedSharedTitle, normalizeAliasSpelling, uniqueIdentityNames } from "./entity-identity.js";
 
 const overrideSchema = z.object({ canonicalName: z.string().trim().min(1).max(300).optional(), type: canonicalEntitySchema.shape.type.optional(), aliases: z.array(z.string().trim().min(1).max(300)).max(100).optional(), canonicalNameLocked: z.boolean().optional(), notes: z.string().max(10_000).optional(), status: z.string().max(500).optional(), preferredNarrationName: z.string().trim().min(1).max(300).nullable().optional(), aliasNarrationRules: canonicalEntitySchema.shape.aliasNarrationRules.removeDefault().optional(), localizedNaming: localizedNamingSchema.nullable().optional(), pronunciation: canonicalEntitySchema.shape.pronunciation.unwrap().nullable().optional(), visualProfilePolicy: canonicalEntitySchema.shape.visualProfilePolicy.optional(), snapshot: canonicalEntitySchema.optional(), updatedAt: z.string() });
 const manualMergeSchema = z.object({ id: z.string().uuid(), targetEntityId: z.string(), sourceEntityIds: z.array(z.string()).min(1), targetName: z.string().optional(), sourceNames: z.array(z.string()).optional(), reason: z.string().min(1), kind: z.enum(["standard", "narration_rendering_duplicate"]).default("standard"), createdAt: z.string(), undoneAt: z.string().optional() });
@@ -385,6 +385,7 @@ export async function mergeCanonicalEntities(root: string, slug: string, base: S
   const target = effective.bible.canonicalEntities.find((item) => item.id === targetEntityId);
   for (const id of ids) {
     const source = effective.bible.canonicalEntities.find((item) => item.id === id);
+    if (target && source && hasUnverifiedSharedTitle(target, source)) throw new Error("A shared title cannot identify a merge. Use a scoped role assignment or establish a specific identity first.");
     if (target && source && namingMappingConflict(target, source)) throw new Error("Conflicting narration naming mappings; resolve the preferred/localized names in the entity editor before merging");
     if (options.kind === "narration_rendering_duplicate" && target && source) {
       const renderings = [target.preferredNarrationName, target.localizedNaming?.fullName, target.localizedNaming?.shortName, ...target.aliasNarrationRules.filter((rule) => rule.behavior === "custom").map((rule) => rule.replacement)];

@@ -1,3 +1,8 @@
+import { chapterRevealFrame, loadIdentityReveals, scopeIdentityBible, showsHiddenIdentity, type IdentityReveal } from "../story-bible/identity-reveals.js";
+import { summaryRevealFrame } from "../summaries/reveal-frame.js";
+import { summaryPath } from "../summaries/service.js";
+import { summarySchema } from "../summaries/types.js";
+import { bindSceneRoles, loadRoleAssignments, scopeRoleFrameState, type SceneCastRequest } from "../scenes/role-cast.js";
 import { resolveChapterVisualContinuity } from "./continuity.js";
 import type { VisualContinuityState } from "./continuity-state.js";
 import { matchingIndividualCreatureEra } from "./creature-look.js";
@@ -27,7 +32,10 @@ export type ArtworkVisualPreflightEntity = {
   missingCreatureForms?: string[];
 };
 
+export type CastReview = { sceneId: string; chapter?: number; summaryId?: string; title: string; slot: number };
+
 export type ArtworkVisualPreflight = {
+  castReviews: CastReview[];
   ready: boolean;
   entities: ArtworkVisualPreflightEntity[];
   requiresDecision: ArtworkVisualPreflightEntity[];
@@ -40,17 +48,50 @@ export type ArtworkVisualPreflight = {
 export async function inspectArtworkVisualPreflightForScenes(options: {
   root: string;
   slug: string;
-  candidates: readonly { id: string; scene: Scene; chapter?: number; frameState?: VisualContinuityState }[];
+  candidates: readonly { id: string; scene: Scene; chapter?: number; summaryId?: string; frameState?: VisualContinuityState; castRequests?: readonly SceneCastRequest[] }[];
   allowUnprofiledEntityIds?: readonly string[];
   context?: { bible: Awaited<ReturnType<typeof loadStoryBibleWithCanonicalOverlay>>; visualProfiles: Awaited<ReturnType<typeof loadVisualProfiles>> };
 }): Promise<ArtworkVisualPreflight> {
-  const [bible, profiles] = options.context ? [options.context.bible, options.context.visualProfiles] : await Promise.all([
+  const [fullBible, fullProfiles] = options.context ? [options.context.bible, options.context.visualProfiles] : await Promise.all([
     loadStoryBibleWithCanonicalOverlay(options.root, options.slug),
     loadVisualProfiles(options.root, options.slug),
   ]);
   const allowed = new Set(options.allowUnprofiledEntityIds ?? []);
   const byEntity = new Map<string, ArtworkVisualPreflightEntity>();
-  for (const { id, scene, chapter, frameState } of options.candidates) {
+  const castReviews: CastReview[] = [];
+  const [roles, reveals] = await Promise.all([
+    loadRoleAssignments(options.root, options.slug), loadIdentityReveals(options.root, options.slug),
+  ]);
+  const scopes = new Map<string, (scene: Scene) => readonly IdentityReveal[]>();
+  async function sceneScope(scene: Scene, chapter?: number, summaryId?: string) {
+    if (!reveals.length || (!chapter && !summaryId)) return [];
+    const key = summaryId ?? String(chapter);
+    let scope = scopes.get(key);
+    if (!scope) {
+      if (summaryId) {
+        const summary = summarySchema.parse(await readJsonIfExists(summaryPath(options.root, options.slug, summaryId)));
+        scope = await summaryRevealFrame(options.root, options.slug, summary, reveals, true);
+      } else {
+        scope = await chapterRevealFrame(options.root, options.slug, chapter!, reveals, true);
+      }
+      scopes.set(key, scope);
+    }
+    return scope(scene);
+  }
+  for (const { id, scene: original, chapter, frameState: inherited, summaryId, castRequests } of options.candidates) {
+    if (original.disabled) continue;
+    const hidden = await sceneScope(original, chapter, summaryId);
+    const bible = scopeIdentityBible(fullBible, hidden);
+    const profiles = hidden.length
+      ? Object.fromEntries(Object.entries(fullProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
+      : fullProfiles;
+    const { scene, requests, castFingerprint } = bindSceneRoles(original, bible.canonicalEntities, roles, chapter, summaryId);
+    const pending = castRequests ?? requests;
+    if (pending.length) {
+      castReviews.push(...pending.map(({ title, slot }) => ({ sceneId: original.id, chapter: summaryId ? undefined : chapter, summaryId, title, slot })));
+      continue;
+    }
+    const frameState = hidden.length ? undefined : castFingerprint ? scopeRoleFrameState(inherited, scene, bible.canonicalEntities) : inherited;
     const worn = wornSceneItems(scene, bible, profiles, scene.overrides?.appearanceChapter ?? chapter, frameState);
     for (const entity of resolveVisuallyRelevantCanonicalEntities(scene, bible, profiles, chapter, frameState)) {
       if (!shouldUseVisualProfileForEntity(scene, entity)) continue;
@@ -90,13 +131,15 @@ export async function inspectArtworkVisualPreflightForScenes(options: {
     (entity.state === "missing_profile" || entity.state === "draft_profile") && !allowed.has(entity.entityId),
   );
   return {
-    ready: requiresDecision.length === 0,
+    ready: requiresDecision.length === 0 && castReviews.length === 0,
+    castReviews,
     entities,
     requiresDecision,
     fingerprint: fingerprint({
       candidates: options.candidates.map(({ id }) => id),
       entities: entities.map(({ entityId, state, policy, profileId, profileRevision, affectedSceneIds }) => ({ entityId, state, policy, profileId, profileRevision, affectedSceneIds })),
       allowed: [...allowed].sort(),
+      ...(castReviews.length ? { castReviews } : {}),
     }),
   };
 }
@@ -109,9 +152,10 @@ export async function inspectArtworkVisualPreflight(options: {
   chapters: number[];
   sceneId?: string;
   sceneIds?: readonly string[];
+  castRequests?: ReadonlyMap<string, readonly SceneCastRequest[]>;
   allowUnprofiledEntityIds?: readonly string[];
 }): Promise<ArtworkVisualPreflight> {
-  const candidates: Array<{ id: string; scene: Scene; chapter: number; frameState?: VisualContinuityState }> = [];
+  const candidates: Array<{ id: string; scene: Scene; chapter: number; frameState?: VisualContinuityState; castRequests?: readonly SceneCastRequest[] }> = [];
   for (const chapter of options.chapters) {
     const raw = await readJsonIfExists(storyPaths(options.root, options.slug, chapter).scenesManifest);
     if (!raw) continue;
@@ -124,7 +168,7 @@ export async function inspectArtworkVisualPreflight(options: {
     const { resolved } = await resolveChapterVisualContinuity({ root: options.root, slug: options.slug, chapter, manifest });
     const states = new Map(resolved.perScene.map(entry => [entry.sceneId, entry.endState]));
     for (const scene of scenes) {
-      candidates.push({ id: `${chapter}:${scene.id}`, scene, chapter, frameState: states.get(scene.id) });
+      candidates.push({ id: `${chapter}:${scene.id}`, scene, chapter, castRequests: options.castRequests?.get(scene.id), frameState: states.get(scene.id) });
     }
   }
   return inspectArtworkVisualPreflightForScenes({ root: options.root, slug: options.slug, candidates, allowUnprofiledEntityIds: options.allowUnprofiledEntityIds });

@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { LLMRouter } from "../src/llm/router.js";
 import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
 import { storyPaths } from "../src/storage/paths.js";
-import { SummaryService } from "../src/summaries/service.js";
+import { StudioOperations } from "../apps/server/operations.js";
+import { loadEnvironment } from "../src/config/env.js";
+import { summarySchema } from "../src/summaries/types.js";
+import { fileFingerprint } from "../src/utils/file-fingerprint.js";
+import { fingerprint } from "../src/utils/hash.js";
+import { SummaryService, summaryPath } from "../src/summaries/service.js";
 import { MockLLM, testStory } from "./helpers.js";
 import { describe, expect, it } from "vitest";
 import { sceneSchema } from "../src/scenes/types.js";
@@ -83,6 +88,64 @@ describe("Yixue's identity reveal", () => {
     expect(() => verifySceneReveal(other, narration, [link], 135)).not.toThrow();
     expect(() => verifySceneReveal({ ...other, characters: ["Yixue", "Other Skeleton"] }, narration, [link], 135)).not.toThrow();
     expect(() => verifySceneReveal({ ...other, characters: ["Yixue", "Other Skeleton"], visualPrompt: "Yixue has a blue flame in its chest." }, narration, [link], 135)).toThrow();
+  });
+
+  it("checks cast review options and saves against chapter and recap reveal timing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "reveal-cast-review-"));
+    try {
+      const story = testStory();
+      const slug = story.slug;
+      const paths = storyPaths(root, slug, 136);
+      const now = new Date().toISOString();
+      const bible = emptyStoryBible();
+      bible.canonicalEntities = [
+        canonicalEntitySchema.parse({ id: link.personaId, type: "character", canonicalName: "Yixue", firstAppearance: 131, lastKnownAppearance: 136 }),
+        canonicalEntitySchema.parse({ id: link.identityId, type: "character", canonicalName: "Lich King", firstAppearance: 136, lastKnownAppearance: 140 }),
+      ];
+      await atomicWriteJson(paths.storyConfig, story);
+      await atomicWriteJson(paths.bible, bible);
+      await atomicWriteJson(identityRevealPath(root, slug), [link]);
+      await atomicWrite(paths.narration, narration);
+      await atomicWrite(paths.audio, "alignment fixture audio");
+      const audioFingerprint = await fileFingerprint(paths.audio);
+      const metrics = { matchedWordPercentage: 100, matchedWordCount: aligned.length, unmatchedWordCount: 0, alignmentDurationSeconds: 28, audioDurationSeconds: 28 };
+      await atomicWriteJson(paths.alignment, { version: 1, chapter: 136, mode: "aligned", engine: "local-test", engineVersion: "1",
+        createdAt: now, audioFingerprint, narrationFingerprint: fingerprint(narration), inputFingerprint: "test", metrics, words: aligned });
+      const word = visualRevealWord(narration, link, 136);
+      const opening = sceneSchema.parse({ id: "scene-001", characters: ["Captain"], narrationText: "Yixue smiled.",
+        narrationStartWord: 0, narrationEndWord: word, summary: "The Captain smiles.", visualPrompt: "The Captain smiles.", startSeconds: 0, endSeconds: 4, artwork: {} });
+      const afterReveal = sceneSchema.parse({ ...opening, id: "scene-002", narrationStartWord: word,
+        narrationEndWord: aligned.length, narrationText: aligned.slice(word).map(item => item.text).join(" "), startSeconds: 4, endSeconds: 24 });
+      const flashback = sceneSchema.parse({ ...opening, id: "scene-003", startSeconds: 24, endSeconds: 28, overrides: { appearanceChapter: 135 } });
+      const plan = { version: 1, chapter: 136, durationSeconds: 28, planningFingerprint: "test", planner: { provider: "openai", model: "fake", promptVersion: "test" },
+        createdAt: now, updatedAt: now, manualRevision: 0, manuallyEdited: false, scenes: [opening, afterReveal, flashback] };
+      await atomicWriteJson(paths.scenesManifest, plan);
+      const id = "sum_12345678-1234-1234-1234-123456789abc";
+      await atomicWriteJson(summaryPath(root, slug, id), summarySchema.parse({
+        id, storyId: slug, title: "Recap", chapters: [135, 136, 137], summaryType: "brief", sourceMode: "translated",
+        targetLength: { words: 100 }, text: narration, status: "complete", origin: "manual", createdAt: now, updatedAt: now,
+        provenance: { model: { provider: "openai", model: "fake" }, promptVersion: "test", chapterSources: [], levels: [] },
+        narration: { status: "current", inputFingerprint: "test", text: narration },
+        scenePlan: { ...plan, chapter: undefined, sourceType: "summary", sourceId: id, sourceChapters: [135, 136, 137] },
+      }));
+
+      const operations = new StudioOperations(root, loadEnvironment({}));
+      const report = await operations.getRoleCastReview(slug);
+      for (const row of [report.scenes.find(row => "chapter" in row && row.sceneId === opening.id),
+        report.scenes.find(row => "chapter" in row && row.sceneId === flashback.id),
+        report.scenes.find(row => "summaryId" in row && row.sceneId === opening.id)]) {
+        expect(row?.ineligibleEntityIds).toContain(link.identityId);
+        const target = row && "chapter" in row ? { chapter: row.chapter } : { summaryId: id };
+        await expect(operations.saveRoleAssignment(slug, { ...target, sceneId: row!.sceneId, sceneAnchor: row!.sceneAnchor,
+          title: "Captain", slot: 0, entityId: link.identityId })).rejects.toThrow(/identity is available in this scene/);
+      }
+      const later = report.scenes.find(row => "chapter" in row && row.sceneId === afterReveal.id)!;
+      expect(later.ineligibleEntityIds).not.toContain(link.identityId);
+      await expect(operations.saveRoleAssignment(slug, { chapter: 136, sceneId: later.sceneId, sceneAnchor: later.sceneAnchor,
+        title: "Captain", slot: 0, entityId: link.identityId })).resolves.toHaveProperty("id");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("keeps reveal beats in order across a recap and checks the recap's own audio clock", () => {
