@@ -4,7 +4,7 @@ import type { Story } from "../domain/story.js";
 import type { PronunciationRule } from "../domain/pronunciation-dictionary.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const PRONUNCIATION_DICTIONARY_VERSION = "story-pronunciation-dictionary-v2-entity-names";
+export const PRONUNCIATION_DICTIONARY_VERSION = "story-pronunciation-dictionary-v3-partial-tones";
 export type PronunciationPolicy = { sourceLanguage?: string; sourceLanguagePronunciation?: boolean; pronunciationDictionary?: PronunciationRule[] };
 export function storyPronunciationPolicy(story: Story): PronunciationPolicy {
   return { sourceLanguage: story.sourceLanguage, sourceLanguagePronunciation: story.pipeline.tts.sourceLanguagePronunciation, pronunciationDictionary: story.pipeline.tts.pronunciationDictionary };
@@ -29,7 +29,7 @@ function entityNames(entity: CanonicalEntity) {
     ...entity.aliasNarrationRules.map(rule => rule.replacement)].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
 }
 /** A custom form can be an explicit request for the source pronunciation,
- * written with tone marks. Keep other custom spellings under manual control. */
+ * written with some or all tone marks. Keep deliberate alternate readings. */
 export function sourceBackedToneMarkedName(entity: CanonicalEntity, policy: PronunciationPolicy): string | undefined {
   const value = entity.pronunciation;
   const custom = value?.customPronunciation?.normalize("NFC");
@@ -40,7 +40,8 @@ export function sourceBackedToneMarkedName(entity: CanonicalEntity, policy: Pron
   const reading = pinyin(entity.originalName, { toneType: "symbol", type: "array",
     surname: entity.type === "character" ? "head" : "off", toneSandhi: false, traditional: true }).join("");
   const compact = (name: string) => name.toLowerCase().replace(/[ \t]+/gu, "");
-  return compact(reading) === compact(custom) ? custom : undefined;
+  const compatibleReading = new RegExp(`^${optionalPinyinTonePattern(compact(reading))}$`, "u");
+  return compatibleReading.test(compact(custom)) ? custom : undefined;
 }
 
 /** Derived guidance is deliberately limited to source-backed Mandarin transliterations.

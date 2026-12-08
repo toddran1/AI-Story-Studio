@@ -892,6 +892,7 @@ export const TTS_ISSUE_LABELS: Record<TtsQualityIssueType, string> = {
   unexpected_silence: "Unexpected silence",
   invalid_audio: "Unreadable audio",
   transcription_failed: "Segment could not be transcribed",
+  mandarin_tone_mismatch: "Possible Mandarin tone mismatch",
 };
 
 export function ttsIssueLabel(type: TtsQualityIssueType): string {

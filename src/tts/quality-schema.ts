@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /** Browser-safe TTS quality shapes shared by summaries and server processing. */
 export const ttsQualityIssueTypeSchema = z.enum([
-  "unexpected_speech", "unexpected_vocalization", "segment_start_mismatch", "missing_speech", "repetition", "truncated", "suspected_gibberish",
+  "mandarin_tone_mismatch", "unexpected_speech", "unexpected_vocalization", "segment_start_mismatch", "missing_speech", "repetition", "truncated", "suspected_gibberish",
   "abnormal_duration", "unexpected_silence", "invalid_audio", "transcription_failed",
 ]);
 export type TtsQualityIssueType = z.infer<typeof ttsQualityIssueTypeSchema>;

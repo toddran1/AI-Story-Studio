@@ -30,11 +30,11 @@ describe("story-wide pronunciation dictionary", () => {
     const text = "Xú Tianxiang met the Xú family. Tianxiang left.";
     const result = await provider.synthesize({ ...base, text });
     expect(result.segmentTexts?.join(" ")).toContain("Xú Tianxiang");
-    expect(fish.bodies[0].text).toContain(`${phoneme("xu2")} Tianxiang`);
+    expect(fish.bodies[0].text).toContain(`${phoneme("xu2")}${phoneme("tian1")}${phoneme("xiang2")}`);
     expect(fish.bodies[0].text).toContain(`the ${phoneme("xu2")} family`);
     expect(fish.bodies[0].text).not.toContain("Xú Xú");
     await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
-    expect(fish.bodies[1].text).toContain(`${phoneme("xu2")} Tianxiang`);
+    expect(fish.bodies[1].text).toContain(`${phoneme("xu2")}${phoneme("tian1")}${phoneme("xiang2")}`);
     expect(provider.pronunciationFingerprint?.(text)).toBeTruthy();
     expect(provider.pronunciationFingerprint?.("The family left.")).toBeUndefined();
   });
@@ -51,6 +51,26 @@ describe("story-wide pronunciation dictionary", () => {
     await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
     expect(fish.bodies[1].text).toBe(fish.bodies[0].text);
     expect(provider.pronunciationFingerprint?.("Xú Tianwang arrived.")).toBeTruthy();
+  });
+
+  it("uses consistent source-backed syllables across names and keeps intentional alternate tones", async () => {
+    const fish = mockFish();
+    const entities = [
+      entity("Ye Xiaotian", "叶啸天"),
+      entity("Hantian", "撼天", { id: "ent_abcdef0123456789abcdef01" }),
+      entity("Xu Tianhao", "徐天豪", { id: "ent_abcdef0123456789abcdef02",
+        pronunciation: { mode: "custom", customPronunciation: "Xú Tianhao", source: "manual" } }),
+      entity("Xu Tianwang", "徐天王", { id: "ent_abcdef0123456789abcdef03",
+        pronunciation: { mode: "custom", customPronunciation: "Xú Tiànwáng", source: "manual" } }),
+    ];
+    const { provider } = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: entities, pronunciationPolicy: policy });
+    const text = "Ye Xiaotian met Hantian. Xu Tianhao and Xu Tianwang followed.";
+    const result = await provider.synthesize({ ...base, text });
+    const name = (...sounds: string[]) => sounds.map(phoneme).join("");
+    const expected = `${name("ye4", "xiao4", "tian1")} met ${name("han4", "tian1")}. ${name("xu2", "tian1", "hao2")} and ${phoneme("xu2")} Tiànwáng followed.`;
+    expect(fish.bodies[0].text).toBe(expected);
+    await provider.synthesize({ ...base, text: result.segmentTexts![0]!, exactChunk: true });
+    expect(fish.bodies[1].text).toBe(expected);
   });
 
   it("keeps a manual plain pinyin pronunciation across whole-name spelling variants", async () => {

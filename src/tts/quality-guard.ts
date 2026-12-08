@@ -1,3 +1,4 @@
+import { checkMandarinTones } from "./mandarin-tone-check.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { FfmpegTools } from "../audio/ffmpeg.js";
 import { atomicWrite } from "../storage/atomic-write.js";
 import { fingerprint } from "../utils/hash.js";
 import { logger } from "../utils/logger.js";
-import { FISH_S2_CONTROL_CUES } from "./fish/control-cues.js";
+import { FISH_S2_CONTROL_CUES, isFishS2Model } from "./fish/control-cues.js";
 import type { TTSProvider } from "./provider.js";
 import { type TTSRequest, type TTSResult, type TtsQualityProgress, safeProgress } from "./types.js";
 import { scanVocalizations } from "./vocalizations.js";
@@ -355,6 +356,7 @@ export type QualityGuardOptions = {
   thresholds?: Partial<QualityThresholds>;
   /** Injectable for tests; defaults to ffprobe on the temporary segment file. */
   durationProbe?: (audioPath: string) => Promise<number | undefined>;
+  toneCheck?: typeof checkMandarinTones;
   toleratedTerms?: (expectedText: string) => Array<{ surface: string; spoken: string }>;
   onQualityProgress?: (progress: TtsQualityProgress) => void;
 };
@@ -439,6 +441,10 @@ export class QualityGuardTTSProvider implements TTSProvider {
     const { request, expectedText, index, segments, directory, maxAttempts, usage, totalChunks, onQualityProgress } = context;
     const configuredIntensity = request.deliveryIntensity ?? "restrained";
     const attempts: TtsQualityAttempt[] = [];
+    const toneRules = isFishS2Model(request.model) ? this.inner.mandarinRules?.(expectedText) ?? [] : [];
+    let toneRetry = false;
+    let suspectTones: string[] = [];
+    const attemptLimit = toneRules.length ? Math.min(2, maxAttempts) : maxAttempts;
     const initialAudio = segments[index]!;
     const audioFingerprint = fingerprint(Buffer.from(initialAudio).toString("base64"));
     if (!initialAudio.byteLength) {
@@ -451,7 +457,7 @@ export class QualityGuardTTSProvider implements TTSProvider {
     }
     let current = initialAudio;
     let best: { audio: Uint8Array; score: number; transcription?: string; issues: TtsQualityIssue[] } = { audio: current, score: -1, issues: [] };
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= attemptLimit; attempt++) {
       const path = join(directory, `segment-${String(index + 1).padStart(4, "0")}-attempt-${attempt}.mp3`);
       await atomicWrite(path, current);
       let observations: AlignmentObservation[];
@@ -463,7 +469,7 @@ export class QualityGuardTTSProvider implements TTSProvider {
         attempts.push({ attempt, settings: { deliveryIntensity: deliveryIntensityForAttempt(request.deliveryIntensity, attempt) }, status: "unverified", issues: [{ type: "transcription_failed", severity: 0.5, detail: error instanceof Error ? error.message.slice(0, 300) : String(error) }] });
         const finalAudio = best.score >= 0 ? best.audio : current;
         segments[index] = finalAudio;
-        return { index, expectedText, audioFingerprint: fingerprint(Buffer.from(finalAudio).toString("base64")), transcription: best.transcription, score: best.score >= 0 ? best.score : undefined, status: "unverified", issues: attempts.at(-1)!.issues, attempts, finalAttempt: attempt };
+        return { index, expectedText, audioFingerprint: fingerprint(Buffer.from(finalAudio).toString("base64")), transcription: best.transcription, score: best.score >= 0 ? best.score : undefined, status: toneRetry ? "verified" : "unverified", issues: toneRetry ? best.issues : attempts.at(-1)!.issues, attempts, finalAttempt: attempt };
       }
       const durationSeconds = this.options.durationProbe ? await this.options.durationProbe(path).catch(() => undefined) : undefined;
       const allowedVocalizations = authorizedVocalizations(expectedText);
@@ -476,14 +482,29 @@ export class QualityGuardTTSProvider implements TTSProvider {
       logger.debug({ event: "tts.quality.segment_comparison", segment: index + 1, attempt, expectedText, transcription,
         score: comparison.score, issues: comparison.issues.map((issue) => issue.type), ...comparison.diagnostics,
         deliveryIntensity: deliveryIntensityForAttempt(request.deliveryIntensity, attempt) });
+      const assessed = toneRules.length ? await (this.options.toneCheck ?? checkMandarinTones)(path, toneRules, observations).catch(() => undefined) : undefined;
+      const mismatches = assessed?.filter(item => item.mismatch);
+      const speechPass = comparison.score >= (this.options.thresholds?.passScore ?? defaultQualityThresholds.passScore) && !comparison.issues.some(criticalIssue);
+      if (mismatches?.length) {
+        comparison.issues.push({ type: "mandarin_tone_mismatch", severity: .5,
+          detail: [...new Set(mismatches.map(item => `${item.name} (${item.syllable})`))].join(", ").slice(0, 500) });
+      }
+      const toneKey = (item: { name: string; syllable: string }) => `${item.name.toLowerCase()}:${item.syllable}`;
+      if (toneRetry && (!speechPass || mismatches?.length || !suspectTones.every(key => assessed?.some(item => toneKey(item) === key)))) {
+        segments[index] = best.audio;
+        attempts.push({ attempt, settings: { deliveryIntensity: "none" }, status: "unverified", score: comparison.score, issues: comparison.issues });
+        return { index, expectedText, audioFingerprint: fingerprint(Buffer.from(best.audio).toString("base64")), transcription: best.transcription, score: best.score, status: "verified", issues: best.issues, attempts, finalAttempt: attempt };
+      }
       if (comparison.score > best.score) best = { audio: current, score: comparison.score, transcription, issues: comparison.issues };
       const settings = { deliveryIntensity: deliveryIntensityForAttempt(request.deliveryIntensity, attempt) };
-      if (comparison.score >= (this.options.thresholds?.passScore ?? defaultQualityThresholds.passScore) && !comparison.issues.some(criticalIssue)) {
+      toneRetry = speechPass && Boolean(mismatches?.length) && attempt === 1 && attempt < attemptLimit;
+      if (toneRetry) suspectTones = mismatches!.map(toneKey);
+      if (speechPass && !toneRetry) {
         attempts.push({ attempt, settings, status: "pass", score: comparison.score, issues: comparison.issues });
         segments[index] = current;
         return { index, expectedText, audioFingerprint: fingerprint(Buffer.from(current).toString("base64")), transcription, score: comparison.score, status: "verified", issues: comparison.issues, attempts, finalAttempt: attempt };
       }
-      if (attempt >= maxAttempts) {
+      if (attempt >= attemptLimit) {
         attempts.push({ attempt, settings, status: "needs_review", score: comparison.score, issues: comparison.issues });
         logger.warn({ event: "tts.quality.segment_needs_review", segment: index + 1, attempts: attempt,
           issues: best.issues.map((issue) => issue.type), expectedText, transcription: best.transcription }, "TTS segment could not be verified after bounded retries");
@@ -491,10 +512,10 @@ export class QualityGuardTTSProvider implements TTSProvider {
         segments[index] = best.audio;
         return { index, expectedText, audioFingerprint: fingerprint(Buffer.from(best.audio).toString("base64")), transcription: best.transcription, score: best.score >= 0 ? best.score : undefined, status: "needs_review", issues: best.issues, attempts, finalAttempt: attempt };
       }
-      const repair = comparison.issues.some((issue) => issue.type === "segment_start_mismatch") && attempt === 1
+      const repair = !toneRules.length && comparison.issues.some((issue) => issue.type === "segment_start_mismatch") && attempt === 1
         ? splitOpeningSentenceForTTSRepair(expectedText) : undefined;
       const retryText = repair ?? [expectedText];
-      const retryIntensity = repair ? "none" : deliveryIntensityForAttempt(request.deliveryIntensity, attempt + 1);
+      const retryIntensity = repair || toneRetry ? "none" : deliveryIntensityForAttempt(request.deliveryIntensity, attempt + 1);
       if (repair) logger.debug({ event: "tts.quality.segment_start_repair", segment: index + 1, attempt: attempt + 1,
         originalCharacters: expectedText.length, repairChunks: repair.length, firstChunkText: repair[0] });
       const repairedAudio: Uint8Array[] = [];
@@ -508,7 +529,11 @@ export class QualityGuardTTSProvider implements TTSProvider {
       });
       for (const text of retryText) {
         const retried = await this.inner.synthesize({ ...request, text, exactChunk: true,
-          deliveryIntensity: retryIntensity, maxCharsPerRequest: request.maxCharsPerRequest });
+          deliveryIntensity: retryIntensity, ...(toneRules.length ? { singleAttempt: true } : {}), maxCharsPerRequest: request.maxCharsPerRequest }).catch(error => {
+          if (!toneRetry) throw error;
+          return undefined;
+        });
+        if (!retried) break;
         usage.providerRequests += retried.providerRequests ?? retried.segments.length;
         usage.requestIds.push(...(retried.requestIds ?? []));
         retryRequestIds.push(...(retried.requestIds ?? []));
@@ -526,6 +551,10 @@ export class QualityGuardTTSProvider implements TTSProvider {
         deliveryIntensity: retryIntensity, requestId, expectedText, repairChunks: retryText.length });
       attempts.push({ attempt, settings, status: "retry", score: comparison.score, issues: comparison.issues, ...(requestId ? { requestId } : {}) });
       const replacement = concat(repairedAudio);
+      if (!replacement.byteLength && toneRetry) {
+        attempts.push({ attempt: attempt + 1, settings: { deliveryIntensity: "none" }, status: "unverified", issues: [] });
+        return { index, expectedText, audioFingerprint, transcription: best.transcription, score: best.score, status: "verified", issues: best.issues, attempts, finalAttempt: attempt + 1 };
+      }
       if (!replacement.byteLength) {
         attempts.push({ attempt: attempt + 1, settings: { deliveryIntensity: deliveryIntensityForAttempt(request.deliveryIntensity, attempt + 1) }, status: "needs_review", issues: [{ type: "invalid_audio", severity: 1, detail: "Retry returned empty audio" }] });
         segments[index] = best.audio;

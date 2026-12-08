@@ -1,3 +1,5 @@
+import { assessMandarinPitch, mandarinToneTargets } from "../src/tts/mandarin-tone-check.js";
+
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1197,5 +1199,44 @@ describe("tts reliability and provenance hardening", () => {
       await guard(inner, transcriber).synthesize(request({ text, qualityGuard: false, providerQualityGuard: true }));
       expect(inner.calls[1]?.providerQualityGuard).toBe(true);
     });
+  });
+});
+
+describe("automatic Mandarin tone check", () => {
+  const text = "Ye Xiaotian followed Hantian into the courtyard.";
+  const rules = [
+    { text: "Ye Xiaotian", alphabet: "pinyin" as const, phonemes: "ye4 xiao4 tian1" },
+    { text: "Hantian", alphabet: "pinyin" as const, phonemes: "han4 tian1" },
+  ];
+  const targets = mandarinToneTargets(rules, say(text));
+  const firstTones = targets.filter(target => target.syllable === "tian1");
+
+  it("locates the two syllables and distinguishes a falling pitch from a stable pitch", () => {
+    expect(firstTones.map(target => target.name)).toEqual(["Ye Xiaotian", "Hantian"]);
+    const samples = new Int16Array(4 * 8000);
+    for (const target of firstTones) {
+      let phase = 0;
+      for (let i = 0; i < target.duration * 8000; i++) {
+        const frequency = target.name === "Hantian" ? 180 : 260 - 135 * i / (target.duration * 8000);
+        phase += 2 * Math.PI * frequency / 8000;
+        samples[Math.round(target.start * 8000) + i] = 9000 * Math.sin(phase);
+      }
+    }
+    expect(assessMandarinPitch(samples, firstTones)?.map(target => target.mismatch)).toEqual([true, false]);
+  });
+
+  it.each([true, false])("makes one request and only replaces the take when the same tones improve (%s)", async better => {
+    const inner = Object.assign(new ScriptedTTS((_input, call) => singleSegment(text, call === 1 ? "a" : "b")), {
+      mandarinRules: () => rules,
+    });
+    const transcriber = new FakeTranscriber(() => say(text));
+    const provider = guard(inner, transcriber, 5, {
+      toneCheck: async () => firstTones.map(target => ({ ...target, mismatch: inner.calls.length === 1 || !better })),
+    });
+    const result = await provider.synthesize(request({ text }));
+    expect(inner.calls).toHaveLength(2);
+    expect(inner.calls[1]).toMatchObject({ exactChunk: true, singleAttempt: true, deliveryIntensity: "none" });
+    expect(result.audio).toEqual(bytes(better ? "b" : "a"));
+    expect(result.quality?.status).toBe("verified");
   });
 });
