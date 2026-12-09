@@ -1,3 +1,5 @@
+import { fingerprint } from "../utils/hash.js";
+import { chapterSchema } from "../domain/chapter.js";
 import { needsContextualNameResolution, identitySpans, narrationNamePattern } from "../narration/name-scope.js";
 import { Story } from "../domain/story.js";
 import { CanonicalEntity, hasActivePronunciation } from "../domain/story-bible.js";
@@ -238,14 +240,23 @@ export async function runDeterministicQaChecks(deps: {
   narration: string;
 }): Promise<DeterministicQaResult> {
   const { root, story, chapter, source, translation, narration } = deps;
-  const [namingEntities, pronunciationEntities, acceptedContinuity] = await Promise.all([
+  const [namingEntities, pronunciationEntities, acceptedContinuity, metadata] = await Promise.all([
     loadNarrationNamingEntities(root, story.slug, { includeUnmapped: true }),
     loadPronunciationEntities(root, story.slug),
     loadAcceptedContinuity(root, story.slug),
+    readJsonIfExists(storyPaths(root, story.slug, chapter).chapterMeta),
   ]);
   const relevantNames = relevantNarrationNamingEntities(namingEntities, `${source}\n${translation}\n${narration}`, chapter, source);
   const effectiveNames = await loadSourceNameBridge({ root, slug: story.slug, chapter }, source, translation, relevantNames);
+  const terminology = chapterSchema.safeParse(metadata).data?.stages.translation.terminologyCheck;
+  const terminologyNotes: FreshQaDetection[] = terminology?.translationFingerprint === fingerprint(translation)
+    ? terminology.unresolved.map(({ sourceTerm, expected }) => ({
+      category: "terminology", severity: "warn", origin: "deterministic",
+      message: `The approved translation for “${sourceTerm}” was still unverified after an automatic retry.`,
+      evidence: `Source term: “${sourceTerm}”. Expected translation: “${expected}”.`,
+    })) : [];
   const detections: FreshQaDetection[] = [
+    ...terminologyNotes,
     ...namingDetections(effectiveNames, translation, narration),
     ...(story.qaPolicy.disabledRules.includes("duplicateParagraph") ? [] : duplicateParagraphDetections(translation, narration)),
     ...speechReadinessDetections(story, narration),

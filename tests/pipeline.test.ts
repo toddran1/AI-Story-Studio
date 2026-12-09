@@ -203,7 +203,7 @@ describe("chapter pipeline", () => {
     const ctx = await setup();
     await ctx.pipeline.run({ root: ctx.root, story: testStory(), chapter: 1, inputPath: ctx.input, stopAfter: "translation" });
     const metadata = JSON.parse(await readFile(ctx.paths.chapterMeta, "utf8"));
-    expect(TRANSLATION_PROMPT_VERSION).toBe("10");
+    expect(TRANSLATION_PROMPT_VERSION).toBe("11");
     expect(TRANSLATION_FINGERPRINT_VERSION).toBe("2");
     expect(metadata.stages.translation.promptVersion).toBe(TRANSLATION_PROMPT_VERSION);
     metadata.stages.translation.promptVersion = "2";

@@ -7,37 +7,115 @@ const sampleRate = 8000;
 const fold = (text: string) => text.normalize("NFD").replace(/[\u0300\u0301\u0304\u030C]/gu, "").normalize("NFC").toLowerCase();
 const words = (text: string) => fold(text).match(/[a-zü]+/gu) ?? [];
 
-export function mandarinToneTargets(rules: readonly PronunciationRule[], observations: readonly AlignmentObservation[]) {
-  const aligned = observations.map(word => {
-    const tokens = words(word.text);
-    return { ...word, token: tokens.length === 1 ? tokens[0] : undefined };
+/** Map script positions to transcript words. Names with a spelling error use
+ * the audio interval between the matched words immediately around the name. */
+function matchScript(script: string[], heard: Array<string | undefined>) {
+  const width = heard.length + 1;
+  const scores = new Uint16Array((script.length + 1) * width);
+  for (let i = script.length - 1; i >= 0; i--) {
+    for (let j = heard.length - 1; j >= 0; j--) {
+      const index = i * width + j;
+      scores[index] = script[i] === heard[j]
+        ? 1 + scores[index + width + 1]!
+        : Math.max(scores[index + width]!, scores[index + 1]!);
+    }
+  }
+  const matches = new Map<number, number>();
+  let i = 0, j = 0;
+  while (i < script.length && j < heard.length) {
+    const index = i * width + j;
+    if (script[i] === heard[j]) { matches.set(i++, j++); }
+    else if (scores[index + width]! >= scores[index + 1]!) i++;
+    else j++;
+  }
+  return matches;
+}
+
+function locateScript(observations: readonly AlignmentObservation[], expectedText: string) {
+  const script = words(expectedText.replace(/\[[^\]\n]+\]/gu, " "));
+  const aligned = observations.filter(word => Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > word.start)
+    .map(word => {
+      const tokens = words(word.text);
+      return { ...word, token: tokens.length === 1 ? tokens[0] : undefined };
+    });
+  if (!script.length || !aligned.length || script.length * aligned.length > 2_000_000) return undefined;
+  const matches = matchScript(script, aligned.map(word => word.token));
+  return { script, aligned, matches };
+}
+
+/** A shortened or repeated prefix is actionable only between the matching script
+ * anchors. A different ASR spelling is left to the independent acoustic check. */
+export function checkNameParts(names: readonly { name: string; parts: string[] }[], observations: readonly AlignmentObservation[], expectedText: string) {
+  const context = locateScript(observations, expectedText);
+  if (!context) return [];
+  const { script, aligned, matches } = context;
+  return names.flatMap(({ name, parts }) => {
+    const spelling = words(name);
+    const full = spelling.join("");
+    if (parts.length < 2 || parts.join("") !== full) return [];
+    return script.flatMap((_, occurrence) => {
+      if (!spelling.every((part, offset) => part === script[occurrence + offset])) return [];
+      const before = matches.get(occurrence - 1) ?? (occurrence === 0 ? -1 : undefined);
+      const after = matches.get(occurrence + spelling.length) ?? (occurrence + spelling.length === script.length ? aligned.length : undefined);
+      if (before === undefined || after === undefined || before < 0 && after === aligned.length || after <= before) return [];
+      if ([aligned[before], aligned[after]].some(anchor => anchor && (anchor.confidence ?? 0) < .7)) return [];
+      const window = aligned.slice(before + 1, after);
+      if (window.some(word => !word.token || (word.confidence ?? 0) < .7)) return [];
+      // An ASR gap long enough to contain speech is inconclusive.
+      if (!window.length && (before < 0 || after === aligned.length ||
+          aligned[after]!.start - aligned[before]!.end > .14)) return [];
+      const heard = window.map(word => word.token).join("");
+      const complete = heard === full;
+      // Check ordered subsets at syllable boundaries. A respelling such as
+      // "Xu Shu" is inconclusive rather than proof that a syllable was dropped.
+      let positions = new Set([0]);
+      for (const part of parts) {
+        positions = new Set([...positions, ...[...positions].flatMap(offset =>
+          heard.startsWith(part, offset) ? [offset + part.length] : [])]);
+      }
+      const shortened = !complete && positions.has(heard.length);
+      const repeated = heard !== full && parts.slice(1).some((_, index) =>
+        heard === parts.slice(0, index + 1).join("") + parts[index]!.repeat(parts.length - index - 1));
+      return complete || shortened || repeated ? [{ name, occurrence, complete }] : [];
+    });
   });
+}
+
+export function mandarinToneTargets(rules: readonly PronunciationRule[], observations: readonly AlignmentObservation[], expectedText: string) {
+  const context = locateScript(observations, expectedText);
+  if (!context) return [];
+  const { script, aligned, matches } = context;
   return rules.flatMap(rule => {
     if (rule.alphabet !== "pinyin") return [];
     const spelling = words(rule.text);
     const syllables = rule.phonemes.split(/\s+/u);
     if (!spelling.length || spelling.join("") !== syllables.map(part => fold(part.slice(0, -1))).join("")) return [];
-    return aligned.flatMap((_, index) => {
-      const match = aligned.slice(index, index + spelling.length);
-      if (!spelling.every((token, i) => token === match[i]?.token)) return [];
-      let next = 0;
-      return match.flatMap(word => {
-        const startIndex = next;
-        let length = 0;
-        while (next < syllables.length && length < word.token!.length) length += fold(syllables[next++]!.slice(0, -1)).length;
-        if (length !== word.token!.length || (word.confidence ?? 1) < .65) return [];
-        const count = next - startIndex;
-        const duration = (word.end - word.start) / count;
-        if (duration < .14 || duration > .65) return [];
-        return syllables.slice(startIndex, next).flatMap((syllable, i) => {
-          const tone = Number(syllable.at(-1));
-          // Third-tone sandhi and neutral tones need more context than word timestamps supply.
-          if (![1, 2, 4].includes(tone)) return [];
-          return [{ name: rule.text, syllable, tone, start: word.start + i * duration, duration }];
-        });
+    const occurrences = script.flatMap((_, index) =>
+      spelling.every((token, offset) => token === script[index + offset]) ? [index] : []);
+    return occurrences.flatMap(index => {
+      if (occurrences.some(other => other !== index && script[other - 1] === script[index - 1] &&
+          script[other + spelling.length] === script[index + spelling.length])) return [];
+      const first = matches.get(index);
+      const exact = first !== undefined && spelling.every((_, offset) => matches.get(index + offset) === first + offset && (aligned[first + offset]?.confidence ?? 1) >= .65);
+      const before = aligned[matches.get(index - 1) ?? -1];
+      const after = aligned[matches.get(index + spelling.length) ?? -1];
+      const anchored = before && after && (before.confidence ?? 1) >= .65 && (after.confidence ?? 1) >= .65;
+      const start = exact && occurrences.length === 1 ? aligned[first]!.start : anchored ? before.end : undefined;
+      const end = exact && occurrences.length === 1 ? aligned[first + spelling.length - 1]!.end : anchored ? after.start : undefined;
+      if (start === undefined || end === undefined) return [];
+      const duration = (end - start) / syllables.length;
+      if (duration < .13 || duration > .55) return [];
+      return syllables.flatMap((syllable, ordinal) => {
+        const tone = Number(syllable.at(-1));
+        if (![1, 2, 4].includes(tone)) return [];
+        return [{ name: rule.text, syllable, tone, occurrence: index, ordinal, start: start + ordinal * duration, duration }];
       });
     });
   });
+}
+
+export function splitSpokenName(name: string, phonemes?: string) {
+  return { name, parts: phonemes ? phonemes.split(/\s+/u).map(part => fold(part.slice(0, -1))) : words(name) };
 }
 
 function pitch(samples: Int16Array, center: number) {
@@ -70,8 +148,8 @@ export function conflictingTone(tone: number, semitoneChanges: readonly number[]
 
 /** Conservative pitch check over transcript timestamps. Weak or mixed pitch evidence
  * leaves the original take eligible. This does not infer pronunciation from spelling. */
-export async function checkMandarinTones(audioPath: string, rules: readonly PronunciationRule[], observations: readonly AlignmentObservation[]) {
-  const targets = mandarinToneTargets(rules, observations);
+export async function checkMandarinTones(audioPath: string, rules: readonly PronunciationRule[], observations: readonly AlignmentObservation[], expectedText: string) {
+  const targets = mandarinToneTargets(rules, observations, expectedText);
   if (!targets.length) return undefined;
   const { stdout } = await promisify(execFile)(process.env.FFMPEG_PATH || "ffmpeg",
     ["-v", "error", "-i", audioPath, "-ac", "1", "-ar", String(sampleRate), "-f", "s16le", "pipe:1"],

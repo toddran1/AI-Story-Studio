@@ -1,5 +1,6 @@
+import { splitSpokenName } from "./mandarin-tone-check.js";
 import { z } from "zod";
-import { buildPinyinSpellingMatcher, buildPronunciationDictionary, buildToneMarkedPinyinRules, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, optionalPinyinTonePattern, pinyinSpellingKey, sourceBackedToneMarkedName, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
+import { buildPinyinSpellingMatcher, buildPronunciationDictionary, buildToneMarkedPinyinRules, dictionaryForText, hasExplicitPronunciationGuidance, PRONUNCIATION_DICTIONARY_VERSION, optionalPinyinTonePattern, pinyinSpellingKey, pronunciationMatches, sourceBackedToneMarkedName, sourcePlaceRoot, splitPronunciationTitle, type PronunciationPolicy } from "./pronunciation-dictionary.js";
 import { pronunciationSchema, hasActivePronunciation, type CanonicalEntity, type EntityPronunciation } from "../domain/story-bible.js";
 import type { LLMProvider } from "../llm/provider.js";
 import type { StageModelConfig } from "../domain/provider.js";
@@ -59,12 +60,20 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
     return dictionaryForText(`${text}\n${spoken}`, pinyinRules);
   };
   const protectedTerms = entities.flatMap(entity => {
-    const configured = hasExplicitPronunciationGuidance(entity) && !sourceBackedToneMarkedName(entity, policy);
+    const placeRoot = sourcePlaceRoot(entity);
+    const pronunciation = entity.pronunciation;
+    const nativePlaceReading = pronunciation?.mode === "original_language" && !pronunciation.locked &&
+      !pronunciation.phoneticHint && !pronunciation.customPronunciation &&
+      dictionary.some(rule => rule.text === placeRoot && rule.alphabet === "pinyin");
+    const configured = hasExplicitPronunciationGuidance(entity) && !sourceBackedToneMarkedName(entity, policy) && !nativePlaceReading;
     return [
       ...(configured ? [entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, entity.pronunciation?.customPronunciation, entity.pronunciation?.phoneticHint] : []),
     ].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
   });
-  if (!dictionary.length && !pinyinRules.length && !entities.some(entity => hasActivePronunciation(entity.pronunciation))) return provider;
+  const knownNames = provider.name !== "fish" ? [] : [...new Set(entities.filter(entity => entity.type === "character" || entity.type === "location")
+    .flatMap(entity => [entity.canonicalName, entity.preferredNarrationName, entity.localizedNaming?.fullName])
+    .filter((name): name is string => Boolean(name && /\p{L}\s+\p{L}/u.test(name) && !isGenericCharacterLabel(name))))];
+  if (!dictionary.length && !pinyinRules.length && !knownNames.length && !entities.some(entity => hasActivePronunciation(entity.pronunciation))) return provider;
   return {
     name: provider.name, inputNormalizationVersion: provider.inputNormalizationVersion,
     pronunciationCapabilities: provider.pronunciationCapabilities,
@@ -72,6 +81,14 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
     vocalizationStrategy: provider.vocalizationStrategy?.bind(provider),
     resolveReferenceId: provider.resolveReferenceId?.bind(provider),
     validateConfiguration: () => provider.validateConfiguration(),
+    spokenNames: provider.name === "fish" ? text => {
+      const matched = new Map(knownNames.filter(name => pronunciationMatches(text, name).length)
+        .map(name => [name.toLowerCase(), splitSpokenName(name)]));
+      for (const rule of rulesForText(text, true)) if (rule.alphabet === "pinyin") {
+        matched.set(rule.text.toLowerCase(), splitSpokenName(rule.text, rule.phonemes));
+      }
+      return [...matched.values()];
+    } : undefined,
     mandarinRules: provider.name === "fish" ? text => rulesForText(text, true).filter(rule => rule.alphabet === "pinyin") : undefined,
     pronunciationFingerprint: text => { const rules = rulesForText(text); const pinyin = pinyinForText(text); return rules.length || pinyin.length ? fingerprint({ version: PRONUNCIATION_DICTIONARY_VERSION, rules, conflicts: rules.map(rule => conflicts[rule.text.toLowerCase()] ?? []), ...(pinyin.length ? { pinyin } : {}) }) : undefined; },
     prepareSegments: provider.prepareSegments ? request => provider.prepareSegments!({ ...request, pronunciation: request.exactChunk ? [] : (request.pronunciation ?? resolvePronunciations(request.text, entities)) }) : undefined,

@@ -4,7 +4,7 @@ import type { Story } from "../domain/story.js";
 import type { PronunciationRule } from "../domain/pronunciation-dictionary.js";
 import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
 
-export const PRONUNCIATION_DICTIONARY_VERSION = "story-pronunciation-dictionary-v3-partial-tones";
+export const PRONUNCIATION_DICTIONARY_VERSION = "story-pronunciation-dictionary-v4-spoken-place-roots";
 export type PronunciationPolicy = { sourceLanguage?: string; sourceLanguagePronunciation?: boolean; pronunciationDictionary?: PronunciationRule[] };
 export function storyPronunciationPolicy(story: Story): PronunciationPolicy {
   return { sourceLanguage: story.sourceLanguage, sourceLanguagePronunciation: story.pipeline.tts.sourceLanguagePronunciation, pronunciationDictionary: story.pipeline.tts.pronunciationDictionary };
@@ -24,8 +24,13 @@ export function splitPronunciationTitle(text: string) {
   return match ? { prefix: match[1]!, name: match[2]! } : undefined;
 }
 
+export function sourcePlaceRoot(entity: CanonicalEntity) {
+  if (entity.type !== "location" || !/市$/u.test(entity.originalName)) return undefined;
+  return /^(.*) City$/iu.exec(entity.canonicalName)?.[1];
+}
+
 function entityNames(entity: CanonicalEntity) {
-  return [entity.canonicalName, entity.originalName, ...entity.aliases, entity.preferredNarrationName, entity.localizedNaming?.fullName, entity.localizedNaming?.shortName,
+  return [entity.canonicalName, sourcePlaceRoot(entity), entity.originalName, ...entity.aliases, entity.preferredNarrationName, entity.localizedNaming?.fullName, entity.localizedNaming?.shortName,
     ...entity.aliasNarrationRules.map(rule => rule.replacement)].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
 }
 /** A custom form can be an explicit request for the source pronunciation,
@@ -61,7 +66,10 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
   if (policy.sourceLanguage && policy.sourceLanguagePronunciation !== false) for (const entity of entities) {
     const pronunciation = entity.pronunciation;
     const markedName = markedNames.get(entity.id);
-    if (hasExplicitPronunciationGuidance(entity) && !markedName) continue;
+    const placeRoot = sourcePlaceRoot(entity);
+    const nativePlaceReading = placeRoot && pronunciation?.mode === "original_language" &&
+      !pronunciation.locked && !pronunciation.phoneticHint && !pronunciation.customPronunciation;
+    if (hasExplicitPronunciationGuidance(entity) && !markedName && !nativePlaceReading) continue;
     const language = pronunciation?.sourceLanguage ?? policy.sourceLanguage ?? "";
     // A Chinese source language is not evidence for Cantonese or another regional dialect.
     if (!/^(?:zh(?:-(?:CN|TW|HK|SG|Hant|Hans))?|cmn(?:-[A-Za-z0-9]+)*)$/i.test(language)) continue;
@@ -69,7 +77,7 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
     if (!/^\p{Script=Han}{2,12}$/u.test(original)) continue;
     const sounds = pinyin(original, { toneType: "num", type: "array", surname: entity.type === "character" ? "head" : "off", toneSandhi: false, traditional: true }).map(syllable => /[1-5]$/.test(syllable) ? syllable : `${syllable}5`);
     if (!sounds.every(syllable => /^[a-züv:]+[1-5]$/u.test(syllable))) continue;
-    for (const text of new Set([entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, markedName].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))))) {
+    for (const text of new Set([entity.canonicalName, placeRoot, ...entity.aliases, entity.preferredNarrationName, markedName].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))))) {
       if ([entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].some(name => name?.toLowerCase() === text.toLowerCase())) continue;
       const key = text.toLowerCase();
       if (owners.get(key)?.size !== 1) continue;
@@ -78,7 +86,7 @@ export function buildPronunciationDictionary(entities: readonly CanonicalEntity[
       const fullName = romanized(sounds.join(""));
       // A partial title alias needs an independently verified full name. A
       // translated source title such as 業哥 does not establish that mapping.
-      const matched = fullName === name ? [sounds] : title && romanized(entity.canonicalName) === fullName ? sounds.flatMap((_, start) => sounds.slice(start).flatMap((_, offset) => {
+      const matched = fullName === name ? [sounds] : text === placeRoot && romanized(sounds.slice(0, -1).join("")) === name ? [sounds.slice(0, -1)] : title && romanized(entity.canonicalName) === fullName ? sounds.flatMap((_, start) => sounds.slice(start).flatMap((_, offset) => {
         const part = sounds.slice(start, start + offset + 1);
         return romanized(part.join("")) === name ? [part] : [];
       })) : [];

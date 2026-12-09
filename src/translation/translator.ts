@@ -1,15 +1,75 @@
 import { LLMProvider } from "../llm/provider.js";
 import { StageModelConfig } from "../domain/provider.js";
 import { TranslationError } from "../pipeline/errors.js";
-import { sharedTranslationTerm } from "./shared-terms.js";
+import { sharedTranslationTerms } from "./shared-terms.js";
 import { translationInput, translationInstructions } from "./prompts.js";
+import { z } from "zod";
+
+const glossaryContext = z.object({
+  translationTerms: z.array(z.object({
+    original: z.string().trim().min(1), canonicalEnglish: z.string().trim().min(1), locked: z.boolean().optional(),
+  })).default([]),
+});
+
+function containsTerm(text: string, term: string, caseInsensitive = false) {
+  if (/^[\p{Script=Han}]+$/u.test(term)) return text.includes(term);
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, caseInsensitive ? "iu" : "u").test(text);
+}
 
 export async function translate(provider: LLMProvider, config: StageModelConfig, source: string, context: unknown, sourceLanguage: string, outputLanguage: string) {
-  const term = sharedTranslationTerm(source, sourceLanguage, outputLanguage);
-  const instructions = translationInstructions(sourceLanguage, outputLanguage);
-  const result = await provider.generateText({ model: config.model, instructions: term ? `${instructions}\n\nSHARED TERM MAPPING:\n${term.guidance}` : instructions, input: translationInput(source, context, sourceLanguage) });
-  assertUsableTranslation(result.text);
-  return term ? { ...result, text: term.normalize(result.text) } : result;
+  const shared = sharedTranslationTerms(source, sourceLanguage, outputLanguage);
+  const glossary = glossaryContext.safeParse(context);
+  const required = new Map(shared.map(term => [term.original, term.canonicalEnglish]));
+  const normalizedSource = source.normalize("NFKC");
+  for (const term of glossary.data?.translationTerms ?? []) {
+    if (term.locked && !shared.some(rule => rule.source.test(term.original)) && containsTerm(normalizedSource, term.original.normalize("NFKC"), true)) {
+      required.set(term.original, term.canonicalEnglish);
+    }
+  }
+
+  const instructions = [
+    translationInstructions(sourceLanguage, outputLanguage),
+    ...shared.map(term => term.guidance),
+    ...[...required].map(([original, expected]) => `Required terminology: ${JSON.stringify(original)} → ${JSON.stringify(expected)}.`),
+  ].join("\n\n");
+  const input = translationInput(source, context, sourceLanguage);
+  const normalize = (text: string) => shared.reduce((output, term) => output.replace(term.alternate, term.canonicalEnglish), text);
+  const missing = (text: string) => [...required].filter(([, expected]) => !containsTerm(text.normalize("NFKC"), expected.normalize("NFKC")));
+
+  const first = await provider.generateText({ model: config.model, instructions, input });
+  assertUsableTranslation(first.text);
+  let result = { ...first, text: normalize(first.text) };
+  let unresolved = missing(result.text);
+  if (unresolved.length) {
+    const retry = await provider.generateText({
+      model: config.model,
+      instructions: `${instructions}\n\nCorrect these missing mappings in the corresponding passages and return the whole translation: ${JSON.stringify(unresolved)}. Preserve the rest of the draft.`,
+      input: `${input}\n\nTRANSLATION DRAFT:\n${result.text}`,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      return undefined;
+    });
+    if (retry) {
+      const text = normalize(retry.text);
+      try {
+        assertUsableTranslation(text);
+        const remaining = missing(text);
+        if (remaining.length < unresolved.length) {
+          result.text = text;
+          unresolved = remaining;
+        }
+      } catch (error) {
+        if (!(error instanceof TranslationError)) throw error;
+      }
+      if (first.usage || retry.usage) result.usage = {
+        inputTokens: (first.usage?.inputTokens ?? 0) + (retry.usage?.inputTokens ?? 0),
+        outputTokens: (first.usage?.outputTokens ?? 0) + (retry.usage?.outputTokens ?? 0),
+        cachedTokens: (first.usage?.cachedTokens ?? 0) + (retry.usage?.cachedTokens ?? 0),
+      };
+    }
+  }
+  return { ...result, terminologyWarnings: unresolved.map(([sourceTerm, expected]) => ({ sourceTerm, expected })) };
 }
 
 /**

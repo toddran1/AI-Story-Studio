@@ -40,6 +40,11 @@ export type TTSRequest = {
   qualityGuard?: boolean;
   /** Manual segment regeneration: one synthesis attempt, including transport and quality checks. */
   singleAttempt?: boolean;
+  /** Shares the repair budget across speech fragments in a manual segment. */
+  claimPronunciationRetry?: () => boolean;
+  /** A repair request may send one provider call for the entire segment. */
+  singleProviderRequest?: boolean;
+  separateMandarinSyllables?: boolean;
   /** Enables provider-native quality assistance when supported (e.g. Fish features: ["quality-guard"]). */
   providerQualityGuard?: boolean;
   bleepStrongProfanity?: boolean; speed: number; format: "mp3";

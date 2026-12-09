@@ -12,6 +12,7 @@ export type CreateEffectiveTtsProviderOptions = {
   qualityGuardEnabled?: boolean;
   qualityMode?: "off" | "verify" | "auto_repair";
   maxQualityRetries?: number;
+  repairNamesOnSingleAttempt?: boolean;
   language?: string;
   transcriber?: SpeechTranscriber;
   durationProbe?: QualityGuardOptions["durationProbe"];
@@ -38,6 +39,7 @@ export function createEffectiveTtsProvider(options: CreateEffectiveTtsProviderOp
   const provider = qualityMode !== "off"
     ? new QualityGuardTTSProvider(basePronunciationProvider, options.transcriber, {
         maxRetries: qualityMode === "auto_repair" ? Math.min(1, Math.max(0, options.maxQualityRetries ?? 1)) : 0,
+        repairNamesOnSingleAttempt: options.repairNamesOnSingleAttempt,
         language: options.language ?? "en-US",
         durationProbe: options.durationProbe,
         thresholds: options.thresholds,

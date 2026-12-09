@@ -17,6 +17,7 @@ import {
   QualityThresholds, SpeechTranscriber, TTS_QUALITY_GUARD_VERSION, TtsQualityReport, TtsSegmentQuality,
   compareSpokenText, defaultQualityThresholds, hasFishControlCues, summarizeQuality, ttsSegmentQualitySchema, ttsQualitySummaryStatusSchema,
 } from "./quality-guard.js";
+import { ensureChunkSpeakers, stripUnmatchedDialogueQuotes } from "./fish/dialogue-casting.js";
 import { scanVocalizations } from "./vocalizations.js";
 import { CensorManifest, type CensorAudioService, FfmpegCensorAudioService, planCensoredSpeech, prepareCensorSpeech } from "./censor-audio.js";
 import { logger } from "../utils/logger.js";
@@ -278,39 +279,58 @@ export async function prepareStoredChapterTtsSegment(options: { root: string; st
     const prepare = (text: string) => provider.prepareSegments!({ text, model: config.model, referenceId: config.referenceId, secondaryReferenceId: config.secondaryReferenceId, voiceMode: config.voiceMode, deliveryIntensity: config.deliveryIntensity, speed: config.speed, format: config.format, sampleRate: config.sampleRate, bitrate: config.bitrate, normalize: config.normalize, maxCharsPerRequest: config.maxCharsPerRequest });
     const plan = existingCensor ? planCensoredSpeech(speech.normalized.text) : undefined;
     const prepared = plan ? [...prepareCensorSpeech(plan).values()].flatMap(prepare) : prepare(speech.normalized.text);
-    // Older Fish artifacts put the narration reset immediately after dialogue;
-    // current formatting puts it before the following narration. Current formatting also
-    // repeats soft cues for adjacent dialogue. Neither change alters
-    // the words in untouched audio and neither should block an edit.
+    // Fish delivery markers can change without moving any spoken words at a join.
     const comparableText = (text: string | undefined) => {
-      const comparable = provider.name === "fish" ? text?.replace(/\[(?:calm|soft)\]/gi, " ").replace(/\s+/g, " ").trim() : text;
+      const fishText = text?.replace(/<\|speaker:[01]\|>/g, "").replace(/\[(?:calm|soft)\]/gi, " ");
+      const comparable = provider.name === "fish" && fishText !== undefined
+        ? stripUnmatchedDialogueQuotes(fishText).replace(/\s+/g, " ").trim()
+        : text;
       // Older bleeped clips may have the same words but no synthetic quote at the join.
       return existingCensor ? comparable?.replace(/^[“‘"「『«]+|[”’"」』»]+$/gu, "") : comparable;
     };
-    const unchangedOthers = artifact.segments.every(segment => segment.index === options.segment || options.allowedChangedSegments?.includes(segment.index) || comparableText(prepared[segment.index]) === comparableText(segment.expectedText));
-    // Edits in another segment are allowed: they remain pending for that segment's
-    // own regeneration. Require the same paragraph at every join so we cannot
-    // silently duplicate or omit narration by replacing a shifted chunk.
-    const lastParagraph = (text: string | undefined) => comparableText(text?.trim().split(/\n\s*\n/).at(-1));
-    const stableJoins = artifact.segments.slice(0, -1).every(segment => lastParagraph(prepared[segment.index]) === lastParagraph(segment.expectedText));
+    const unchangedOthers = artifact.segments.every(segment =>
+      segment.index === options.segment ||
+      comparableText(prepared[segment.index]) === comparableText(segment.expectedText));
     let refreshed = prepared;
-    if (prepared.length !== artifact.segments.length || (!unchangedOthers && !stableJoins)) {
-      // Repacking by character count can move an unchanged paragraph into the
-      // next chunk. Preserve the existing joins using unique closing paragraphs.
-      const paragraphs = prepared.join("\n\n").split(/\n\s*\n/).map(text => text.trim()).filter(Boolean);
+    if (prepared.length !== artifact.segments.length || !unchangedOthers) {
+      const splitParagraphs = (text: string) => text.trim().split(/\n\s*\n/).filter(Boolean);
+      const original = artifact.segments.map(segment => splitParagraphs(segment.expectedText).map(comparableText));
+      const paragraphs = prepared.flatMap(splitParagraphs);
       const normalized = paragraphs.map(comparableText);
+      const originalParagraphs = original.flat();
+      const sameText = normalized.length === originalParagraphs.length &&
+        normalized.every((paragraph, index) => paragraph === originalParagraphs[index]);
       const restored: string[] = [];
       let cursor = 0;
-      for (const segment of artifact.segments.slice(0, -1)) {
-        const anchor = lastParagraph(segment.expectedText);
-        const positions = normalized.flatMap((text, index) => text === anchor ? [index] : []);
-        if (!anchor || anchor.length < 20 || positions.length !== 1 || positions[0]! < cursor) break;
-        const boundary = positions[0]! + 1;
-        restored.push(paragraphs.slice(cursor, boundary).join("\n\n")); cursor = boundary;
+      for (const segment of original.slice(0, -1)) {
+        // Identical narration identifies each occurrence by position. When text
+        // has been edited, only an anchor unique in both versions is safe.
+        const anchor = segment.at(-1);
+        let boundary = cursor + segment.length;
+        if (!sameText) {
+          const position = normalized.indexOf(anchor);
+          if (!anchor || position < cursor || position !== normalized.lastIndexOf(anchor) ||
+              originalParagraphs.indexOf(anchor) !== originalParagraphs.lastIndexOf(anchor)) break;
+          boundary = position + 1;
+        }
+        restored.push(paragraphs.slice(cursor, boundary).join("\n\n"));
+        cursor = boundary;
       }
       if (restored.length === artifact.segments.length - 1 && cursor < paragraphs.length) {
-        restored.push(paragraphs.slice(cursor).join("\n\n")); refreshed = restored;
-      } else refreshed = [];
+        restored.push(paragraphs.slice(cursor).join("\n\n"));
+        refreshed = provider.name === "fish" && prepared[0]?.startsWith("<|speaker:")
+          ? ensureChunkSpeakers(restored)
+          : restored;
+      } else {
+        // A bulk edit may replace the full text of explicitly selected segments.
+        // Keep that path when the prepared segments outside the selection match.
+        const selected = options.allowedChangedSegments ?? [];
+        const explicitEdits = selected.length > 1 && prepared.length === artifact.segments.length &&
+          artifact.segments.every(segment => selected.includes(segment.index)
+            ? splitParagraphs(prepared[segment.index]!).length === original[segment.index]?.length
+            : comparableText(prepared[segment.index]) === comparableText(segment.expectedText));
+        if (!explicitEdits) refreshed = [];
+      }
     }
     if (!refreshed[options.segment] || refreshed.length !== artifact.segments.length || refreshed[options.segment]!.length > 20_000) throw new StorageError(`Chapter ${chapter}, segment ${options.segment + 1}: the saved narration cannot be matched safely to the existing segment boundaries. Regenerate the full chapter audio. No segment audio was generated.`);
     current = { ...current, expectedText: refreshed[options.segment]! };
@@ -344,8 +364,14 @@ export async function regenerateStoredChapterTtsSegment(options: { root: string;
 
   const config = story.pipeline.tts;
   current = await prepareStoredChapterTtsSegment({ ...options, artifact });
+  let pronunciationRetryClaimed = false;
+  const claimPronunciationRetry = () => {
+    if (pronunciationRetryClaimed) return false;
+    pronunciationRetryClaimed = true;
+    return true;
+  };
   const result = await (options.censor ?? new FfmpegCensorAudioService()).synthesize(provider, {
-    text: current.expectedText, exactChunk: true, singleAttempt: true, model: config.model, referenceId: config.referenceId, secondaryReferenceId: config.secondaryReferenceId,
+    text: current.expectedText, exactChunk: true, singleAttempt: true, claimPronunciationRetry, model: config.model, referenceId: config.referenceId, secondaryReferenceId: config.secondaryReferenceId,
     voiceMode: config.voiceMode, deliveryIntensity: config.deliveryIntensity, qualityGuard: true,
     providerQualityGuard: config.providerQualityGuard,
     bleepStrongProfanity: story.narrationSettings.bleepStrongProfanity === true,

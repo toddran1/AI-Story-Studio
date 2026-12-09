@@ -1,3 +1,5 @@
+import { FishAudioProvider } from "../src/tts/fish/fish-audio.provider.js";
+
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,6 +56,27 @@ it("uses the approved tongue click for Tsk reactions and preserves repetitions a
       { clip: tsk },
       { text: "<|speaker:1|>[soft] “You missed.”" },
     ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps a repair to one provider call even when a fixed clip could split the speech", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fixed-voice-repair-"));
+  try {
+    const directory = fixedVoiceDirectory(root, "narrator");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "laughing.mp3"), "approved clip");
+    const text = "Before. [laughing] After.";
+    expect(await planFixedVocalizations(root, text, ["narrator"])).toHaveLength(3);
+    const sent: string[] = [];
+    const provider = new FishAudioProvider("mock", async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)).text);
+      return new Response(new Uint8Array([1, 2, 3]), { headers: { "Content-Type": "audio/mpeg" } });
+    }, 1000, "narrator", { vocalizationRoot: root });
+    await provider.synthesize({ text, model: "s2.1-pro-free", exactChunk: true, singleProviderRequest: true,
+      maxCharsPerRequest: 500, format: "mp3", speed: 1, sampleRate: 44100, bitrate: 128, normalize: true });
+    expect(sent).toEqual([text]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

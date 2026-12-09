@@ -2216,7 +2216,7 @@ export class StudioOperations {
         pronunciationEntities: entities,
         pronunciationPolicy: storyPronunciationPolicy(story),
         qualityMode: "verify",
-        maxQualityRetries: 0,
+        repairNamesOnSingleAttempt: true,
         language: story.outputLanguage,
         transcriber: this.speechTranscriber(),
       });

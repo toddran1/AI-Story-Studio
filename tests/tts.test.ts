@@ -295,7 +295,7 @@ describe("Fish TTS", () => {
     await provider.synthesize({ text: "**Important:** *whisper this.* [sad] 2 * 2", model: "s2.1-pro", speed: 1, format: "mp3", sampleRate: 44100, bitrate: 128, normalize: true, maxCharsPerRequest: 500 });
     const body = JSON.parse(String((fetcher.mock.calls[0]?.[1] as RequestInit).body));
     expect(body.text).toBe("Important: whisper this. [sad] 2 * 2");
-    expect(provider.inputNormalizationVersion).toBe("fish-speech-normalization-v53-revert-experimental-cues");
+    expect(provider.inputNormalizationVersion).toBe("fish-speech-normalization-v58-dialogue-continuations");
   });
 
   it("does not turn profanity into the literal word bleep inside Fish", async () => {
@@ -566,6 +566,59 @@ describe("Fish TTS", () => {
     expect(result.segments.length).toBeGreaterThan(1);
     expect(result.segmentTexts!.map(text => text.replace(/\n\n/g, " "))).toEqual(posted);
     expect(result.segmentTexts).toHaveLength(result.segments.length);
+  });
+
+  it("removes orphan marks from Fish requests while retaining stored segment text", async () => {
+    const posted: string[] = [];
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body)).text);
+      return new Response(new Uint8Array([1]), { headers: { "content-type": "audio/mpeg" } });
+    });
+    const provider = new FishAudioProvider("test-key", fetcher as typeof fetch);
+    const request: Omit<TTSRequest, "text"> = { model: "s2-pro", speed: 1, format: "mp3", sampleRate: 44100, bitrate: 128, normalize: true, maxCharsPerRequest: 100 };
+    const narration = `“${"Keep walking. ".repeat(20).trim()}”`;
+    const result = await provider.synthesize({ ...request, text: narration, voiceMode: "same-voice-dialogue" });
+    expect(posted.length).toBeGreaterThan(1);
+    expect(posted.join(" ")).not.toMatch(/[“”]/u);
+    expect(posted.join(" ").match(/Keep walking\./g)).toHaveLength(20);
+    expect(result.segmentTexts?.join(" ")).toMatch(/“.*”/su);
+
+    await provider.synthesize({ ...request, text: "Keep walking.”", exactChunk: true });
+    expect(posted.at(-1)).toBe("Keep walking.");
+  });
+
+  it.each([
+    ["same-voice-dialogue", "[soft]", "[calm]"],
+    ["narrator-dialogue", "<|speaker:1|>", "<|speaker:0|>"],
+  ] as const)("preserves %s direction across paragraphs and Fish requests", async (voiceMode, speechCue, narratorCue) => {
+    const posted: string[] = [];
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body)).text);
+      return new Response(new Uint8Array([1]), { headers: { "content-type": "audio/mpeg" } });
+    });
+    const provider = new FishAudioProvider("test-key", fetcher as typeof fetch);
+    const result = await provider.synthesize({
+      text: `“${"Keep walking. ".repeat(8).trim()}\n\n“${"Keep listening. ".repeat(8).trim()}” The door closed.`,
+      voiceMode, referenceId: "narrator", secondaryReferenceId: "dialogue", model: "s2-pro", speed: 1, format: "mp3",
+      sampleRate: 44100, bitrate: 128, normalize: true, maxCharsPerRequest: 90,
+    });
+    const dialogue = posted.filter(chunk => /Keep (walking|listening)/u.test(chunk));
+    expect(dialogue.length).toBeGreaterThan(2);
+    expect(dialogue.every(chunk => chunk.startsWith(speechCue))).toBe(true);
+    expect(posted.join(" ").match(/Keep walking\./g)).toHaveLength(8);
+    expect(posted.join(" ").match(/Keep listening\./g)).toHaveLength(8);
+    expect(posted.find(chunk => chunk.includes("The door closed."))).toContain(narratorCue);
+    expect(result.segmentTexts?.every(chunk => chunk.length <= 90)).toBe(true);
+  });
+
+  it("rejects a two-voice request with only an orphan quote before calling Fish", async () => {
+    const fetcher = vi.fn();
+    const provider = new FishAudioProvider("test-key", fetcher as typeof fetch);
+    await expect(provider.synthesize({
+      text: "“", voiceMode: "narrator-dialogue", referenceId: "narrator", secondaryReferenceId: "dialogue", model: "s2-pro",
+      speed: 1, format: "mp3", sampleRate: 44100, bitrate: 128, normalize: true, maxCharsPerRequest: 90,
+    })).rejects.toThrow("no text after quote cleanup");
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("uses the configured S2.1-Pro chunk limit and reports initial requests in order", async () => {

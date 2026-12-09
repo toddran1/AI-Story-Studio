@@ -645,6 +645,98 @@ describe("stored chapter quality service", () => {
     expect(quality.segments[0]?.expectedText).toBe(artifact.segments[0].expectedText);
     expect(await readFile(join(paths.segments, "0001.mp3"))).toEqual(before);
   });
+  it.each([false, true])("regenerates one older two-voice segment when repacking is %s", async (repack) => {
+    const { root, story, paths } = await fixture();
+    const artifact = JSON.parse(await readFile(paths.ttsQuality, "utf8"));
+    const oldJoin = '<|speaker:0|>He opened <|speaker:1|>“World Map”<|speaker:0|> and studied it.';
+    const joinText = 'He opened “World Map” and studied it.';
+    const reply = 'She murmured, “yes.”';
+    const target = '<|speaker:0|>She murmured, <|speaker:1|>“yes.”<|speaker:0|>';
+    artifact.voiceMode = "narrator-dialogue";
+    artifact.segments[0].expectedText = oldJoin;
+    await atomicWriteJson(paths.ttsQuality, artifact);
+    await atomicWrite(paths.narrationTts, `${joinText}\n\n${reply}`);
+    const untouchedPath = join(paths.segments, "0001.mp3");
+    const before = await readFile(untouchedPath);
+    const inner = Object.assign(new ScriptedTTS(req => singleSegment(req.text, "cc")), {
+      prepareSegments: () => repack
+        ? [`<|speaker:0|>${joinText}\n\n${target.replace(/^<\|speaker:0\|>/, "")}`]
+        : [`<|speaker:0|>${joinText}`, target],
+    });
+
+    const quality = await regenerateStoredChapterTtsSegment({ root, story, chapter: 1, segment: 1, provider: inner, maxRetries: 0 });
+
+    expect(inner.calls.map(call => call.text)).toEqual([target]);
+    expect(quality.segments.map(segment => segment.expectedText)).toEqual([oldJoin, target]);
+    expect(await readFile(untouchedPath)).toEqual(before);
+    expect(await readFile(join(paths.segments, "0002.mp3"))).toEqual(Buffer.from(bytes("cc")));
+  });
+  it.each([false, true])("restores older two-voice joins with repeated lines or short labels (repeated: %s)", async (repeated) => {
+    const { root, story, paths } = await fixture();
+    const artifact = JSON.parse(await readFile(paths.ttsQuality, "utf8"));
+    const oldJoin = repeated ? '<|speaker:1|>“Yes.”<|speaker:0|>' : '<|speaker:0|>He opened <|speaker:1|>“Map”<|speaker:0|>.';
+    const currentJoin = repeated ? oldJoin : '<|speaker:0|>He opened “Map”.';
+    const middle = "The group continued past the gate.";
+    const tail = "A bell rang.";
+    const currentTarget = repeated ? `<|speaker:0|>${middle}\n\n${oldJoin}\n\n<|speaker:0|>${tail}` : `<|speaker:0|>${tail}`;
+    artifact.voiceMode = "narrator-dialogue";
+    artifact.segments[0].expectedText = oldJoin;
+    artifact.segments[1].expectedText = currentTarget;
+    await atomicWriteJson(paths.ttsQuality, artifact);
+    await atomicWrite(paths.narrationTts, `${currentJoin}\n\n${currentTarget}`);
+    const untouchedPath = join(paths.segments, "0001.mp3");
+    const before = await readFile(untouchedPath);
+    const inner = Object.assign(new ScriptedTTS(req => singleSegment(req.text, "cc")), {
+      prepareSegments: () => repeated
+        ? [`${currentJoin}\n\n${middle}\n\n${oldJoin}`, `<|speaker:0|>${tail}`]
+        : [`${currentJoin}\n\n${tail}`],
+    });
+
+    const quality = await regenerateStoredChapterTtsSegment({ root, story, chapter: 1, segment: 1, provider: inner, maxRetries: 0 });
+
+    expect(inner.calls.map(call => call.text)).toEqual([currentTarget]);
+    expect(quality.segments.map(segment => segment.expectedText)).toEqual([oldJoin, currentTarget]);
+    expect(await readFile(untouchedPath)).toEqual(before);
+  });
+
+  it("regenerates a single older two-voice segment after orphan quote cleanup", async () => {
+    const { root, story, paths } = await fixture();
+    const artifact = JSON.parse(await readFile(paths.ttsQuality, "utf8"));
+    const oldJoin = '<|speaker:0|>He muttered, <|speaker:1|>“unfinished.';
+    const reply = '<|speaker:1|>“Go.”<|speaker:0|>';
+    artifact.voiceMode = "narrator-dialogue";
+    artifact.segments[0].expectedText = oldJoin;
+    artifact.segments[1].expectedText = reply;
+    await atomicWriteJson(paths.ttsQuality, artifact);
+    await atomicWrite(paths.narrationTts, "He muttered, “unfinished.\n\n“Go.”");
+    const untouchedPath = join(paths.segments, "0001.mp3");
+    const before = await readFile(untouchedPath);
+    const inner = Object.assign(new ScriptedTTS(req => singleSegment(req.text, "cc")), {
+      prepareSegments: () => [`<|speaker:0|>He muttered, unfinished.\n\n${reply}`],
+    });
+    const quality = await regenerateStoredChapterTtsSegment({ root, story, chapter: 1, segment: 1, provider: inner, maxRetries: 0 });
+    expect(inner.calls.map(call => call.text)).toEqual([reply]);
+    expect(quality.segments.map(segment => segment.expectedText)).toEqual([oldJoin, reply]);
+    expect(await readFile(untouchedPath)).toEqual(before);
+  });
+
+  it("rejects an edited repeated join before replacing segment audio", async () => {
+    const { root, story, paths } = await fixture();
+    const artifact = JSON.parse(await readFile(paths.ttsQuality, "utf8"));
+    const reply = '<|speaker:1|>“Yes.”<|speaker:0|>';
+    artifact.segments[0].expectedText = reply;
+    artifact.segments[1].expectedText = `<|speaker:0|>Original line.\n\n${reply}\n\nThe end.`;
+    await atomicWriteJson(paths.ttsQuality, artifact);
+    await atomicWrite(paths.narrationTts, "Edited narration.");
+    const inner = Object.assign(new ScriptedTTS(req => singleSegment(req.text, "cc")), {
+      prepareSegments: () => [`${reply}\n\nEdited line.\n\n${reply}`, "<|speaker:0|>The end."],
+    });
+
+    await expect(regenerateStoredChapterTtsSegment({ root, story, chapter: 1, segment: 1, provider: inner, maxRetries: 0 }))
+      .rejects.toThrow("Regenerate the full chapter audio");
+    expect(inner.calls).toHaveLength(0);
+  });
+
   it("rejects changed joins before generating or replacing any segment", async () => {
     const { root, story, paths } = await fixture();
     await atomicWrite(paths.narrationTts,"Updated narration with a new paragraph.");
@@ -1208,7 +1300,7 @@ describe("automatic Mandarin tone check", () => {
     { text: "Ye Xiaotian", alphabet: "pinyin" as const, phonemes: "ye4 xiao4 tian1" },
     { text: "Hantian", alphabet: "pinyin" as const, phonemes: "han4 tian1" },
   ];
-  const targets = mandarinToneTargets(rules, say(text));
+  const targets = mandarinToneTargets(rules, say(text), text);
   const firstTones = targets.filter(target => target.syllable === "tian1");
 
   it("locates the two syllables and distinguishes a falling pitch from a stable pitch", () => {
@@ -1225,6 +1317,31 @@ describe("automatic Mandarin tone check", () => {
     expect(assessMandarinPitch(samples, firstTones)?.map(target => target.mismatch)).toEqual([true, false]);
   });
 
+  it("uses surrounding script words when the transcriber respells a name", () => {
+    const expected = "There Ye Xiaotian saw Hantian leave.";
+    const observed = say("There Yay Shoutyen saw Hand Yen leave.", .95, .45);
+    const located = mandarinToneTargets(rules, observed, expected);
+    expect(located.filter(target => target.syllable === "tian1").map(target => [target.name, target.occurrence]))
+      .toEqual([["Ye Xiaotian", 1], ["Hantian", 4]]);
+  });
+
+  it("keeps the original when the retry only assesses a different occurrence", async () => {
+    const repeated = "Then Hantian spoke. Later Hantian left.";
+    const occurrences = mandarinToneTargets(rules, say(repeated), repeated).filter(target => target.syllable === "tian1");
+    expect(occurrences.map(target => target.occurrence)).toEqual([1, 4]);
+    const inner = Object.assign(new ScriptedTTS((_input, call) => singleSegment(repeated, call === 1 ? "a" : "b")), {
+      mandarinRules: () => rules,
+    });
+    const provider = guard(inner, new FakeTranscriber(() => say(repeated)), 5, {
+      toneCheck: async () => inner.calls.length === 1
+        ? [{ ...occurrences[0]!, mismatch: true }]
+        : [{ ...occurrences[1]!, mismatch: false }],
+    });
+    const result = await provider.synthesize(request({ text: repeated }));
+    expect(inner.calls).toHaveLength(2);
+    expect(result.audio).toEqual(bytes("a"));
+  });
+
   it.each([true, false])("makes one request and only replaces the take when the same tones improve (%s)", async better => {
     const inner = Object.assign(new ScriptedTTS((_input, call) => singleSegment(text, call === 1 ? "a" : "b")), {
       mandarinRules: () => rules,
@@ -1235,8 +1352,54 @@ describe("automatic Mandarin tone check", () => {
     });
     const result = await provider.synthesize(request({ text }));
     expect(inner.calls).toHaveLength(2);
-    expect(inner.calls[1]).toMatchObject({ exactChunk: true, singleAttempt: true, deliveryIntensity: "none" });
+    expect(inner.calls[1]).toMatchObject({ exactChunk: true, singleAttempt: true, singleProviderRequest: true, deliveryIntensity: "none" });
     expect(result.audio).toEqual(bytes(better ? "b" : "a"));
     expect(result.quality?.status).toBe("verified");
   });
+});
+
+it.each([
+  ["Xu Xiu", "xu2 xiu1", "Xu"],
+  ["Xu Xiu", "xu2 xiu1", "Xiu"],
+  ["Xu Xiu", "xu2 xiu1", ""],
+  ["Xu Tianwang", "xu2 tian1 wang2", "Xu Wang"],
+  ["Xu Xiu", "xu2 xiu1", "Xu Xu"],
+  ["Shencheng", "shen1 cheng2", "Shen"],
+  ["Jin Jue", "jin4 jue2", "Jin"],
+])("automatically retries incomplete %s (%s heard as %s)", async (name, phonemes, heard) => {
+  const text = `Then ${name} appeared alongside the other people in the middle of the courtyard.`;
+  const wrong = text.replace(name, heard);
+  const inner = Object.assign(new ScriptedTTS((_input, call) => singleSegment(text, call === 1 ? "a" : "b")), {
+    mandarinRules: () => [{ text: name, alphabet: "pinyin" as const, phonemes }],
+    spokenNames: () => [{ name, parts: phonemes.split(" ").map(part => part.slice(0, -1)) }],
+  });
+  const provider = guard(inner, new FakeTranscriber(audio => say(audio[0] === bytes("a")[0] ? wrong : text)), 5, {
+    toneCheck: async () => undefined,
+  });
+  const result = await provider.synthesize(request({ text }));
+  expect(inner.calls).toHaveLength(2);
+  expect(inner.calls[1]).toMatchObject({ singleProviderRequest: true, separateMandarinSyllables: true });
+  expect(result.audio).toEqual(bytes("b"));
+});
+
+it.each(["persistent omission", "regression", "manual repair"] as const)("handles %s without mislabeling the retained audio", async scenario => {
+  const text = "Then Xu Xiu appeared alongside the other people in the middle of the courtyard with several people watching from their windows.";
+  const damaged = text.replace("Xu Xiu", "Xu");
+  const transcriptions = scenario === "regression"
+    ? ["Then Xu Xiu appeared.", damaged]
+    : [damaged, scenario === "manual repair" ? text : damaged];
+  const inner = Object.assign(new ScriptedTTS((_input, call) => singleSegment(text, call === 1 ? "a" : "b")), {
+    spokenNames: () => [{ name: "Xu Xiu", parts: ["xu", "xiu"] }],
+  });
+  const verifier = guard(inner, new FakeTranscriber(audio => say(transcriptions[audio[0] === bytes("a")[0] ? 0 : 1]!)), 1, {
+    repairNamesOnSingleAttempt: true,
+    thresholds: { passScore: .5, missingRatio: .2, unexpectedRatio: .2 },
+  });
+  const result = await verifier.synthesize(request({ text, singleAttempt: scenario === "manual repair" }));
+  expect(inner.calls).toHaveLength(2);
+  expect(inner.calls[1]).toMatchObject({ singleAttempt: true, singleProviderRequest: true });
+  expect(result.audio).toEqual(bytes(scenario === "manual repair" ? "b" : "a"));
+  expect(result.quality?.segments[0]?.status).toBe(
+    scenario === "manual repair" ? "verified" : scenario === "persistent omission" ? "unverified" : "needs_review",
+  );
 });

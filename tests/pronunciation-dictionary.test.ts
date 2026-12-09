@@ -257,3 +257,13 @@ describe("story-wide pronunciation dictionary", () => {
     expect(provider.pronunciationFingerprint?.(base.text)).toBeTruthy();
   });
 });
+
+it("keeps both Mandarin syllables in Shencheng and leaves the translated city suffix audible", async () => {
+  const fish = mockFish();
+  const city = entity("Shencheng City", "申城市", { type: "location",
+    pronunciation: { mode: "original_language", source: "manual", sourceLanguage: "zh-CN" } });
+  const { provider } = createEffectiveTtsProvider({ baseProvider: fish.provider, pronunciationEntities: [city], pronunciationPolicy: policy });
+  const text = "They entered Shencheng City.";
+  await provider.synthesize({ ...base, text, exactChunk: true, separateMandarinSyllables: true });
+  expect(fish.bodies[0].text).toBe(`They entered ${phoneme("shen1")} ${phoneme("cheng2")} City.`);
+});

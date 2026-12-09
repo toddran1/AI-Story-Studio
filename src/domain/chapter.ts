@@ -42,6 +42,10 @@ export const stageStateSchema = z.object({
   error: z.object({ message: z.string(), cause: z.string().optional() }).optional(),
   staleReason: z.string().max(500).optional(),
   manualReviewRequired: z.boolean().optional(),
+  terminologyCheck: z.object({
+    translationFingerprint: z.string(),
+    unresolved: z.array(z.object({ sourceTerm: z.string(), expected: z.string() })),
+  }).optional(),
   execution: z.object({
     source: z.literal("subscription-agent"),
     agent: z.enum(["codex", "antigravity"]),

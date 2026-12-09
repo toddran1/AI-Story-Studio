@@ -4,7 +4,7 @@ import { isFishS2Model } from "./control-cues.js";
 
 /** Fish dictionary keys are substring matches. Render our word-bounded matches
  * as phoneme controls instead so a surname such as Li cannot alter Little. */
-export function renderFishPronunciationDictionary(text: string, rules: readonly PronunciationRule[] = [], model?: string, protectedTerms: readonly string[] = [], identityConflicts: Record<string, string[]> = {}): string {
+export function renderFishPronunciationDictionary(text: string, rules: readonly PronunciationRule[] = [], model?: string, protectedTerms: readonly string[] = [], identityConflicts: Record<string, string[]> = {}, separateSyllables = false): string {
   if (!rules.length || !isFishS2Model(model)) return text;
   const valid = pronunciationDictionarySchema.parse(rules);
   const protectedSpans = protectedTerms.flatMap(term => pronunciationMatches(text, term));
@@ -21,7 +21,7 @@ export function renderFishPronunciationDictionary(text: string, rules: readonly 
     // Never rewrite an existing phoneme instruction or a delivery/speaker tag.
     if (before.lastIndexOf("<|phoneme_start|>") > before.lastIndexOf("<|phoneme_end|>") || before.lastIndexOf("[") > before.lastIndexOf("]")) continue;
     const parts = match.rule.alphabet === "pinyin" ? match.rule.phonemes.split(/\s+/) : [match.rule.phonemes];
-    const spoken = parts.map(part => `<|phoneme_start|>${part}<|phoneme_end|>`).join("");
+    const spoken = parts.map(part => `<|phoneme_start|>${part}<|phoneme_end|>`).join(separateSyllables ? " " : "");
     const title = match.rule.alphabet === "pinyin" ? splitPronunciationTitle(text.slice(match.start, match.end)) : undefined;
     output += text.slice(end, match.start) + (title?.prefix ?? "") + spoken; end = match.end;
   }

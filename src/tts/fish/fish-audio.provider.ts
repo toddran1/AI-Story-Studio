@@ -8,7 +8,7 @@ import { TTSProvider } from "../provider.js";
 import { TTSRequest, safeProgress } from "../types.js";
 import { splitForTTS } from "../split-text.js";
 import { normalizeFishSpeechText, attachInlineLaughter } from "./speech-normalizer.js";
-import { castQuotedDialogue, directQuotedDialogue, prepareFishMultiSpeakerChunks } from "./dialogue-casting.js";
+import { castQuotedDialogue, directQuotedDialogue, prepareFishDirectedChunks, prepareFishMultiSpeakerChunks, stripUnmatchedDialogueQuotes } from "./dialogue-casting.js";
 import { isFishS2Model } from "./control-cues.js";
 import { normalizeNumberLabels, normalizeNumericRanges, normalizeUnknownFieldValues } from "../speech-normalization.js";
 import { adaptPronunciationText } from "../pronunciation.js";
@@ -57,8 +57,8 @@ export class FishAudioProvider implements TTSProvider {
     } = {},
   ) {
     this.inputNormalizationVersion = speechOptions.tskRendering === "direction"
-      ? "fish-speech-normalization-v53-revert-experimental-cues-tsk-direction"
-      : "fish-speech-normalization-v53-revert-experimental-cues";
+      ? "fish-speech-normalization-v58-dialogue-continuations-tsk-direction"
+      : "fish-speech-normalization-v58-dialogue-continuations";
   }
 
   resolveReferenceId(referenceId?: string): string | undefined {
@@ -86,12 +86,11 @@ export class FishAudioProvider implements TTSProvider {
           const meaningfulText = attachInlineLaughter(stripEmptyDialogueLines(speechText), isFishS2Model(request.model) && !multiSpeaker);
           if (!meaningfulText) throw new ProviderError("Fish Audio narration is empty after removing empty dialogue");
           const castText = multiSpeaker ? castQuotedDialogue(meaningfulText) : directedSingleVoice ? directQuotedDialogue(meaningfulText) : meaningfulText;
-          let prepared = multiSpeaker
+          const prepared = multiSpeaker
             ? prepareFishMultiSpeakerChunks(castText, request.maxCharsPerRequest)
-            : splitForTTS(castText, request.maxCharsPerRequest);
-          // A split can leave the narration cue at the end of a request.
-          // Remove only orphan trailing calm cues; preserve normal grouping.
-          if (directedSingleVoice) prepared = prepared.map(chunk => chunk.replace(/(?:\s*\[calm\]\s*)+$/gi, "").trim()).filter(Boolean);
+            : directedSingleVoice
+              ? prepareFishDirectedChunks(castText, request.maxCharsPerRequest)
+              : splitForTTS(castText, request.maxCharsPerRequest);
           if (prepared.some((chunk) => chunk.length > request.maxCharsPerRequest)) throw new ProviderError("Fish Audio chunk exceeds the configured character limit after speaker formatting");
           return prepared;
         })();
@@ -112,6 +111,7 @@ export class FishAudioProvider implements TTSProvider {
     const reusedRequestIds: string[] = [];
     let reusedChunks = 0;
     const chunks = this.prepareSegments(request);
+    if (request.singleProviderRequest && chunks.length !== 1) throw new ProviderError("A single-request repair requires one speech chunk");
 
     let newBilledRequests = 0;
     let newBilledCharacters = 0;
@@ -136,9 +136,11 @@ export class FishAudioProvider implements TTSProvider {
       // segment indices and censor reassembly remain stable. Quoted dialogue
       // and explicit cue/speaker boundaries are left intact.
       const flowingProse = meaningfulText.replace(/(?<=[\p{L}\p{N}.!?…。！？,;:])[ \t]*\r?\n(?:[ \t]*\r?\n)+[ \t]*(?=\p{L})/gu, " ");
-      const dictionaryText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts);
-      const wireText = preparedWire ? text : renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
-      const fixedParts = !preparedWire && this.speechOptions.vocalizationRoot
+      const dictionaryText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts, request.separateMandarinSyllables);
+      const directedText = preparedWire ? text : renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
+      const wireText = stripUnmatchedDialogueQuotes(directedText);
+      if (!wireText.replace(/<\|speaker:[01]\|>/g, "").trim()) throw new ProviderError("Fish Audio segment contains no text after quote cleanup");
+      const fixedParts = !request.singleProviderRequest && !preparedWire && this.speechOptions.vocalizationRoot
         ? await planFixedVocalizations(this.speechOptions.vocalizationRoot, wireText, multiSpeaker ? [referenceId, secondaryReferenceId] : [referenceId])
         : undefined;
       const currentChunk = index + 1;
@@ -249,7 +251,7 @@ export class FishAudioProvider implements TTSProvider {
         continue;
       }
 
-      for (let attempt = 1; attempt <= (request.singleAttempt ? 1 : 3); attempt++) {
+      for (let attempt = 1; attempt <= (request.singleAttempt || request.singleProviderRequest ? 1 : 3); attempt++) {
         let response: Response | undefined;
         let fetchError: unknown;
         try {
@@ -275,7 +277,7 @@ export class FishAudioProvider implements TTSProvider {
 
         if (fetchError !== undefined) {
           const isTransient = isTransientError(fetchError);
-          if (isTransient && !request.singleAttempt && attempt < 3) {
+          if (isTransient && !request.singleAttempt && !request.singleProviderRequest && attempt < 3) {
             const retryAfterMs = findRetryAfterMs(fetchError);
             const delay = this.speechOptions.retryDelayMs !== undefined
               ? this.speechOptions.retryDelayMs
@@ -318,7 +320,7 @@ export class FishAudioProvider implements TTSProvider {
           const rawDetail = (await resp.text()).slice(0, 1000);
           const status = resp.status;
           const isTransient = isTransientError({ status, headers: resp.headers, message: rawDetail });
-          if (isTransient && !request.singleAttempt && attempt < 3) {
+          if (isTransient && !request.singleAttempt && !request.singleProviderRequest && attempt < 3) {
             const retryAfterMs = findRetryAfterMs({ headers: resp.headers, message: rawDetail });
             const delay = this.speechOptions.retryDelayMs !== undefined
               ? this.speechOptions.retryDelayMs

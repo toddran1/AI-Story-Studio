@@ -319,6 +319,9 @@ export class ChapterPipeline {
       await atomicWrite(paths.english, result.text);
       chapter.counts.englishWords = wordCount(result.text);
       chapter.stages.translation.usage = result.usage;
+      if (result.terminologyWarnings.length) chapter.stages.translation.terminologyCheck = {
+        translationFingerprint: fingerprint(result.text), unresolved: result.terminologyWarnings,
+      };
       return result.text;
     });
     let english = translationResult ?? await requireText(paths.english, "translation");
@@ -402,7 +405,10 @@ export class ChapterPipeline {
       const result = await validateChapterQuality(this.llms.forStage(qaConfig), qaConfig, {
         chapter: options.chapter, sourceLanguage: options.story.sourceLanguage, outputLanguage: options.story.outputLanguage,
         source, translation: english, narration, context: qaContext.parsed, authorizedNarrationEntities: qaNaming, profanityMode: options.story.narrationSettings.profanityMode, includeChapterTitle: options.story.narrationSettings.includeChapterTitle !== false,
-        exceptionsContext: [exceptionsPromptSection(exceptions), qaPolicyPrompt(options.story)].filter(Boolean).join("\n"), mode: options.story.qaMode,
+        exceptionsContext: [exceptionsPromptSection(exceptions), qaPolicyPrompt(options.story),
+          chapter.stages.translation.terminologyCheck?.translationFingerprint === fingerprint(english)
+            ? "The translation terminology checker already reports unresolved approved wording as warnings. Treat wording uncertainty alone as a warning. Continue reporting substantive changes to the source meaning normally."
+            : ""].filter(Boolean).join("\n"), mode: options.story.qaMode,
       });
       const effectiveNamingEntities = qaNaming;
       const detections = prepareQaDetections(filterQaDetectionsForStory(options.story, [...deterministic.detections, ...result.value.issues]), { canonicalEntities: qaContext.parsed.canonicalEntities, effectiveNamingEntities, translation: english, narration });
