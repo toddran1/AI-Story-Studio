@@ -12,12 +12,14 @@ import { chapterSchema } from "../src/domain/chapter.js";
 import { qaStateSchema } from "../src/domain/qa.js";
 import { transitionQaFinding } from "../src/qa/review.js";
 import { prepareAgentRun, confirmAgentRun, nextAgentRequest, submitAgentResponse, failAgentRequest, reportAgentRun, resumeAgentRun, type AgentRun } from "../src/agent-processing/service.js";
-import { inventory, inventoryFingerprint, recoverTransactions, commitSnapshot, copySnapshot } from "../src/agent-processing/snapshot.js";
+import { inventory, inventoryFingerprint, recoverTransactions, commitSnapshot, copySnapshot, copyStoryBibleCheckpoints } from "../src/agent-processing/snapshot.js";
 import * as fileFingerprints from "../src/utils/file-fingerprint.js";
 import { importedChapterFingerprint } from "../src/source/importer.js";
 import { fingerprint } from "../src/utils/hash.js";
 import { runAgentCommand } from "../apps/cli/agent.js";
 import { sceneManifestSchema } from "../src/scenes/types.js";
+
+import * as agentRuntime from "../src/agent-processing/runtime.js";
 
 const translation = 'Chapter 1\nThe star lamp lit up. He said, "Welcome."';
 const source = '第一章\n星灯亮起。他说道：“欢迎。”';
@@ -114,6 +116,37 @@ describe("subscription processing", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("retains the verified replay prefix outside the disposable snapshot", async () => {
+    await atomicWriteJson(storyPaths(root, "demo-story", 1).bibleUpdate, { chapterSummary: "The lamp awakens." });
+    let run = await start(await plan(["translation"], [2], { force: true }));
+    const checkpoint = join(storyPaths(root, "demo-story", 1).story, "agent-runs", run.id, "rebuild-checkpoint.json");
+    expect(JSON.parse(await readFile(checkpoint, "utf8"))).toMatchObject({ throughChapter: 1, bible: { chapterSummaries: { "1": "The lamp awakens." } } });
+    run = await respond(run, translation);
+    expect(run.status).toBe("complete");
+    expect(run.steps[0]?.status).toBe("complete");
+    expect(JSON.parse(await readFile(checkpoint, "utf8"))).toMatchObject({ throughChapter: 1 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("returns an unanswered request without executing replay and still detects story edits", async () => {
+    const run = await start(await plan(["translation"]));
+    const spy = vi.spyOn(agentRuntime, "executeAgentStage");
+    expect((await nextAgentRequest(root, "demo-story", run.id)).request).toEqual(run.request);
+    expect(spy).not.toHaveBeenCalled();
+    await atomicWrite(storyPaths(root, "demo-story", 1).original, "Edited source");
+    expect((await nextAgentRequest(root, "demo-story", run.id)).status).toBe("needs-input");
+  });
+  it("copies derived checkpoints without including them in the content inventory or publishing them", async () => {
+    const story = storyPaths(root, "demo-story", 1).story;
+    const cache = join("cache", "story-bible-checkpoints", "0100.json");
+    const before = await inventory(story, { chapters: [1] });
+    await atomicWrite(join(story, cache), "corrupt cache is verified by the rebuild reader");
+    expect(await inventory(story, { chapters: [1] })).toEqual(before);
+    const target = join(root, "snapshot-cache");
+    await copyStoryBibleCheckpoints(story, target);
+    expect(await readFile(join(target, cache), "utf8")).toContain("corrupt cache");
+    await symlink(join(story, cache), join(story, "cache", "story-bible-checkpoints", "0200.json"));
+    await expect(copyStoryBibleCheckpoints(story, target)).rejects.toThrow("Invalid checkpoint file");
+  });
   it("requires matching confirmation and preserves all content during preview and requests", async () => {
     const story = storyPaths(root, "demo-story", 1).story;
     const before = inventoryFingerprint(await inventory(story));

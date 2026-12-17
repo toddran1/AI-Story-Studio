@@ -28,8 +28,9 @@ const referenceId = provider.resolveReferenceId(voice === "dialogue" ? tts.secon
 if (!referenceId) throw new Error(`The selected story has no configured Fish ${voice} voice.`);
 
 if (values.preview) {
+  const text = cue === "tsk" ? "[clicks tongue once in disapproval]" : cue === "scream" ? "[shouting] Ah!" : `[${cue}]`;
   const result = await provider.synthesize({
-    ...tts, referenceId, text: cue === "tsk" ? "[clicks tongue once in disapproval]" : `[${cue}]`, exactChunk: true, voiceMode: "narrator-only",
+    ...tts, referenceId, text, exactChunk: true, voiceMode: "narrator-only",
     singleAttempt: true,
   });
   await atomicWrite(values.preview, result.audio);

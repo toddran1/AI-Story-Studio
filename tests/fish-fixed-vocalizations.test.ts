@@ -81,3 +81,26 @@ it("keeps a repair to one provider call even when a fixed clip could split the s
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("reuses a voice-specific scream for standalone cries and preserves shouted words", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fixed-scream-test-"));
+  const scream = Buffer.from("dialogue scream");
+  try {
+    const directory = fixedVoiceDirectory(root, "dialogue");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "scream.mp3"), scream);
+    for (const cry of ["AAAGH!", "[shouting] Ah!"]) {
+      const text = `<|speaker:0|>Before.\n\n<|speaker:1|>[soft] "${cry}"<|speaker:0|>\n\n[calm] After.`;
+      expect(await planFixedVocalizations(root, text, ["narrator", "dialogue"])).toEqual([
+        { text: "<|speaker:0|>Before." },
+        { clip: scream },
+        { text: "<|speaker:0|>\n\n[calm] After." },
+      ]);
+    }
+    expect(await planFixedVocalizations(root, '“[shouting] Ah! Run!”', ["dialogue"])).toBeUndefined();
+    expect(await planFixedVocalizations(root, 'The transcript contained “AAAGH!”', ["dialogue"])).toBeUndefined();
+    expect(await planFixedVocalizations(root, '“AAAGH!”', ["narrator"])).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

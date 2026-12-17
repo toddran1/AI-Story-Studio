@@ -12,7 +12,7 @@ import type { TTSProvider } from "./provider.js";
 import { type TTSRequest, type TTSResult, type TtsQualityProgress, safeProgress } from "./types.js";
 import { scanVocalizations } from "./vocalizations.js";
 import { splitOpeningSentenceForTTSRepair } from "./split-text.js";
-import { normalizeNumericRanges } from "./speech-normalization.js";
+import { normalizeNumericRanges, normalizeSpokenIntegers } from "./speech-normalization.js";
 
 export const TTS_QUALITY_GUARD_VERSION = "tts-quality-guard-v3";
 
@@ -135,7 +135,7 @@ export function tokenizeSpoken(text: string): string[] {
   normalized = normalized.replace(/\[([^\]]+)\]/g, (_, cue: string) => {
     return isKnownFishControlCue(cue) ? " " : ` ${cue} `;
   });
-  normalized = normalized.toLocaleLowerCase();
+  normalized = normalizeSpokenIntegers(normalized).toLocaleLowerCase();
   for (const [pattern, replacement] of contractions) normalized = normalized.replace(pattern, replacement);
   const tokens = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
   const output: string[] = [];

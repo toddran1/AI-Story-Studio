@@ -14,5 +14,5 @@
     "rootDir": ".",
     "types": ["node", "vitest/globals"]
   },
-  "include": ["apps/**/*.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["apps/**/*.ts", "src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
 }

@@ -1,3 +1,4 @@
+import { mapLimit } from "../utils/map-limit.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,12 +27,16 @@ export async function loadRebuildInputs(root: string, slug: string, numbers: num
   hash.update("story-bible-checkpoint-v1\0");
   hash.update(canonicalOverlayText ?? "");
   const inputs: RebuildInput[] = [];
-  for (const number of numbers) {
+  const records = await mapLimit(numbers, 16, async (number) => {
     const paths = storyPaths(root, slug, number);
     const metadata = await readJsonIfExists<{ stages?: { storyBible?: { status?: string; outputFingerprint?: string; completedAt?: string } } }>(paths.chapterMeta);
     const state = metadata?.stages?.storyBible;
     const skip = state?.status === "failed" && !state.outputFingerprint && !state.completedAt;
     const [updateText, backfillText] = await Promise.all([readIfExists(paths.bibleUpdate), readIfExists(paths.visualEvidenceBackfill)]);
+    return { number, skip, updateText, backfillText };
+  });
+  // Hash in chapter order regardless of read completion order.
+  for (const { number, skip, updateText, backfillText } of records) {
     hash.update(JSON.stringify([number, skip, updateText ?? null, backfillText ?? null]));
     inputs.push({ number, skip, updateText, backfillText, prefixFingerprint: hash.copy().digest("hex") });
   }
@@ -56,4 +61,21 @@ export async function loadVerifiedCheckpoint(root: string, slug: string, inputs:
 export async function saveCheckpoint(root: string, slug: string, input: RebuildInput, bible: StoryBible): Promise<void> {
   if (input.number % 100 !== 0) return;
   await atomicWriteJson(checkpointPath(root, slug, input.number), { version: 1, throughChapter: input.number, inputFingerprint: input.prefixFingerprint, bible });
+}
+
+/** A single bounded, durable prefix for bridge replay. Its inputs are verified
+ * against actual history on every use, including canonical overlay and skips. */
+export async function loadReplayCheckpoint(path: string, inputs: RebuildInput[]): Promise<{ bible: StoryBible; throughChapter: number } | undefined> {
+  const raw = await readJsonIfExists(path).catch((error) => {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  });
+  const parsed = checkpointSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  const input = inputs.find(item => item.number === parsed.data.throughChapter);
+  return input?.prefixFingerprint === parsed.data.inputFingerprint
+    ? { bible: parsed.data.bible, throughChapter: input.number } : undefined;
+}
+export async function saveReplayCheckpoint(path: string, input: RebuildInput, bible: StoryBible): Promise<void> {
+  await atomicWriteJson(path, { version: 1, throughChapter: input.number, inputFingerprint: input.prefixFingerprint, bible });
 }

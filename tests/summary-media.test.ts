@@ -81,7 +81,7 @@ describe("summary narration and audio", () => {
     const canonical = await create(), result = await media.narration("demo-story", canonical.id);
     expect(result.text).toBe(canonical.text); expect(result.narration?.text).toContain("Hey Malakai");
     const request = llm.calls[1]!; expect(request.model).toBe("narration-model");
-    expect(request.input).toContain("Malakai Sterling"); expect(request.input).toContain('"shortName": "Malakai"'); expect(request.input).toContain("苏铭"); expect(request.instructions).toContain("canonical story recap");
+    expect(request.input).toContain("Malakai Sterling"); expect(request.input).toContain('"shortName":"Malakai"'); expect(request.input).toContain("苏铭"); expect(request.instructions).toContain("canonical story recap");
     expect(result.narration?.text).toBe("Malakai Sterling fell into the monster horde. None noticed Malakai seething. “Hey Malakai!”");
   });
 
@@ -120,7 +120,7 @@ describe("summary narration and audio", () => {
     bible.canonicalEntities[0]!.aliasNarrationRules = [{ alias: "Student Su", behavior: "no_override" }];
     await atomicWriteJson(storyPaths(root, "demo-story", 1).bible, bible);
     const canonical = await create(); await media.narration("demo-story", canonical.id);
-    expect(llm.calls[1]!.input).toContain('"preferredNarrationName": "Shi Wang"'); expect(llm.calls[1]!.input).toContain('"alias": "Student Su"');
+    expect(llm.calls[1]!.input).toContain('"preferredNarrationName":"Shi Wang"'); expect(llm.calls[1]!.input).toContain('"alias":"Student Su"');
     bible.canonicalEntities[0]!.preferredNarrationName = "Malakai";
     await atomicWriteJson(storyPaths(root, "demo-story", 1).bible, bible);
     expect(await media.get("demo-story", canonical.id)).toMatchObject({ text: canonical.text, status: "complete", narration: { status: "stale" } });

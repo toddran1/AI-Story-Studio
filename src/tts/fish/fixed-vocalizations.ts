@@ -7,7 +7,7 @@ import { scanVocalizations } from "../vocalizations.js";
 import { FISH_S2_CONTROL_CUES } from "./control-cues.js";
 import type { TTSRequest } from "../types.js";
 
-export const FIXED_VOCALIZATION_CUES = ["laughing", "chuckle", "tsk"] as const;
+export const FIXED_VOCALIZATION_CUES = ["laughing", "chuckle", "tsk", "scream"] as const;
 export type FixedVocalizationCue = (typeof FIXED_VOCALIZATION_CUES)[number];
 const controlCues = new Set<string>(FISH_S2_CONTROL_CUES);
 const closingQuotes: Record<string, string> = { "“": "”", '"': '"', "‘": "’", "「": "」", "『": "』", "«": "»" };
@@ -20,8 +20,22 @@ function fixedVocalizationEvents(text: string) {
   const events = [...text.matchAll(/<\|speaker:([01])\|>|\[(laughing|chuckle)\]/gi)].map((match): FixedVocalizationEvent => match[1]
     ? { index: match.index, speaker: Number(match[1]) }
     : { index: match.index, length: match[0].length, cue: match[2]!.toLowerCase() === "laughing" ? "laughing" : "chuckle", count: 1 });
-  if (!/\btsk\b/i.test(text)) return events;
+  const addScream = (index: number, length: number) => {
+    const before = text.slice(0, index).replace(/(?:\[(?:soft|calm)\]|<\|speaker:[01]\|>)[ \t]*/giu, "");
+    const after = text.slice(index + length).replace(/<\|speaker:[01]\|>/giu, "");
+    const opener = /([“"‘「『«])[ \t]*$/u.exec(before)?.[1];
+    if (opener ? !after.trimStart().startsWith(closingQuotes[opener]!) :
+      !/(?:^|\n)[ \t]*$/u.test(before) || !/^[ \t]*(?:\r?\n|$)/u.test(after)) return;
+    if (/\b(?:word|text|transcript|term|wrote|typed|spelled|literal(?:ly)?)\b[^.!?\n]{0,45}$/iu.test(before.slice(-80))) return;
+    events.push({ index, length, cue: "scream", count: 1 });
+  };
+  for (const match of text.matchAll(/\[shouting\][ \t]+ah!+/giu)) addScream(match.index, match[0].length);
+  if (!/\btsk\b|a{3,}|ah{3,}/iu.test(text)) return events.sort((left, right) => left.index - right.index);
   for (const item of scanVocalizations(text)) {
+    if (item.vocalization === "scream") {
+      addScream(item.start, item.end - item.start);
+      continue;
+    }
     if (item.vocalization !== "scoff" || !/^tsk\b/iu.test(item.sourceText)) continue;
     const before = text.slice(Math.max(0, item.start - 80), item.start);
     const after = text.slice(item.end);

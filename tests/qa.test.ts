@@ -108,7 +108,7 @@ describe("QA authorized narration naming", () => {
     });
     const call = qaCall(llm) as { input: string };
     expect(call.input).toContain('Preferred Narration Name "Vega Treasures Pavilion"');
-    expect(call.input).toContain('ESTABLISHED STORY BIBLE:\n' + JSON.stringify(stale, null, 2));
+    expect(call.input).toContain('ESTABLISHED STORY BIBLE:\n' + JSON.stringify(stale));
     expect(result.value.checks.names).toBe("pass");
   });
   it("passes explicit authorized mappings to the model and accepts no finding for authorized replacement in dialogue", async () => {
@@ -154,7 +154,7 @@ describe("QA authorized narration naming", () => {
   });
 
   it("records the bumped prompt version", () => {
-    expect(QA_PROMPT_VERSION).toBe("22-preserve-meters");
+    expect(QA_PROMPT_VERSION).toBe("23-compact-context");
   });
 
   it("documents the output contract, severity rubric, and repair-routing phrasing", () => {

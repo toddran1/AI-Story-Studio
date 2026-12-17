@@ -48,7 +48,8 @@
     "smoke": "node --import tsx apps/cli/smoke.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "story:agent": "node --import tsx apps/cli/agent.ts"
+    "story:agent": "node --import tsx apps/cli/agent.ts",
+    "benchmark:agent": "node --import tsx scripts/benchmark-agent-overhead.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.0",

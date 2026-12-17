@@ -2,7 +2,7 @@ import { fingerprint } from "../utils/hash.js";
 import { scanVocalizations, type VocalizationRenderStrategy } from "./vocalizations.js";
 import type { TTSProvider } from "./provider.js";
 
-export const SPEECH_NORMALIZATION_VERSION = "speech-normalization-v15-numeric-ranges";
+export const SPEECH_NORMALIZATION_VERSION = "speech-normalization-v16-large-integers";
 export type SpeechNormalizationMode = "automatic" | "enabled" | "disabled";
 export type TimeSpeechMode = "natural_12h" | "natural_24h" | "preserve";
 export type VocalizationMode = "automatic" | "preserve" | "disabled";
@@ -80,9 +80,23 @@ export function normalizeSpeechText(text: string, language: string, settings: Sp
   replace("chapter", /\bChapter\s+(\d{1,4})(?![\d:])/giu, written => {
     const value = Number(/\d+/.exec(written)?.[0]); return Number.isSafeInteger(value) ? `chapter ${speakInteger(value)}` : undefined;
   });
-  replace("number", /(?<![\p{L}\p{N}])\d{1,3}(?:,\d{3})+(?![\p{L}\p{N}])/gu, written => speakInteger(Number(written.replaceAll(",", ""))));
+  replace("number", groupedIntegerPattern, speakWrittenInteger);
   output = applyVocalizations(output, settings, vocalizationRendering, transformations);
   return { text: output, transformations, warnings: [] };
+}
+
+const groupedIntegerPattern = /(?<![\p{L}\p{N}_.,:/-])\d{1,3}(?:,\d{3})+(?![\p{L}\p{N}_]|[.,:/-]\d)/gu;
+const spokenIntegerPattern = /(?<![\p{L}\p{N}_.,:/-])(?:\d{1,3}(?:,\d{3})+|\d{3,})(?![\p{L}\p{N}_]|[.,:/-]\d)/gu;
+
+function speakWrittenInteger(written: string): string {
+  if (/^0\d/u.test(written)) return written;
+  const value = Number(written.replaceAll(",", ""));
+  return Number.isSafeInteger(value) ? speakInteger(value) : written;
+}
+
+/** Expand prose quantities for speech, leaving decimals and compound identifiers intact. */
+export function normalizeSpokenIntegers(text: string): string {
+  return text.replace(spokenIntegerPattern, speakWrittenInteger);
 }
 
 /** Converts bounded game UI panels into speech without touching prose parentheses. */
@@ -98,7 +112,7 @@ export function normalizeStructuredSpeechBlock(written: string, offset?: number,
     .replace(/(?<![\p{L}\p{N}])(EXP|XP|HP|MP)\s*\/\s*(?=\.|$)/giu, "$1")
     .replace(/(?<![\p{L}\p{N}_.,])(?:\d{1,3}(?:,\d{3})+|\d{1,9})(?![\p{L}\p{N}_]|[.,]\d)/gu, (number) => {
       const value = Number(number.replaceAll(",", ""));
-      return Number.isSafeInteger(value) && value <= 999_999_999 ? speakInteger(value) : number;
+      return Number.isSafeInteger(value) ? speakInteger(value) : number;
     })
     .replace(/\s*\.\s*/gu, ". ")
     .trim().replace(/[\s.]+$/u, "");
@@ -267,10 +281,15 @@ function speakCurrency(value: string) {
   return cents ? `${base} and ${speakInteger(cents)} cent${cents === 1 ? "" : "s"}` : base;
 }
 export function speakInteger(value: number): string {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 999_999_999) return String(value);
+  if (!Number.isSafeInteger(value) || value < 0) return String(value);
   if (value < 20) return small[value]!;
   if (value < 100) return `${tens[Math.floor(value / 10)]}${value % 10 ? `-${small[value % 10]}` : ""}`;
   if (value < 1_000) return `${small[Math.floor(value / 100)]} hundred${value % 100 ? ` ${speakInteger(value % 100)}` : ""}`;
-  if (value < 1_000_000) return `${speakInteger(Math.floor(value / 1_000))} thousand${value % 1_000 ? ` ${speakInteger(value % 1_000)}` : ""}`;
-  return `${speakInteger(Math.floor(value / 1_000_000))} million${value % 1_000_000 ? ` ${speakInteger(value % 1_000_000)}` : ""}`;
+  const scales = [[1e15, "quadrillion"], [1e12, "trillion"], [1e9, "billion"], [1e6, "million"], [1e3, "thousand"]] as const;
+  for (const [size, name] of scales) {
+    if (value < size) continue;
+    const remainder = value % size;
+    return `${speakInteger(Math.floor(value / size))} ${name}${remainder ? ` ${speakInteger(remainder)}` : ""}`;
+  }
+  return String(value);
 }

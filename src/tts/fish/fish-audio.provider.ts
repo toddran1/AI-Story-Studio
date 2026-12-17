@@ -10,7 +10,7 @@ import { splitForTTS } from "../split-text.js";
 import { normalizeFishSpeechText, attachInlineLaughter } from "./speech-normalizer.js";
 import { castQuotedDialogue, directQuotedDialogue, prepareFishDirectedChunks, prepareFishMultiSpeakerChunks, stripUnmatchedDialogueQuotes } from "./dialogue-casting.js";
 import { isFishS2Model } from "./control-cues.js";
-import { normalizeNumberLabels, normalizeNumericRanges, normalizeUnknownFieldValues } from "../speech-normalization.js";
+import { normalizeNumberLabels, normalizeNumericRanges, normalizeSpokenIntegers, normalizeUnknownFieldValues } from "../speech-normalization.js";
 import { adaptPronunciationText } from "../pronunciation.js";
 import type { VocalizationCapabilities, VocalizationRenderStrategy } from "../vocalizations.js";
 import { logger } from "../../utils/logger.js";
@@ -57,8 +57,8 @@ export class FishAudioProvider implements TTSProvider {
     } = {},
   ) {
     this.inputNormalizationVersion = speechOptions.tskRendering === "direction"
-      ? "fish-speech-normalization-v58-dialogue-continuations-tsk-direction"
-      : "fish-speech-normalization-v58-dialogue-continuations";
+      ? "fish-speech-normalization-v59-large-integers-tsk-direction"
+      : "fish-speech-normalization-v59-large-integers";
   }
 
   resolveReferenceId(referenceId?: string): string | undefined {
@@ -136,7 +136,7 @@ export class FishAudioProvider implements TTSProvider {
       // segment indices and censor reassembly remain stable. Quoted dialogue
       // and explicit cue/speaker boundaries are left intact.
       const flowingProse = meaningfulText.replace(/(?<=[\p{L}\p{N}.!?…。！？,;:])[ \t]*\r?\n(?:[ \t]*\r?\n)+[ \t]*(?=\p{L})/gu, " ");
-      const dictionaryText = renderFishPronunciationDictionary(flowingProse, request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts, request.separateMandarinSyllables);
+      const dictionaryText = renderFishPronunciationDictionary(normalizeSpokenIntegers(flowingProse), request.pronunciationDictionary, request.model, request.pronunciationProtectedTerms, request.pronunciationIdentityConflicts, request.separateMandarinSyllables);
       const directedText = preparedWire ? text : renderFishPronunciationDictionary(dictionaryText, request.pronunciationPinyinRules, request.model);
       const wireText = stripUnmatchedDialogueQuotes(directedText);
       if (!wireText.replace(/<\|speaker:[01]\|>/g, "").trim()) throw new ProviderError("Fish Audio segment contains no text after quote cleanup");

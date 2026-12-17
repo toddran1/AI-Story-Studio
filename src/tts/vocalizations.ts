@@ -66,7 +66,7 @@ const lexicon: LexemeEntry[] = [
   { pattern: "gasp(?:[, \\t]+gasp)*", vocalization: "gasp", confidence: .85, spoken: fixed("gasp") },
   { pattern: "oo+h", vocalization: "gasp", confidence: .6, spoken: collapsed() },
   // An elongated, emphatic cry is a scream, not an intake of breath.
-  { pattern: "(?:a+h{3,}|a{3,}h*)(?=!)", vocalization: "scream", confidence: .9, spoken: fixed("ah") },
+  { pattern: "(?:a+h{3,}|a{3,}(?:g+h+|h*))(?=!)", vocalization: "scream", confidence: .9, spoken: fixed("ah") },
   { pattern: "ah+", vocalization: "gasp", confidence: .65, spoken: collapsed() },
   { pattern: "oh", vocalization: "exclamation", confidence: .5, spoken: fixed("oh") },
 ];

@@ -1,4 +1,4 @@
-import { normalizeSpeechForProvider } from "./speech-normalization.js";
+import { normalizeSpeechForProvider, normalizeSpokenIntegers } from "./speech-normalization.js";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -283,7 +283,7 @@ export async function prepareStoredChapterTtsSegment(options: { root: string; st
     const comparableText = (text: string | undefined) => {
       const fishText = text?.replace(/<\|speaker:[01]\|>/g, "").replace(/\[(?:calm|soft)\]/gi, " ");
       const comparable = provider.name === "fish" && fishText !== undefined
-        ? stripUnmatchedDialogueQuotes(fishText).replace(/\s+/g, " ").trim()
+        ? normalizeSpokenIntegers(stripUnmatchedDialogueQuotes(fishText)).replace(/\s+/g, " ").trim()
         : text;
       // Older bleeped clips may have the same words but no synthetic quote at the join.
       return existingCensor ? comparable?.replace(/^[“‘"「『«]+|[”’"」』»]+$/gu, "") : comparable;

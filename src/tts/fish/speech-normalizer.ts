@@ -1,7 +1,7 @@
 import { stripSpeechMarkdownEmphasis as stripFishMarkdownEmphasis } from "../markdown-emphasis.js";
 export { stripSpeechMarkdownEmphasis as stripFishMarkdownEmphasis } from "../markdown-emphasis.js";
 import { disambiguateFishS2Brackets, isFishS2Model } from "./control-cues.js";
-import { stripFishDanglingDashes, stripFishLeadingHehe, normalizeNumberLabels, normalizeNumericRanges, normalizeUnknownFieldValues, normalizeDecimalPercentages, normalizeStructuredSpeechBlock, normalizeSystemMetadataText, speakInteger, stripStandaloneEllipsisLines } from "../speech-normalization.js";
+import { stripFishDanglingDashes, stripFishLeadingHehe, normalizeNumberLabels, normalizeNumericRanges, normalizeSpokenIntegers, normalizeUnknownFieldValues, normalizeDecimalPercentages, normalizeStructuredSpeechBlock, normalizeSystemMetadataText, speakInteger, stripStandaloneEllipsisLines } from "../speech-normalization.js";
 import { scanVocalizations } from "../vocalizations.js";
 
 /** Keep a quoted laughter reaction attached to the words it directs. */
@@ -162,7 +162,7 @@ export function normalizeFishSpeechText(text: string, model?: string, options: {
     /(?<![\p{L}\p{N}_.,:/-])(\d{1,3}(?:,\d{3})*|\d{1,9})!(?=[ \t]*\n[ \t]*\n)/gu,
     (written, digits: string) => {
       const value = Number(digits.replaceAll(",", ""));
-      return Number.isSafeInteger(value) && value <= 999_999_999 ? `${speakInteger(value)}.` : written;
+      return Number.isSafeInteger(value) ? `${speakInteger(value)}.` : written;
     },
   );
   const normalizedValues = closedParagraphs
@@ -193,13 +193,7 @@ export function normalizeFishSpeechText(text: string, model?: string, options: {
   // Spell out whole-number quantities so trailing zeroes and thousands commas
   // are not interpreted as separate digits. Leave decimals, times and IDs intact.
   const expandedValues = replaceAll(replaceAll(replaceAll(normalizedValues, TITLE_REPLACEMENTS), INITIALISM_REPLACEMENTS), UNIT_REPLACEMENTS);
-  const spokenValues = expandedValues.replace(
-    /(?<![\p{L}\p{N}_.,:/-])(?:\d{1,3}(?:,\d{3})+|\d{3,})(?![\p{L}\p{N}_]|[.,:/-]\d)/gu,
-    (written) => {
-      const value = Number(written.replaceAll(",", ""));
-      return Number.isSafeInteger(value) && value <= 999_999_999 ? speakInteger(value) : written;
-    },
-  );
+  const spokenValues = normalizeSpokenIntegers(expandedValues);
   return spokenValues
     .replace(/\b((?:[A-Z]\.){2,})\.(?=\s|$)/g, "$1")
     .replace(/[ \t]+/g, " ")

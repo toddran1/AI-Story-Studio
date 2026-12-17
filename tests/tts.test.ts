@@ -295,7 +295,7 @@ describe("Fish TTS", () => {
     await provider.synthesize({ text: "**Important:** *whisper this.* [sad] 2 * 2", model: "s2.1-pro", speed: 1, format: "mp3", sampleRate: 44100, bitrate: 128, normalize: true, maxCharsPerRequest: 500 });
     const body = JSON.parse(String((fetcher.mock.calls[0]?.[1] as RequestInit).body));
     expect(body.text).toBe("Important: whisper this. [sad] 2 * 2");
-    expect(provider.inputNormalizationVersion).toBe("fish-speech-normalization-v58-dialogue-continuations");
+    expect(provider.inputNormalizationVersion).toBe("fish-speech-normalization-v59-large-integers");
   });
 
   it("does not turn profanity into the literal word bleep inside Fish", async () => {
@@ -566,6 +566,23 @@ describe("Fish TTS", () => {
     expect(result.segments.length).toBeGreaterThan(1);
     expect(result.segmentTexts!.map(text => text.replace(/\n\n/g, " "))).toEqual(posted);
     expect(result.segmentTexts).toHaveLength(result.segments.length);
+  });
+
+  it.each([false, true])("sends large quantities as words to Fish (saved exact segment: %s)", async (exactChunk) => {
+    const posted: string[] = [];
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      posted.push(JSON.parse(String(init?.body)).text);
+      return new Response(new Uint8Array([1]), { headers: { "content-type": "audio/mpeg" } });
+    });
+    const provider = new FishAudioProvider("test-key", fetcher as typeof fetch);
+    await provider.synthesize({
+      text: "Consumes 100,000,000,000 experience points and 12,450 gold. The total was 100000000000.",
+      exactChunk, model: "s2-pro", speed: 1, format: "mp3", sampleRate: 44100, bitrate: 128,
+      normalize: true, maxCharsPerRequest: 500,
+    });
+    expect(posted).toEqual([
+      "Consumes one hundred billion experience points and twelve thousand four hundred fifty gold. The total was one hundred billion.",
+    ]);
   });
 
   it("removes orphan marks from Fish requests while retaining stored segment text", async () => {

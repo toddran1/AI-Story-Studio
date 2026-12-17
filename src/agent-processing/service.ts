@@ -20,7 +20,7 @@ import { directStagePrerequisites, orderedBatchStages } from "../studio/stage-ex
 import { manualAcceptanceFingerprint } from "../studio/stage-acceptance.js";
 import { sceneManifestSchema } from "../scenes/types.js";
 import { writeArtworkOutputManifest } from "../artwork/output-index-revision.js";
-import { inventory, inventoryFingerprint, copySnapshot, commitSnapshot, recoverTransactions, safeRelative } from "./snapshot.js";
+import { inventory, inventoryFingerprint, copySnapshot, copyStoryBibleCheckpoints, commitSnapshot, recoverTransactions, safeRelative } from "./snapshot.js";
 import { executeAgentStage, type AgentStage, type AgentRequest } from "./runtime.js";
 
 export const agentStageSchema = z.enum(["translation", "narration", "qa", "storyBible", "continuity", "scenePlanning", "artwork"]);
@@ -248,6 +248,9 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
       if (inventoryFingerprint(before) !== run.storyFingerprint) {
         run.status = "needs-input"; run.diagnostic = "Story changed while this run was paused. Prepare and confirm a new run; prior completed outputs are preserved."; await save(root, run); return run;
       }
+      // A repeated next is a read of the pending request, not another pipeline run.
+      // Keep the authoritative inventory check above, even when returning it.
+      if (run.request && !run.responses[run.request.id]) return run;
       let pending: AgentRequest | undefined;
       let committing = false;
       try {
@@ -261,6 +264,7 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
           await rm(paths.snapshotRoot, { recursive: true, force: true });
           const snapshotStory = storyPaths(paths.snapshotRoot, storySlug, 1).story;
           await copySnapshot(storyDir, snapshotStory, before);
+          await copyStoryBibleCheckpoints(storyDir, snapshotStory);
           const config = await loadStory(paths.snapshotRoot, storySlug);
           await executeAgentStage({ root: paths.snapshotRoot, runDir: paths.directory, story: config, chapter: step.chapter, stage: step.stage,
             source: await sourceMetadata(paths.snapshotRoot, storySlug, step.chapter), force: run.input.force,

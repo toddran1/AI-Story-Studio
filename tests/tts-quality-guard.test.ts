@@ -35,6 +35,12 @@ import { testStory } from "./helpers.js";
 
 const bytes = (marker: string, length = 8) => new Uint8Array([...Buffer.from(marker.padEnd(length, marker))]);
 
+it("scores numeric and spelled large quantities equivalently", () => {
+  const words = "one hundred billion experience and twelve thousand four hundred fifty gold";
+  const digits = "100,000,000,000 experience and 12,450 gold";
+  expect(tokenizeSpoken(digits)).toEqual(tokenizeSpoken(words));
+});
+
 class ScriptedTTS implements TTSProvider {
   readonly name = "fish";
   calls: TTSRequest[] = [];

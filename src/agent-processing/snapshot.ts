@@ -154,3 +154,21 @@ export async function commitSnapshot(story: string, snapshot: string, runDir: st
     throw error;
   }
 }
+
+/** Derived caches are copied separately: they never participate in the story
+ * inventory or commit. Rebuild verifies their input fingerprints before reuse. */
+export async function copyStoryBibleCheckpoints(source: string, target: string): Promise<void> {
+  const subpath = join("cache", "story-bible-checkpoints");
+  for (const part of ["cache", subpath]) {
+    try {
+      const info = await lstat(join(source, part));
+      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`Invalid checkpoint directory: ${part}`);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  }
+  const entries = await readdir(join(source, subpath), { withFileTypes: true });
+  await mkdir(join(target, subpath), { recursive: true });
+  await mapLimit(entries.filter(entry => /^\d+\.json$/.test(entry.name)), 8, async entry => {
+    if (!entry.isFile() || entry.isSymbolicLink()) throw new Error(`Invalid checkpoint file: ${entry.name}`);
+    await copyFile(join(source, subpath, entry.name), join(target, subpath, entry.name), constants.COPYFILE_FICLONE);
+  });
+}

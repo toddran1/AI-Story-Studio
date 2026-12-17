@@ -99,7 +99,7 @@ describe("preferred narration names", () => {
     expect(narrationNamingChanged(before, after)).toBe(true);
     expect(translationInstructions("zh-CN", "en-US")).toMatch(/localizedNaming.*narration-facing/i);
     expect(translationInstructions("zh-CN", "en-US")).toMatch(/must not overwrite canonical translated names/i);
-    expect(TRANSLATION_PROMPT_VERSION).toBe("11"); expect(TRANSLATION_FINGERPRINT_VERSION).toBe("2");
+    expect(TRANSLATION_PROMPT_VERSION).toBe("12"); expect(TRANSLATION_FINGERPRINT_VERSION).toBe("2");
   });
 
   it("preflights every affected chapter before invalidating any chapter metadata", async () => {
@@ -114,7 +114,7 @@ describe("preferred narration names", () => {
   it("passes structured naming rules into the narration request", async () => {
     let request: any; const provider: LLMProvider = { name: "openai", validateConfiguration: async () => undefined, generateText: async (value) => { request = value; return { text: "Big Mike entered." }; }, generateStructured: async () => { throw new Error("unused"); } };
     await polishNarration(provider, { provider: "openai", model: "test-model" }, "Michael entered.", "English", { canonicalEntities: [{ canonicalName: "Michael Johnson", preferredNarrationName: "Big Mike", aliasNarrationRules: [{ alias: "Michael", behavior: "use_preferred" }] }] });
-    expect(request.input).toContain('"preferredNarrationName": "Big Mike"'); expect(request.input).toContain('"behavior": "use_preferred"'); expect(request.instructions).toMatch(/context requires/);
+    expect(request.input).toContain('"preferredNarrationName":"Big Mike"'); expect(request.input).toContain('"behavior":"use_preferred"'); expect(request.instructions).toMatch(/context requires/);
   });
 
   it("gives the narration provider contextual Malakai Sterling guidance without deterministic replacement", async () => {
@@ -135,7 +135,7 @@ describe("preferred narration names", () => {
       "“Hey Malakai, what are you doing over there?”",
       "The official record identified Malakai Sterling as the academy's representative.",
     ]);
-    for (const request of requests) { expect(request.input).toContain('"canonicalName": "Su Ming"'); expect(request.input).toContain('"fullName": "Malakai Sterling"'); expect(request.input).toContain('"shortName": "Malakai"'); }
+    for (const request of requests) { expect(request.input).toContain('"canonicalName":"Su Ming"'); expect(request.input).toContain('"fullName":"Malakai Sterling"'); expect(request.input).toContain('"shortName":"Malakai"'); }
     expect(requests[0]!.instructions).toMatch(/first introductions/i); expect(requests[0]!.instructions).toMatch(/established narration/i); expect(requests[0]!.instructions).toMatch(/familiar dialogue/i); expect(requests[0]!.instructions).toMatch(/formal\/legal\/official/i);
   });
 

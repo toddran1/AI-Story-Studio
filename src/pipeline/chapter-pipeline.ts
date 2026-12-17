@@ -89,6 +89,8 @@ export type PipelineStageEvent = { stage: StageName; status: "started" | "progre
 export type PipelineOptions = {
   root: string; story: Story; chapter: number; inputPath: string; force?: ForceStage;
   stopAfter?: StageName;
+  /** Private bridge cache; actual history is fingerprint-verified before reuse. */
+  replayCheckpointPath?: string;
   source?: Chapter["source"];
   productionRunId?: string; queueJobId?: string;
   onStageEvent?: (event: PipelineStageEvent) => void;
@@ -136,7 +138,7 @@ export class ChapterPipeline {
     if (!source.trim()) throw new PipelineError(`Input file is empty: ${options.inputPath}`);
     const savedBible = await readJsonIfExists(paths.bible);
     if (savedBible) await backfillCanonicalSnapshots(options.root, options.story.slug, storyBibleSchema.parse(savedBible));
-    let bible = await rebuildStoryBibleBeforeChapter(options.root, options.story.slug, options.chapter);
+    let bible = await rebuildStoryBibleBeforeChapter(options.root, options.story.slug, options.chapter, { replayCheckpointPath: options.replayCheckpointPath });
     const revealRegistry = await loadIdentityReveals(options.root, options.story.slug);
     const revealLinks = activeIdentityReveals(revealRegistry, options.chapter);
     const narrationRevealLinks = revealRegistry.filter(link => link.firstChapter <= options.chapter);

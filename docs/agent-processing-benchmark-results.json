@@ -1,0 +1,264 @@
+{
+  "baselineCommit": "f13aa1f0a12698a64d001ccc7a9dc42fee2d4dfe",
+  "historyChapters": 1600,
+  "samples": {
+    "before": [
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 6612,
+            "networkAttempts": 0,
+            "wallMs": 7505
+          },
+          "capture": {
+            "durationMs": 4119,
+            "networkAttempts": 0,
+            "promptCharacters": 47602,
+            "wallMs": 4425
+          },
+          "pending": {
+            "durationMs": 3919,
+            "networkAttempts": 0,
+            "wallMs": 4233
+          },
+          "respond": {
+            "durationMs": 4262,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 4571
+          },
+          "context": {
+            "durationMs": 10,
+            "networkAttempts": 0,
+            "characters": 31916,
+            "retainedEntities": 32,
+            "reviewPairs": 300,
+            "wallMs": 323
+          }
+        }
+      },
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 3672,
+            "networkAttempts": 0,
+            "wallMs": 3972
+          },
+          "capture": {
+            "durationMs": 4085,
+            "networkAttempts": 0,
+            "promptCharacters": 47602,
+            "wallMs": 4393
+          },
+          "pending": {
+            "durationMs": 3882,
+            "networkAttempts": 0,
+            "wallMs": 4190
+          },
+          "respond": {
+            "durationMs": 4228,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 4537
+          },
+          "context": {
+            "durationMs": 10,
+            "networkAttempts": 0,
+            "characters": 31916,
+            "retainedEntities": 32,
+            "reviewPairs": 300,
+            "wallMs": 322
+          }
+        }
+      },
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 3666,
+            "networkAttempts": 0,
+            "wallMs": 3972
+          },
+          "capture": {
+            "durationMs": 4037,
+            "networkAttempts": 0,
+            "promptCharacters": 47602,
+            "wallMs": 4338
+          },
+          "pending": {
+            "durationMs": 3893,
+            "networkAttempts": 0,
+            "wallMs": 4198
+          },
+          "respond": {
+            "durationMs": 4226,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 4538
+          },
+          "context": {
+            "durationMs": 9,
+            "networkAttempts": 0,
+            "characters": 31916,
+            "retainedEntities": 32,
+            "reviewPairs": 300,
+            "wallMs": 323
+          }
+        }
+      }
+    ],
+    "after": [
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 3704,
+            "networkAttempts": 0,
+            "wallMs": 4024
+          },
+          "capture": {
+            "durationMs": 768,
+            "networkAttempts": 0,
+            "promptCharacters": 34777,
+            "wallMs": 1092
+          },
+          "pending": {
+            "durationMs": 162,
+            "networkAttempts": 0,
+            "wallMs": 474
+          },
+          "respond": {
+            "durationMs": 1016,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 1335
+          },
+          "context": {
+            "durationMs": 8,
+            "networkAttempts": 0,
+            "characters": 21705,
+            "retainedEntities": 60,
+            "reviewPairs": 0,
+            "wallMs": 323
+          }
+        }
+      },
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 3575,
+            "networkAttempts": 0,
+            "wallMs": 3878
+          },
+          "capture": {
+            "durationMs": 831,
+            "networkAttempts": 0,
+            "promptCharacters": 34777,
+            "wallMs": 1140
+          },
+          "pending": {
+            "durationMs": 158,
+            "networkAttempts": 0,
+            "wallMs": 473
+          },
+          "respond": {
+            "durationMs": 1022,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 1334
+          },
+          "context": {
+            "durationMs": 8,
+            "networkAttempts": 0,
+            "characters": 21705,
+            "retainedEntities": 60,
+            "reviewPairs": 0,
+            "wallMs": 339
+          }
+        }
+      },
+      {
+        "chapters": 1600,
+        "synthetic": true,
+        "results": {
+          "setup": {
+            "durationMs": 3630,
+            "networkAttempts": 0,
+            "wallMs": 3936
+          },
+          "capture": {
+            "durationMs": 781,
+            "networkAttempts": 0,
+            "promptCharacters": 34777,
+            "wallMs": 1096
+          },
+          "pending": {
+            "durationMs": 159,
+            "networkAttempts": 0,
+            "wallMs": 472
+          },
+          "respond": {
+            "durationMs": 1004,
+            "networkAttempts": 0,
+            "status": "complete",
+            "wallMs": 1315
+          },
+          "context": {
+            "durationMs": 8,
+            "networkAttempts": 0,
+            "characters": 21705,
+            "retainedEntities": 60,
+            "reviewPairs": 0,
+            "wallMs": 323
+          }
+        }
+      }
+    ]
+  },
+  "medians": {
+    "before": {
+      "capture": {
+        "durationMs": 4085,
+        "wallMs": 4393
+      },
+      "pending": {
+        "durationMs": 3893,
+        "wallMs": 4198
+      },
+      "respond": {
+        "durationMs": 4228,
+        "wallMs": 4538
+      },
+      "context": {
+        "durationMs": 10,
+        "wallMs": 323
+      }
+    },
+    "after": {
+      "capture": {
+        "durationMs": 781,
+        "wallMs": 1096
+      },
+      "pending": {
+        "durationMs": 159,
+        "wallMs": 473
+      },
+      "respond": {
+        "durationMs": 1016,
+        "wallMs": 1334
+      },
+      "context": {
+        "durationMs": 8,
+        "wallMs": 323
+      }
+    }
+  }
+}

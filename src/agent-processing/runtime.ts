@@ -103,7 +103,7 @@ export async function executeAgentStage(options: {
     });
     await pipeline.run({ root, story, chapter, inputPath: options.inputPath, source: options.source, stopAfter: stage,
       executionStages: stage === "translation" ? ["ingestion", stage] : stage === "storyBible" ? [stage, "context"] : [stage],
-      qaRecoveryAttempted: true,
+      qaRecoveryAttempted: true, replayCheckpointPath: join(runDir, "rebuild-checkpoint.json"),
     });
   }
   return storyPaths(root, story.slug, chapter);

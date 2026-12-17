@@ -81,7 +81,8 @@ export function retrieveRelevantContext(
     ids.add(relation.targetEntityId);
   }
 
-  const selectedEntities = prior.canonicalEntities.filter((item) => ids.has(item.id)).slice(0, maxEntities);
+  // Preserve relevance order so budget trimming removes peripheral entities first.
+  const selectedEntities = [...entities, ...prior.canonicalEntities.filter(item => ids.has(item.id) && !entities.some(entity => entity.id === item.id))].slice(0, maxEntities);
   const selectedIds = new Set(selectedEntities.map((item) => item.id));
   const names = new Set(
     selectedEntities.flatMap((item) => [item.canonicalName, item.originalName, ...item.aliases]
@@ -91,6 +92,8 @@ export function retrieveRelevantContext(
 
   const result = structuredClone(prior);
   result.merges = [];
+  // Identity-review bookkeeping is for persistence, never model-facing context.
+  result.rejectedMergePairs = [];
   result.granularityAudits = [];
 
   // Minor-reference relevance selection (single authoritative pass)
@@ -164,6 +167,10 @@ export function retrieveRelevantContext(
         normalizedText.includes(normalizeEntityName(item.original)) ||
         normalizedText.includes(normalizeEntityName(item.canonicalEnglish)),
     )
+    .sort((a, b) => {
+      const score = (term: typeof a) => Number(normalizedText.includes(normalizeEntityName(term.original))) * 2 + Number(!!term.locked);
+      return score(b) - score(a);
+    })
     .slice(0, 120);
 
   // Sound-only metadata removal
@@ -178,6 +185,37 @@ export function retrieveRelevantContext(
   }
 
   const length = () => JSON.stringify(result).length;
+
+  // Compact entity detail before shedding useful context.
+  for (const entity of result.canonicalEntities) {
+    entity.mergedFromIds = [];
+    entity.provenance = (entity.provenance ?? []).slice(-1);
+    entity.description = (entity.description ?? "").slice(0, 240);
+    entity.notes = (entity.notes ?? "").slice(0, 240);
+    entity.aliases = (entity.aliases ?? []).slice(0, 12).map((value) => value.slice(0, 120));
+    entity.canonicalName = (entity.canonicalName ?? "").slice(0, 120);
+    entity.originalName = (entity.originalName ?? "").slice(0, 120);
+    entity.preferredNarrationName = entity.preferredNarrationName?.slice(0, 120);
+    if (entity.localizedNaming) {
+      entity.localizedNaming = {
+        ...entity.localizedNaming,
+        fullName: entity.localizedNaming.fullName?.slice(0, 120),
+        shortName: entity.localizedNaming.shortName?.slice(0, 120),
+        notes: entity.localizedNaming.notes?.slice(0, 240),
+      };
+    }
+    entity.aliasNarrationRules = (entity.aliasNarrationRules ?? [])
+      .filter((rule) =>
+        (entity.aliases ?? []).some((alias) => normalizeAliasSpelling(alias) === normalizeAliasSpelling(rule.alias)),
+      )
+      .slice(0, 12)
+      .map((rule) => ({
+        ...rule,
+        alias: rule.alias.slice(0, 120),
+        replacement: rule.replacement?.slice(0, 120),
+      }));
+    entity.status = (entity.status ?? "unknown").slice(0, 120);
+  }
 
   // 1. Remove old timeline events
   while (length() > maxCharacters && result.entityTimeline.length) {
@@ -226,37 +264,7 @@ export function retrieveRelevantContext(
     result.minorReferences = [];
   }
 
-  // 7. Trim canonical entity payloads / canonical sanitization (single defensive pass)
-  for (const entity of result.canonicalEntities) {
-    entity.provenance = (entity.provenance ?? []).slice(-1);
-    entity.description = (entity.description ?? "").slice(0, 240);
-    entity.notes = (entity.notes ?? "").slice(0, 240);
-    entity.aliases = (entity.aliases ?? []).slice(0, 12).map((value) => value.slice(0, 120));
-    entity.canonicalName = (entity.canonicalName ?? "").slice(0, 120);
-    entity.originalName = (entity.originalName ?? "").slice(0, 120);
-    entity.preferredNarrationName = entity.preferredNarrationName?.slice(0, 120);
-    if (entity.localizedNaming) {
-      entity.localizedNaming = {
-        ...entity.localizedNaming,
-        fullName: entity.localizedNaming.fullName?.slice(0, 120),
-        shortName: entity.localizedNaming.shortName?.slice(0, 120),
-        notes: entity.localizedNaming.notes?.slice(0, 240),
-      };
-    }
-    entity.aliasNarrationRules = (entity.aliasNarrationRules ?? [])
-      .filter((rule) =>
-        (entity.aliases ?? []).some((alias) => normalizeAliasSpelling(alias) === normalizeAliasSpelling(rule.alias)),
-      )
-      .slice(0, 12)
-      .map((rule) => ({
-        ...rule,
-        alias: rule.alias.slice(0, 120),
-        replacement: rule.replacement?.slice(0, 120),
-      }));
-    entity.status = (entity.status ?? "unknown").slice(0, 120);
-  }
-
-  // 8. Remove lower-priority canonical entities if still required
+  // 7. Remove lower-priority canonical entities if still required
   while (length() > maxCharacters && result.canonicalEntities.length) {
     const removed = result.canonicalEntities.pop()!;
     result.canonicalRelationships = result.canonicalRelationships.filter(
@@ -274,7 +282,7 @@ export function retrieveRelevantContext(
 
   while (length() > maxCharacters && result.chapterState.length) result.chapterState.pop();
 
-  // 9. Final fallback cleanup
+  // 8. Final fallback cleanup
   if (length() > maxCharacters) {
     result.canonicalRelationships = [];
     result.entityTimeline = [];
@@ -284,7 +292,7 @@ export function retrieveRelevantContext(
     result.historicalRecall = [];
   }
 
-  // 10. Final schema validation
+  // 9. Final schema validation
   const parsed = storyBibleSchema.parse(result);
   const actual = JSON.stringify(parsed).length;
   if (actual > maxCharacters) {

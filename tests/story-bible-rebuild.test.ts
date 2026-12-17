@@ -6,11 +6,34 @@ import { emptyStoryBible, storyBibleUpdateSchema } from "../src/domain/story-bib
 import { storyPaths } from "../src/storage/paths.js";
 import { rebuildStoryBibleBeforeChapter, computeStaleExtractionChapters } from "../src/story-bible/rebuild.js";
 import { mergeStoryBible } from "../src/story-bible/updater.js";
-import { loadRebuildInputs, loadVerifiedCheckpoint } from "../src/story-bible/checkpoints.js";
+import { loadRebuildInputs, loadVerifiedCheckpoint, loadReplayCheckpoint } from "../src/story-bible/checkpoints.js";
 import { importSource } from "../src/source/importer.js";
 import { TxtSource } from "../src/source/txt-source.js";
 
 describe("Story Bible chronological reconstruction", () => {
+  it("reuses a durable replay prefix across snapshot roots and rejects edited or corrupt history", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bible-replay-"));
+    const other = await mkdtemp(join(tmpdir(), "bible-replay-copy-"));
+    const checkpoint = join(root, "replay.json");
+    const update = JSON.stringify(storyBibleUpdateSchema.parse({ chapterSummary: "Original" }));
+    for (const location of [root, other]) {
+      const path = storyPaths(location, "story", 1).bibleUpdate;
+      await mkdir(dirname(path), { recursive: true }); await writeFile(path, update);
+    }
+    const expected = await rebuildStoryBibleBeforeChapter(root, "story", 2, { replayCheckpointPath: checkpoint });
+    const inputs = await loadRebuildInputs(other, "story", [1]);
+    expect((await loadReplayCheckpoint(checkpoint, inputs))?.bible).toEqual(expected);
+    expect(await rebuildStoryBibleBeforeChapter(other, "story", 2, { replayCheckpointPath: checkpoint })).toEqual(expected);
+    expect(await loadReplayCheckpoint(checkpoint, await loadRebuildInputs(other, "story", [1], "changed overlay"))).toBeUndefined();
+    await writeFile(storyPaths(other, "story", 1).chapterMeta, JSON.stringify({ stages: { storyBible: { status: "failed" } } }));
+    expect(await loadReplayCheckpoint(checkpoint, await loadRebuildInputs(other, "story", [1]))).toBeUndefined();
+    expect(await loadReplayCheckpoint(checkpoint, [])).toBeUndefined(); // earlier rerun cannot see future facts
+    await writeFile(storyPaths(other, "story", 1).bibleUpdate, JSON.stringify(storyBibleUpdateSchema.parse({ chapterSummary: "Edited" })));
+    expect(await loadReplayCheckpoint(checkpoint, await loadRebuildInputs(other, "story", [1]))).toBeUndefined();
+    await writeFile(checkpoint, "corrupt");
+    expect(await loadReplayCheckpoint(checkpoint, inputs)).toBeUndefined();
+  });
+
   it("uses verified checkpoints and invalidates them after an earlier chapter edit", async () => {
     const root = await mkdtemp(join(tmpdir(), "bible-checkpoint-")); const slug = "story";
     for (let chapter = 1; chapter <= 100; chapter++) {

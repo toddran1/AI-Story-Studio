@@ -38,7 +38,7 @@ export async function validateChapterQuality(
       `CHAPTER NUMBER: ${input.chapter}`,
       `SOURCE LANGUAGE: ${input.sourceLanguage}`,
       `OUTPUT LANGUAGE: ${input.outputLanguage}`,
-      `ESTABLISHED STORY BIBLE:\n${JSON.stringify(input.context, null, 2)}`,
+      `ESTABLISHED STORY BIBLE:\n${JSON.stringify(input.context)}`,
       authorizedNarrationNaming(input.authorizedNarrationEntities ?? input.context),
       input.previousFindingsContext ? previousQaFindingsSection(input.previousFindingsContext) : "",
       input.exceptionsContext ?? "",

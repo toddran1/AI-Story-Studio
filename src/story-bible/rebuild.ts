@@ -13,7 +13,7 @@ import { mapLimit } from "../utils/map-limit.js";
 import { logger } from "../utils/logger.js";
 import { z } from "zod";
 import { extractedVisualObservationSchema } from "../domain/story-bible.js";
-import { loadRebuildInputs, loadVerifiedCheckpoint, saveCheckpoint } from "./checkpoints.js";
+import { loadRebuildInputs, loadVerifiedCheckpoint, saveCheckpoint, loadReplayCheckpoint, saveReplayCheckpoint } from "./checkpoints.js";
 
 // Keep the latest chronological prefix for a few recently used stories.
 // Every reuse still checks the fingerprint of the actual chapter inputs below.
@@ -21,7 +21,7 @@ const recentPrefixes = new Map<string, { bible: StoryBible; throughChapter: numb
 const maxRecentPrefixes = 3;
 
 /** Rebuilds canonical context solely from chronological per-chapter updates. */
-export async function rebuildStoryBibleBeforeChapter(root: string, slug: string, chapter: number, options: { includeCanonicalOverlay?: boolean; chapterOverride?: { chapter: number; update: StoryBibleUpdate } } = {}): Promise<StoryBible> {
+export async function rebuildStoryBibleBeforeChapter(root: string, slug: string, chapter: number, options: { replayCheckpointPath?: string; includeCanonicalOverlay?: boolean; chapterOverride?: { chapter: number; update: StoryBibleUpdate } } = {}): Promise<StoryBible> {
   let bible = emptyStoryBible();
   const paths = storyPaths(root, slug, chapter); const chaptersDir = join(paths.story, "chapters");
   const canonicalOverlayText = await readFile(paths.bibleCanonicalManual, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -49,7 +49,11 @@ export async function rebuildStoryBibleBeforeChapter(root: string, slug: string,
   const diskCheckpoint = useDiskCheckpoints
     ? await loadVerifiedCheckpoint(root, slug, verifiedRecent ? inputs.filter(input => input.number > verifiedRecent.throughChapter) : inputs, options.chapterOverride?.chapter)
     : undefined;
-  const checkpoint = diskCheckpoint ?? verifiedRecent;
+  const replayCheckpoint = useDiskCheckpoints && !options.chapterOverride && options.replayCheckpointPath
+    ? await loadReplayCheckpoint(options.replayCheckpointPath, inputs) : undefined;
+  const checkpoint = [diskCheckpoint, verifiedRecent, replayCheckpoint]
+    .filter((item): item is NonNullable<typeof item> => !!item)
+    .sort((a, b) => b.throughChapter - a.throughChapter)[0];
   if (checkpoint) bible = checkpoint.bible;
   for (const input of inputs) {
     const number = input.number;
@@ -74,6 +78,9 @@ export async function rebuildStoryBibleBeforeChapter(root: string, slug: string,
   }
   const last = inputs.at(-1);
   if (last && !options.chapterOverride) {
+    if (useDiskCheckpoints && options.replayCheckpointPath) {
+      await saveReplayCheckpoint(options.replayCheckpointPath, last, bible).catch((error) => logger.warn({ event: "story_bible.replay_checkpoint_write_failed", err: String(error) }));
+    }
     recentPrefixes.delete(cacheKey);
     recentPrefixes.set(cacheKey, { bible, throughChapter: last.number, inputFingerprint: last.prefixFingerprint });
     if (recentPrefixes.size > maxRecentPrefixes) recentPrefixes.delete(recentPrefixes.keys().next().value!);
