@@ -24,10 +24,10 @@ import { artworkIsProtected, visualRegenerationInputSchema, visualSceneSelection
 import { pricingFor, calculateCost } from "../../src/cost/pricing.js";
 import { analyzeArtworkVisuals, artworkVisualCheckTargetSchema, readVisualCheckImage, visualCheckTargetFingerprint, visualCheckSchema } from "../../src/artwork/visual-check.js";
 import { summaryMediaPaths } from "../../src/summaries/media.js";
-import { sceneVersionImagePath, sceneImagePath } from "../../src/storage/paths.js";
+import { sceneVersionImagePath, sceneVersionProductionImagePath, sceneImagePath } from "../../src/storage/paths.js";
 import { planReferenceBatch, runReferenceBatch, referenceBatchInputSchema } from "../../src/visual-canon/reference-batch.js";
 import { resolveSummarySceneArtDirection } from "../../src/summaries/art-direction.js";
-import { backingArtworkVersion, loadApprovedVisualProfileReferences } from "../../src/artwork/generator.js";
+import { backingArtworkVersion, loadApprovedVisualProfileReferences, resolveBestProductionAssetForPaths } from "../../src/artwork/generator.js";
 import { visualWorkflowCatalog, visualSceneImpact } from "../../src/visual-canon/workflow.js";
 import { resolveVisualCanonPrompt, resolveVisuallyRelevantCanonicalEntities, sceneFrameConflicts, shouldUseVisualProfileForEntity, wornSceneItems } from "../../src/visual-canon/resolver.js";
 import { artworkPreflightBlockMessage } from "../../src/visual-canon/preflight.js";
@@ -3341,10 +3341,14 @@ export class StudioOperations {
             return provider.generate(request);
           },
         };
+        const previousCheck = attempts.at(-2)?.check;
+        const recompose = input.automatic && previousCheck && findings.some(({ category }) =>
+          (category === "composition" || category === "crowdDiversity" || category === "setting") &&
+          previousCheck[category].status === "mismatch");
         const instruction = findings.map(finding => `${finding.category}: ${finding.observation}`).join("\n").slice(0, 2000);
-        control.update({ stage: "artwork-repair", chapter: target.chapter, label: `Repairing ${target.sceneId} · ${review.score}/100`, repairs, attempts: [...attempts] });
+        control.update({ stage: "artwork-repair", chapter: target.chapter, label: `${recompose ? "Recomposing" : "Repairing"} ${target.sceneId} · ${review.score}/100`, repairs, attempts: [...attempts] });
         try {
-          await this.generateImageDraftScene(slug, target, image, this.summaryVisuals(image), { sourceVersionId: versionId, instruction, ...(input.automatic ? { allowPromptOnly: true } : {}) }, input.allowUnprofiledEntityIds);
+          await this.generateImageDraftScene(slug, target, image, this.summaryVisuals(image), { sourceVersionId: versionId, instruction, ...(input.automatic ? { allowPromptOnly: true } : {}), ...(recompose ? { recompose: true } : {}) }, input.allowUnprofiledEntityIds);
         } catch (error) {
           if (isStopped()) return result("paused");
           throw error;
@@ -3490,12 +3494,21 @@ export class StudioOperations {
     const target = await readVisualCheckImage(imagePath);
     const preview = resolvedPreview ?? await this.previewSceneVisuals(slug, { scene, chapter: input.chapter, summaryId: input.summaryId });
     const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+    const productionAsset = version ? await resolveBestProductionAssetForPaths({
+      story, version, originalPath: imagePath,
+      productionPath: input.chapter
+        ? sceneVersionProductionImagePath(this.root, slug, input.chapter, input.sceneId, version.versionNumber)
+        : join(summaryMediaPaths(this.root, slug, input.summaryId!).directory, "artwork", `${input.sceneId}-v${version.versionNumber}-production.png`),
+    }) : undefined;
+    const productionAspectRatio = productionAsset?.upscaled && productionAsset.width && productionAsset.height
+      ? { width: productionAsset.width, height: productionAsset.height, expected: story.artwork.aspectRatio }
+      : null;
     // Unlike generation, image analysis may consume identity references even
     // when the artwork model itself generates from text only.
     const references = await loadApprovedVisualProfileReferences(this.root, story, preview, { imageInputsSupported: true });
     const selected = []; let bytes = target.image.data.length;
     for (const image of references.images) { if (selected.length >= 3 || bytes + image.data.length > 24 * 1024 * 1024) continue; bytes += image.data.length; selected.push(image); }
-    const expected = JSON.stringify({ ...(preview.withheldIdentityDetails?.length ? { withheldIdentityDetails: preview.withheldIdentityDetails } : {}), identityNamesByEntity: preview.identityNamesByEntity, expectedDesign: preview.resolvedEntities.map(entity => ({ entityId: entity.entityId, name: entity.name, description: entity.description, visualPrompt: entity.visualPrompt })), resolvedFrame: preview.prompt, scene: { narration: scene.narrationText, summary: scene.summary, prompt: scene.visualPrompt, creatureGroups: scene.creatureGroups, direction: scene.direction, overrides: scene.overrides }, referenceLabels: selected.map((image,index) => ({ image: index+2, entityId: image.entityId, entity: image.entityName, referenceId: image.referenceId })) }).slice(0,64_000);
+    const expected = JSON.stringify({ productionAspectRatio, ...(preview.withheldIdentityDetails?.length ? { withheldIdentityDetails: preview.withheldIdentityDetails } : {}), identityNamesByEntity: preview.identityNamesByEntity, expectedDesign: preview.resolvedEntities.map(entity => ({ entityId: entity.entityId, name: entity.name, description: entity.description, visualPrompt: entity.visualPrompt })), resolvedFrame: preview.prompt, scene: { narration: scene.narrationText, summary: scene.summary, prompt: scene.visualPrompt, creatureGroups: scene.creatureGroups, direction: scene.direction, overrides: scene.overrides }, referenceLabels: selected.map((image,index) => ({ image: index+2, entityId: image.entityId, entity: image.entityName, referenceId: image.referenceId })) }).slice(0,64_000);
     const refFingerprints = selected.map(image => references.referenceFingerprints[references.images.indexOf(image)]!);
     const targetFingerprint = visualCheckTargetFingerprint(expected, refFingerprints, story.pipeline.qa);
     return { input, story, scene, imagePath, checkPath: `${imagePath}.visual-check.json`, imageFingerprint: target.fingerprint, targetFingerprint, expected, images: [target.image, ...selected.map(image => ({ data: image.data, mimeType: image.mimeType as "image/png" | "image/jpeg" | "image/webp" }))] };

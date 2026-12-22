@@ -16,11 +16,13 @@ import { chapterSchema } from "../src/domain/chapter.js";
 import { visualProfileSchema } from "../src/domain/visual-profile.js";
 import { sceneManifestSchema, sceneSchema } from "../src/scenes/types.js";
 import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
-import { storyPaths, sceneImagePath, sceneVersionImagePath } from "../src/storage/paths.js";
+import { storyPaths, sceneImagePath, sceneVersionImagePath, sceneVersionProductionImagePath } from "../src/storage/paths.js";
 import { addVisualReferenceImage, loadVisualProfiles, saveVisualProfiles, generateStyleSheet } from "../src/visual-canon/profiles.js";
 import { planReferenceBatch, runReferenceBatch } from "../src/visual-canon/reference-batch.js";
 import { visualCheckResponseSchema } from "../src/artwork/visual-check.js";
-import { testStory } from "./helpers.js";
+import { upscaleFingerprint } from "../src/artwork/upscaler.js";
+import { resolveTargetDimensions } from "../src/artwork/resolution.js";
+import { pngWithDims, testStory } from "./helpers.js";
 const id = "ent_0123456789abcdef01234567";
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const PNG2 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkWPjfDwAEfQHzx5tC9AAAAABJRU5ErkJggg==", "base64");
@@ -172,6 +174,29 @@ describe("visual workflow generation", () => {
       expect(done.status, JSON.stringify(done.error)).toBe("completed"); expect((done.result as any).check.count.status).toBe("mismatch"); expect(requests[0].images[0].data).toEqual(PNG);
       const reused = await operations.startArtworkVisualCheck(f.story.slug, input); await finish(operations, reused.id); expect(requests).toHaveLength(1);
       expect((await operations.getArtworkVisualCheck(f.story.slug, input.target)).stale).toBe(false);
+      expect(JSON.parse(requests[0].input).productionAspectRatio).toBeNull();
+      const settings = f.story.artwork;
+      settings.outputResolution = "1080p";
+      settings.upscaling = "automatic";
+      settings.aspectRatio = "16:9";
+      await atomicWriteJson(f.paths.storyConfig, f.story);
+      const target = resolveTargetDimensions(settings.outputResolution, settings.aspectRatio)!;
+      const productionImage = pngWithDims(target.width, target.height);
+      const version = f.manifest.scenes[0]!.artwork.versions[0]!;
+      version.upscale = {
+        engine: settings.upscaler, sourceFingerprint: version.imageFingerprint, sourceDimensions: { width: 1536, height: 1024 },
+        targetDimensions: target, finalDimensions: target, status: "applied",
+        fingerprint: upscaleFingerprint({ originalFingerprint: version.imageFingerprint, resolution: settings.outputResolution,
+          upscaling: settings.upscaling, engine: settings.upscaler, target }),
+        outputFingerprint: fingerprint(productionImage.toString("base64")),
+      };
+      await atomicWrite(sceneVersionProductionImagePath(f.root, f.story.slug, 1, f.scene.id, 1), productionImage);
+      await atomicWriteJson(f.paths.scenesManifest, f.manifest);
+      expect((await operations.getArtworkVisualCheck(f.story.slug, input.target)).stale).toBe(true);
+      const productionCheck = await operations.startArtworkVisualCheck(f.story.slug, input);
+      expect((await finish(operations, productionCheck.id)).status).toBe("completed");
+      expect(JSON.parse(requests[1].input).productionAspectRatio).toEqual({ width: target.width, height: target.height, expected: "16:9" });
+      expect(requests[1].images[0].data).toEqual(PNG);
       await atomicWrite(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1), PNG2);
       expect((await operations.getArtworkVisualCheck(f.story.slug, input.target)).stale).toBe(true);
       const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8"))); expect(manifest.scenes[0]?.artwork.approvedVersionId).toBe("v1"); expect(manifest.scenes[0]?.artwork.review).toBe("approved");

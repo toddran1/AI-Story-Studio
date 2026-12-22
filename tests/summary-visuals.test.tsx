@@ -583,6 +583,9 @@ describe("summary visual production", () => {
     await expect(visuals.video("demo-story", id)).rejects.toThrow("missing, damaged, or rejected artwork");
   });
   it("automatically reviews recap Generate Artwork and stops at two repairs", async () => {
+    const story = testStory();
+    story.artwork.model = "gpt-image-2.5-flare";
+    await atomicWriteJson(storyPaths(root, "demo-story", 1).storyConfig, story);
     await media.audio("demo-story", id);
     await visuals.scenes("demo-story", id, { sceneCount: 2 });
     let reviewStatus: "mismatch" | "match" | "uncertain" = "mismatch";
@@ -594,8 +597,8 @@ describe("summary visual production", () => {
       generateStructured: vi.fn(async request => ({ value: request.schema.parse({
         summary: "Duplicate in crowd",
         ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [category, {
-          status: category === "identity" && !(resolveOnRecheck && request.schemaName === "artwork_focused_recheck") ? reviewStatus : "match",
-          observation: category === "identity" ? "Remove the duplicate from the crowd." : "Matches.",
+          status: category === (reviewStatus === "mismatch" ? "composition" : "identity") && !(resolveOnRecheck && request.schemaName === "artwork_focused_recheck") ? reviewStatus : "match",
+          observation: category === "composition" ? "Remove the unwanted foreground figure." : "Matches.",
         }])),
       }) })),
     };
@@ -612,7 +615,11 @@ describe("summary visual production", () => {
       });
       expect(reviewer.generateStructured).toHaveBeenCalledTimes(3);
       expect(images.generate).toHaveBeenCalledTimes(3);
-      expect(images.generate.mock.calls[2]?.[0].prompt).toContain("Remove the duplicate from the crowd.");
+      expect(images.generate.mock.calls[1]?.[0].prompt).toContain("TARGETED REPAIR");
+      expect(images.generate.mock.calls[1]?.[0].referenceImages?.[0]).toMatchObject({ role: "repair-source" });
+      expect(images.generate.mock.calls[2]?.[0].prompt).toContain("Build a fresh composition for the same narrated instant");
+      expect(images.generate.mock.calls[2]?.[0].prompt).toContain("Remove the unwanted foreground figure.");
+      expect(images.generate.mock.calls[2]?.[0].referenceImages?.some((image: { role?: string }) => image.role === "repair-source") ?? false).toBe(false);
       expect((await visuals.get("demo-story", id)).scenePlan!.scenes[0]!.artwork.review).toBe("needs-regeneration");
       reviewStatus = "match";
       const passing = await operations.startSummaryMedia("demo-story", id, "artwork", { scenes: ["scene-001"] });
