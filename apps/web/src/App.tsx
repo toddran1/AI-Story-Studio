@@ -6,12 +6,16 @@ import { ModelFields, effortLabel } from "./ModelFields.js";
 import { ImageWorkbench } from "./ImageWorkbench.js";
 import { AudioRegeneration } from "./AudioRegeneration.js";
 import { ArtworkVisualCheck } from "./ArtworkVisualCheck.js";
+import { SceneProposal } from "./SceneProposal.js";
+import { ScenePropVisibility } from "./ScenePropVisibility.js";
 import { VisualReviewQueue } from "./VisualReviewQueue.js";
 import { SceneVisualPreview } from "./SceneVisualPreview.js";
 import { SceneCreatureGroups } from "./SceneCreatureGroups.js";
 import { useMusicExportPreferences } from "./useMusicExportPreferences.js";
 import { Component, ErrorInfo, FormEvent, ReactNode, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { StageName } from "../../../src/domain/chapter.js";
+import { imageNativeTiers } from "../../../src/artwork/providers.js";
+import { estimateNativeDimensions, planResolution, qualityTierIndex } from "../../../src/artwork/resolution.js";
 import { api, ApiError, AudioDashboard, ChapterDetail, ChapterQaDetail, ChapterRow, CostAnalytics, Counts, del, ErrorDiagnostic, formatDiagnostic, Job, Model, OutputItem, post, put, ProductionManifest, ProductionPlan, QaException, QaExceptionMatchKind, QaFinding, QaRecheckSummary, QaResult, Scene, ScenesDashboard, StoryCard, StoryConfig, StoryDashboard, TtsQualityArtifact, TtsQualityIssueType, TtsSegmentQuality, VideoDashboard, acceptChapterTtsSegment, chapterTtsSegmentAudioUrl, getChapterTtsQuality, regenerateChapterTtsSegment, verifyChapterTtsQuality } from "./api.js";
 import { summaryJobProgressView, isSummaryRelatedJob, type SummaryJobProgressView, SUMMARY_OPERATION_TITLES, SUMMARY_PHASE_LABELS } from "./summary-job-progress.js";
 export { summaryJobProgressView, type SummaryJobProgressView, isSummaryRelatedJob, SUMMARY_OPERATION_TITLES, SUMMARY_PHASE_LABELS };
@@ -3023,6 +3027,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   const [proposalMode, setProposalMode] = useState<Record<string, SceneRegenerationProposal["mode"]>>({});
   const [regeneratingSceneId, setRegeneratingSceneId] = useState<string>();
   const loadRequest = useRef(0);
+  const selectedChapterRef = useRef<number | undefined>(undefined);
   const [rangeMode, setRangeMode] = useState<"single" | "range">("single");
   const [range, setRange] = useState({ from: "", to: "" });
   const [targetSceneCount, setTargetSceneCount] = useState("");
@@ -3044,11 +3049,14 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   const [reupscaling, setReupscaling] = useState(false);
   const watcher = useRef<(() => void) | undefined>(undefined);
 
+  const chapterStorageKey = `studio:scenes-chapter:${slug}`;
   const load = async (chapter?: number, resetDraft = false, acceptedScene?: Scene, refreshIndex = true) => {
+    const selected = chapter ?? selectedChapterRef.current;
+    if (!selected || selected !== selectedChapterRef.current) return;
     const request = ++loadRequest.current;
-    const selected = chapter ?? data?.selectedChapter; if (!selected) return;
     const next = await api<ScenesDashboard>(`/stories/${slug}/scenes/${selected}`);
     if (request !== loadRequest.current) return;
+    try { localStorage.setItem(chapterStorageKey, String(selected)); } catch { /* Storage may be disabled. */ }
     setData((current) => current ? { ...current, selectedChapter: next.selectedChapter, manifest: next.manifest, previousHandoff: next.previousHandoff } : next);
     if (refreshIndex) void api<{ row: ScenesDashboard["chapters"][number]; counts: ScenesDashboard["counts"] }>(`/stories/${slug}/scenes/index/${selected}`).then(({ row, counts }) => { if (request === loadRequest.current) setData((current) => current ? { ...current, chapters: current.chapters.map((item) => item.chapter === selected ? row : item), counts } : current); }).catch((value) => { if (request === loadRequest.current) setError(message(value)); });
     const incoming = structuredClone(next.manifest?.scenes ?? []);
@@ -3067,6 +3075,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   };
 
   useEffect(() => {
+    selectedChapterRef.current = undefined;
     savedRef.current = [];
     setSaved([]);
     setDraft([]);
@@ -3074,11 +3083,23 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     setData(undefined);
     setError("");
     let cancelled = false;
-    api<ScenesDashboard>(`/stories/${slug}/scenes/index`).then((index) => { if (cancelled) return; setData(index); if (index.selectedChapter) void load(index.selectedChapter, true, undefined, false).catch((value) => { if (!cancelled) setError(message(value)); }); }).catch((value) => { if (!cancelled) setError(message(value)); });
+    api<ScenesDashboard>(`/stories/${slug}/scenes/index`).then(async (index) => {
+      if (cancelled) return;
+      let remembered = 0;
+      try { remembered = Number(localStorage.getItem(chapterStorageKey)); } catch { /* Storage may be disabled. */ }
+      const chapter = index.chapters.some(item => item.chapter === remembered) ? remembered : index.selectedChapter;
+      selectedChapterRef.current = chapter;
+      setRange({ from: chapter ? String(chapter) : "", to: chapter ? String(chapter) : "" });
+      setData(chapter ? { ...index, selectedChapter: undefined } : index);
+      if (chapter) await load(chapter, true, undefined, false);
+    }).catch((value) => { if (!cancelled) setError(message(value)); });
     return () => { cancelled = true; loadRequest.current++; watcher.current?.(); };
   }, [slug]);
 
   const chooseChapter = (chapter: number) => {
+    setError("");
+    selectedChapterRef.current = chapter;
+    setData(current => current && { ...current, selectedChapter: undefined, manifest: undefined });
     setSelectedSceneIds([]);
     setEstimate(undefined);
     setChapterProductionPlan(undefined);
@@ -3143,7 +3164,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
               model: next.result.model ?? data?.artworkRouting?.model ?? data?.artwork?.model ?? "",
             });
           }
-          await load(data?.selectedChapter);
+          await load();
         } else if (next.status === "failed") {
           setError(next.error ?? `${pretty(kind)} job failed`);
         }
@@ -3177,7 +3198,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
       onJob(job);
       setChapterProductionPlan(undefined);
       watcher.current?.();
-      watcher.current = watchJob(job.id, async (next) => { onJob(next); if (next.status === "completed") await load(data.selectedChapter); else if (next.status === "failed") setError(next.error ?? "Chapter production failed"); }, (cause) => setError(message(cause)));
+      watcher.current = watchJob(job.id, async (next) => { onJob(next); if (next.status === "completed") await load(); else if (next.status === "failed") setError(next.error ?? "Chapter production failed"); }, (cause) => setError(message(cause)));
     } catch (cause) { setError(message(cause)); }
     finally { setPlanningProduction(false); }
   };
@@ -3350,10 +3371,10 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     }
   };
 
-  useActivityRefresh(slug, () => { void load(data?.selectedChapter).catch(value => setError(message(value))); });
+  useActivityRefresh(slug, () => { if (!data?.selectedChapter) return; void load().catch(value => setError(message(value))); });
 
   if (error && !data) return <LoadFailure error={error} />;
-  if (!data) return <Loading />;
+  if (!data || (!data.selectedChapter && selectedChapterRef.current && !error)) return <Loading />;
   const plannerNotReady = Boolean(data.scenePlannerRouting && !data.scenePlannerRouting.ready);
   const artworkRouting = data.artworkRouting ?? {
     provider: data.artwork?.provider ?? "openai",
@@ -3485,7 +3506,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             onChange={(event) => setTargetSceneCount(event.target.value)} />
         </Field>
         <small id="chapter-scene-count-hint" className="scene-scope-hint" role={sceneCountInvalid ? "alert" : undefined}>
-          {sceneCountInvalid ? "Enter a whole number from 1 to 100." : "Leave blank to use story pacing. The planner treats your count as a target within the story’s timing limits."}
+          {sceneCountInvalid ? "Enter a whole number from 1 to 100." : "Leave blank to keep the saved scene count. Chapters without a scene plan use automatic pacing. Enter a count to override it."}
         </small>
         </div>
 
@@ -3650,17 +3671,17 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                       <span role="status">{savingSceneId === scene.id ? "Saving…" : chapterSceneDirty(scene, saved) ? "Unsaved changes" : savedSceneId === scene.id ? "Saved" : ""}</span>
                       <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || structuralChanges || !chapterSceneDirty(scene, saved)} onClick={() => void saveScene(scene)}>Save this scene</button>
                       <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || !chapterSceneDirty(scene, saved)} onClick={() => revertScene(scene.id)}>Revert</button>
-                      <select aria-label={`Regeneration mode for ${scene.id}`} disabled={saving || Boolean(regeneratingSceneId)} value={proposalMode[scene.id] ?? "image_prompt"} onChange={(event) => setProposalMode((current) => ({ ...current, [scene.id]: event.target.value as SceneRegenerationProposal["mode"] }))}><option value="image_prompt">Image prompt only</option><option value="full_visual_direction">Full visual direction</option></select>
-                      <button type="button" className="button small" disabled={saving || Boolean(regeneratingSceneId) || structuralChanges || chapterSceneDirty(scene, saved)} onClick={() => void previewSceneRegeneration(scene)}>{regeneratingSceneId === scene.id ? "Regenerating…" : "Regenerate scene preview"}</button>
+                      <select aria-label={`Regeneration mode for ${scene.id}`} disabled={saving || Boolean(regeneratingSceneId)} value={proposalMode[scene.id] ?? "image_prompt"} onChange={(event) => setProposalMode((current) => ({ ...current, [scene.id]: event.target.value as SceneRegenerationProposal["mode"] }))}><option value="image_prompt">Image prompt only</option><option value="review_image_prompt">Review image prompt</option><option value="full_visual_direction">Full visual direction</option></select>
+                      <button type="button" className="button small" disabled={saving || Boolean(regeneratingSceneId) || structuralChanges || chapterSceneDirty(scene, saved)} onClick={() => void previewSceneRegeneration(scene)}>{regeneratingSceneId === scene.id ? "Working…" : proposalMode[scene.id] === "review_image_prompt" ? "Review image prompt" : "Regenerate scene preview"}</button>
                       <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === 0} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => moveChapterSceneDraft(current, scene.id, -1)); }}>Move up</button>
                       <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === draft.length - 1} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => moveChapterSceneDraft(current, scene.id, 1)); }}>Move down</button>
                       <button type="button" className="button small" title={scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim()) ? "Add a visual beat and image prompt before enabling this scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || (scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim())) || (!scene.disabled && enabledProductionScenes(draft).length <= 1)} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => toggleChapterSceneEnabledDraft(current, scene.id)); }}>{scene.disabled ? "Enable" : "Disable"}</button>
                       <button type="button" className="button small" title={!canDeleteChapterSceneDraft(draft, scene.id) ? "A chapter must keep at least one scene and at least one enabled scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || !canDeleteChapterSceneDraft(draft, scene.id)} onClick={() => { const confirmed = confirm("Delete this visual beat from the chapter scene plan? Existing immutable artwork files are not automatically destroyed."); if (!confirmed || !data.manifest) return; try { const next = deleteChapterSceneDraft(draft, scene.id, confirmed, data.manifest.durationSeconds, data.settings); setChapterProductionPlan(undefined); setDraft(next); setSelectedSceneIds((current) => current.filter((id) => id !== scene.id)); setError(""); } catch (cause) { setError(message(cause)); } }}>Delete scene</button>
                     </div>
                     {sceneErrors[scene.id] && <div className="error-box" role="alert">{sceneErrors[scene.id]}</div>}
-                    {sceneProposal?.sceneId === scene.id && <div className="summary-scene-proposal"><strong>Regeneration proposal · {sceneProposal.mode === "image_prompt" ? "Image prompt only" : "Full visual direction"}</strong><small>{sceneProposal.provider} · {sceneProposal.model} · Preview only; saved scene unchanged.</small>
-                      {([["Visual beat", "summary"], ["Image prompt", "visualPrompt"], ["Characters", "characters"], ["Location", "location"], ["Importance", "importance"]] as const).map(([label, key]) => <div className="summary-proposal-row" key={key}><b>{label}</b><span><small>Current</small>{Array.isArray(sceneProposal.current[key]) ? sceneProposal.current[key].join(", ") : sceneProposal.current[key] ?? "—"}</span><span><small>Proposed</small>{Array.isArray(sceneProposal.proposed[key]) ? sceneProposal.proposed[key].join(", ") : sceneProposal.proposed[key] ?? "—"}</span></div>)}
-                      <div className="scene-edit-actions"><button type="button" className="button primary" disabled={Boolean(regeneratingSceneId) || structuralChanges || chapterSceneDirty(scene, saved)} onClick={() => void applySceneRegeneration(scene.id)}>Apply proposal</button><button type="button" className="button" disabled={Boolean(regeneratingSceneId)} onClick={() => setSceneProposal(undefined)}>Cancel</button></div></div>}
+                    {sceneProposal?.sceneId === scene.id && <SceneProposal proposal={sceneProposal} busy={Boolean(regeneratingSceneId)}
+                      canApply={!structuralChanges && !chapterSceneDirty(scene, saved)} applyLabel="Apply proposal"
+                      onApply={() => void applySceneRegeneration(scene.id)} onCancel={() => setSceneProposal(undefined)} />}
 
                     {/* Versions Switcher Bar */}
                     {versions.length > 0 && (
@@ -3700,7 +3721,11 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                       </div>
                     )}
                     {displayedVersion && <ArtworkVersionMetadata version={displayedVersion} />}
-                    {displayedVersion && <ArtworkVisualCheck key={`${slug}:${data.selectedChapter}:${scene.id}:${displayedVersion.id}`} slug={slug} target={{ chapter: data.selectedChapter, sceneId: scene.id, versionId: displayedVersion.id }} />}
+                    {displayedVersion && <ArtworkVisualCheck key={`${slug}:${data.selectedChapter}:${scene.id}`} slug={slug}
+                      target={{ chapter: data.selectedChapter, sceneId: scene.id, versionId: displayedVersion.id }}
+                      repairDisabled={hasUnsavedSceneChanges || scene.disabled}
+                      onArtworkChanged={() => { void load(data.selectedChapter).catch(error => setError(message(error))); }}
+                      onSelectVersion={versionId => setSelectedVersionByScene(current => ({ ...current, [scene.id]: versionId }))} />}
                     {displayedVersion && <VisualGroundingPanel label={`Grounding recorded for v${displayedVersion.versionNumber}`} recorded={Boolean(displayedVersion.provenance || displayedVersion.resolvedVisualProfileReferences?.length || displayedVersion.artDirectionFingerprint)}>
                       <span>Art Direction · {displayedVersion.artDirectionFingerprint ? "recorded for this version" : "not recorded"}</span>
                       {(displayedVersion.resolvedVisualProfileReferences ?? []).length ? displayedVersion.resolvedVisualProfileReferences!.map((reference) => <span key={`${reference.entityId}:${reference.referenceId ?? ""}`}>{reference.name ?? reference.entityId} — {reference.referenceId ? "approved reference" : "Visual Profile context"}</span>) : <span>Visual Profile references not recorded</span>}
@@ -3850,6 +3875,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                     <SceneCreatureGroups slug={slug} groups={scene.creatureGroups} onChange={(creatureGroups) => edit(scene.id, { creatureGroups })} />
                     <VideoTreatmentEditor slug={slug} chapter={data.selectedChapter} motionDisabled={hasUnsavedSceneChanges} onMotionChanged={() => void load(data.selectedChapter)} scene={scene} hasNext={!scene.disabled && draft.slice(draftIndex + 1).some((item) => !item.disabled)} onChange={(videoTreatment) => edit(scene.id, { videoTreatment })} />
 
+                    <ScenePropVisibility changes={scene.visualChanges} disabled={saving || Boolean(savingSceneId)} onChange={(visualChanges) => edit(scene.id, { visualChanges })} />
                     <SceneContinuityPanel
                       key={`${scene.id}:${scene.continuity?.manualOverride?.revision ?? 0}`}
                       scene={scene}
@@ -4222,6 +4248,18 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
     story.metadataTranslationSource && languagesMatch(story.metadataTranslationSource.language, story.outputLanguage)
   );
   const artworkModelOptions = artworkModelOptionsFor(story.artwork.provider, story.artwork.model);
+  const { artwork } = story;
+  const geminiArtwork = artwork.provider === "gemini";
+  const generationTiers = geminiArtwork ? imageNativeTiers(artwork.provider, artwork.aspectRatio, artwork.model) : undefined;
+  const generationSize = estimateNativeDimensions(generationTiers, qualityTierIndex(artwork.quality));
+  const outputPlan = generationSize && planResolution({
+    requested: artwork.outputResolution,
+    aspectRatio: artwork.aspectRatio,
+    upscaling: artwork.upscaling,
+    nativeEstimate: generationSize,
+  });
+  const outputSize = outputPlan?.action === "none" ? generationSize : outputPlan?.target;
+  const formatDimensions = ({ width, height }: { width: number; height: number }) => `${width} × ${height}`;
   const stages = ["translation", "narration", "qa", "storyBible", "scenePlanner"] as const;
   return <section className="page settings-page">
     <div className="section-heading"><div><h2>Story settings</h2><p>Credentials remain in the server environment and are never sent here.</p></div>{saved && <Status status="pass" label="Changes saved" />}</div>
@@ -4340,20 +4378,30 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
               value={story.artwork.model}
               onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, model: event.target.value } })}
             >
-              {artworkModelOptions.map((value) => <option key={value} value={value}>{value}</option>)}
+              {artworkModelOptions.map((value) => <option key={value} value={value}>{
+                value === "gemini-nano-banana-3" ? "Nano Banana 3"
+                : value === "gemini-3.1-flash-image" ? "Nano Banana 2 · Gemini 3.1 Flash Image"
+                : value
+              }</option>)}
             </select>
-            <small className="field-note">Switching the provider preselects its default model. Style, aspect ratio, and quality settings are unchanged.</small>
+            <small className="field-note">{geminiArtwork ? story.artwork.model : "Switching the provider selects its default model."}</small>
           </Field>
-          <Field label="Generation quality">
+          <Field label={geminiArtwork ? "Generation size" : "Generation quality"}>
             <select
               value={story.artwork.quality}
+              disabled={generationTiers?.length === 1}
               onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, quality: event.target.value as ArtworkSettings["quality"] } })}
             >
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
+              {(["low", "medium", "high"] as const).map((quality) => {
+                const tier = estimateNativeDimensions(generationTiers, qualityTierIndex(quality));
+                return <option key={quality} value={quality}>{tier ? `${tier.label} · ${formatDimensions(tier)}` : pretty(quality)}</option>;
+              })}
             </select>
-            <small className="field-note">Generation effort and cost per image. Final size is set under Output Quality.</small>
+            <small className="field-note">{generationTiers?.length === 1
+              ? "This model generates at 1K. Set a larger final resolution below to upscale locally."
+              : geminiArtwork
+                ? "Larger sizes cost more per image. Start with 1K for drafts or 2K for 1080p chapter video."
+                : "Generation effort and cost per image. Set the final size under Output Quality."}</small>
           </Field>
           <Field label="Aspect ratio">
             <select
@@ -4364,6 +4412,7 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
               <option value="1:1">1:1 · square</option>
               <option value="9:16">9:16 · portrait</option>
             </select>
+            {geminiArtwork && <small className="field-note">Gemini generates at the requested ratio. An individual scene can use a different ratio.</small>}
           </Field>
           <label className={`narration-policy ${story.artwork.adultContent ? "active" : ""}`}>
             <div><span>IMAGE PROMPTS</span><b>Mature (21+) artwork style</b><small>Tasteful, more seductive styling for female characters. No explicit content.</small></div>
@@ -4377,30 +4426,38 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
               value={story.artwork.outputResolution}
               onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, outputResolution: event.target.value as ArtworkSettings["outputResolution"] } })}
             >
-              <option value="native">Native · provider decides</option>
+              <option value="native">Keep generated size</option>
               <option value="720p">720p</option>
               <option value="1080p">1080p</option>
               <option value="1440p">1440p</option>
               <option value="2160p">4K (2160p)</option>
             </select>
-            <small className="field-note">Final production image size.</small>
+            <small className="field-note">{outputSize
+              ? `Expected artwork size at the book’s aspect ratio is ${formatDimensions(outputSize)}. ${
+                outputPlan?.action === "upscale" ? "Studio upscales locally."
+                : outputPlan?.action === "normalize" ? "Studio resizes locally to the selected dimensions."
+                : artwork.outputResolution !== "native" && artwork.upscaling === "off" ? "With upscaling off, Studio keeps the generated image."
+                : "Studio keeps the generated dimensions."
+              }`
+              : "Sets the production artwork size. Set the video resolution separately under Video."}</small>
           </Field>
           <Field label="Upscaling">
             <select
               value={story.artwork.upscaling}
+              disabled={artwork.outputResolution === "native"}
               onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, upscaling: event.target.value as ArtworkSettings["upscaling"] } })}
             >
               <option value="off">Off · use the provider's image as-is</option>
-              <option value="automatic">Automatic · only when the generated image is smaller than the target</option>
+              <option value="automatic">Automatic · resize to final resolution</option>
               <option value="always">Always</option>
             </select>
           </Field>
           <Field label="Upscaler">
-            <select value={story.artwork.upscaler} onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, upscaler: event.target.value as ArtworkSettings["upscaler"] } })}>
+            <select value={story.artwork.upscaler} disabled={artwork.outputResolution === "native" || artwork.upscaling === "off"} onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, upscaler: event.target.value as ArtworkSettings["upscaler"] } })}>
               <option value="ffmpeg-lanczos">Clean resize · Lanczos</option>
               <option value="local-realesrgan">Local AI · Real-ESRGAN</option>
             </select>
-            <small className="field-note">Lanczos preserves the original composition and runs locally without AI or paid image requests.</small>
+            <small className="field-note">Both options run locally. Choose a fixed final resolution and enable upscaling to use this setting.</small>
           </Field>
         </section>
       </div>
@@ -4592,6 +4649,24 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
   const stage = diagnostic?.stage ?? job.progress?.stage ?? job.progress?.event?.stage ?? job.progress?.type?.replace("chapter.", "");
   const chapter = diagnostic?.chapter ?? job.progress?.chapter;
   const detail = job.progress?.event?.detail ?? job.progress?.detail;
+  const visualProgress = ["scenes", "artwork", "video"].includes(job.type) ? job.progress : undefined;
+  const visualStep = visualProgress && ({
+    "scenes.chapter.started": "Preparing the scene plan",
+    "scenes.chapter.draft": "Drafting scenes and image prompts",
+    "scenes.chapter.review": "Reviewing scenes and image prompts",
+    "scenes.chapter.completed": "Scene plan ready",
+    "artwork.scene.started": "Generating artwork",
+    "artwork.scene.completed": "Artwork saved",
+    "video.chapter.started": "Rendering video",
+    "video.chapter.completed": "Video ready",
+    "video.chapter.alignment": "Aligning narration",
+    "video.chapter.subtitles": "Preparing subtitles",
+  } as Record<string, string>)[visualProgress.type];
+  const visualChapter = chapter ?? (job.payload?.from === job.payload?.to ? job.payload?.from : undefined);
+  const visualDetail = ["scenes", "artwork", "video"].includes(job.type) && [visualChapter != null ? `Chapter ${visualChapter}` : undefined,
+    visualProgress?.label ?? visualStep ?? (!isTerminalJob(job) ? (job.status === "queued" ? "Waiting to start" : "Preparing inputs") : pretty(job.status)),
+    visualProgress?.scene ? `${visualProgress.scene}${visualProgress.index && visualProgress.total ? ` · ${visualProgress.index} of ${visualProgress.total}` : ""}` : undefined,
+  ].filter(Boolean).join(" · ");
   const summaryView = isSummaryRelatedJob(job) ? summaryJobProgressView(job) : undefined;
   // QA-related failures carry the failure-time dependency fingerprint; compare
   // it against the chapter's current QA state so stale failures read as history.
@@ -4668,6 +4743,8 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
           <b className="job-minimized-title">{label}</b>
           {summaryView ? (
             <span className="job-minimized-detail">{summaryView.detail}</span>
+          ) : visualDetail ? (
+            <span className="job-minimized-detail">{visualDetail}</span>
           ) : chapter != null ? (
             <span className="job-minimized-detail">
               Chapter {chapter}{stage ? ` · ${pretty(stage)}` : ""}
@@ -4745,7 +4822,7 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
             ? <details><summary>Issues reported by this attempt</summary><ul>{diagnostic.issues.slice(0, 3).map((issue, index) => <li key={`${issue.category}-${index}`}><b>{pretty(issue.category)}</b>{issue.message}</li>)}</ul></details>
             : <ul>{diagnostic.issues.slice(0, 3).map((issue, index) => <li key={`${issue.category}-${index}`}><b>{pretty(issue.category)}</b>{issue.message}</li>)}</ul>) : null}          <div className="incident-next"><small>Recommended next step</small><p>{diagnostic.recommendedAction}</p></div>
           <details><summary>Technical details</summary><p>{diagnostic.technicalDetails ?? "No additional provider details were supplied."}</p><small>{new Date(diagnostic.timestamp).toLocaleString()} · {diagnostic.id} · Job {job.id.slice(0, 8)}</small></details>
-        </div> : <p className={summaryView ? "job-artwork-detail" : undefined} aria-live={summaryView ? "polite" : undefined}>{job.error || (summaryView ? summaryView.detail : chapter ? `Chapter ${chapter} · ${pretty(stage ?? "working")}${detail ? ` — ${detail}` : ""}` : detail ?? pretty(job.status))}</p>}
+        </div> : <p className={summaryView ? "job-artwork-detail" : undefined} aria-live={summaryView ? "polite" : undefined}>{job.error || (summaryView ? summaryView.detail : visualDetail || (chapter ? `Chapter ${chapter} · ${pretty(stage ?? "working")}${detail ? ` — ${detail}` : ""}` : detail ?? pretty(job.status)))}</p>}
         {jobWarnings.length > 0 && <ul className="job-warnings">{jobWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
         <div className="job-actions">
           {!terminal && <button type="button" disabled={job.cancelRequested} onClick={() => void post(job.payload?.queueJobId ? `/queue/jobs/${job.payload.queueJobId}/cancel` : `/jobs/${job.id}/cancel`, {}).catch(error => setActionError(message(error)))}>{job.cancelRequested ? "Cancelling after current action…" : "Cancel remaining work"}</button>}

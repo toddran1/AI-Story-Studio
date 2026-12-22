@@ -10,7 +10,7 @@ import { readJsonIfExists } from "../storage/story-files.js";
 import { storyPaths } from "../storage/paths.js";
 import { loadStoryBibleWithCanonicalOverlay } from "../story-bible/canonical.js";
 import { loadVisualProfiles } from "./profiles.js";
-import { hasWornLookItems, resolveVisuallyRelevantCanonicalEntities, sceneAppearanceLook, shouldUseVisualProfileForEntity, wornSceneItems } from "./resolver.js";
+import { hasWornLookItems, resolveVisuallyRelevantCanonicalEntities, sceneAppearanceLook, sceneFrameConflicts, shouldUseVisualProfileForEntity, wornSceneItems, type SceneFrameConflict } from "./resolver.js";
 import { sceneManifestSchema } from "../scenes/types.js";
 import type { Scene } from "../scenes/types.js";
 import { resolveVisualEntities } from "../scenes/identity.js";
@@ -33,14 +33,25 @@ export type ArtworkVisualPreflightEntity = {
 };
 
 export type CastReview = { sceneId: string; chapter?: number; summaryId?: string; title: string; slot: number };
+export type ArtworkSceneIssue = SceneFrameConflict & Pick<CastReview, "sceneId" | "chapter" | "summaryId">;
 
 export type ArtworkVisualPreflight = {
   castReviews: CastReview[];
+  sceneIssues: ArtworkSceneIssue[];
   ready: boolean;
   entities: ArtworkVisualPreflightEntity[];
   requiresDecision: ArtworkVisualPreflightEntity[];
   fingerprint: string;
 };
+
+export function artworkPreflightBlockMessage(preflight: ArtworkVisualPreflight): string {
+  if (preflight.sceneIssues.length) {
+    return `Fix scene conflicts before generating artwork. ${preflight.sceneIssues.map(issue =>
+      `${issue.chapter ? `Chapter ${issue.chapter} · ` : ""}${issue.sceneId} — ${issue.message}`).join(" ")}`;
+  }
+  if (preflight.castReviews.length) return "Verify the scene cast in Continuity Review → Shared titles.";
+  return `Visual Profile Check required before generating artwork: ${preflight.requiresDecision.map(entity => entity.name).join(", ")}`;
+}
 
 /** Run the shared Visual Profile gate against an already-selected set of
  * scenes. Summary artwork and chapter artwork use this same classification
@@ -59,6 +70,7 @@ export async function inspectArtworkVisualPreflightForScenes(options: {
   const allowed = new Set(options.allowUnprofiledEntityIds ?? []);
   const byEntity = new Map<string, ArtworkVisualPreflightEntity>();
   const castReviews: CastReview[] = [];
+  const sceneIssues: ArtworkSceneIssue[] = [];
   const [roles, reveals] = await Promise.all([
     loadRoleAssignments(options.root, options.slug), loadIdentityReveals(options.root, options.slug),
   ]);
@@ -87,11 +99,13 @@ export async function inspectArtworkVisualPreflightForScenes(options: {
       : fullProfiles;
     const { scene, requests, castFingerprint } = bindSceneRoles(original, bible.canonicalEntities, roles, chapter, summaryId);
     const pending = castRequests ?? requests;
+    const frameState = hidden.length ? undefined : castFingerprint ? scopeRoleFrameState(inherited, scene, bible.canonicalEntities) : inherited;
+    sceneIssues.push(...sceneFrameConflicts(scene, bible, profiles, scene.overrides?.appearanceChapter ?? chapter, frameState)
+      .map(issue => ({ ...issue, sceneId: original.id, chapter: summaryId ? undefined : chapter, summaryId })));
     if (pending.length) {
       castReviews.push(...pending.map(({ title, slot }) => ({ sceneId: original.id, chapter: summaryId ? undefined : chapter, summaryId, title, slot })));
       continue;
     }
-    const frameState = hidden.length ? undefined : castFingerprint ? scopeRoleFrameState(inherited, scene, bible.canonicalEntities) : inherited;
     const worn = wornSceneItems(scene, bible, profiles, scene.overrides?.appearanceChapter ?? chapter, frameState);
     for (const entity of resolveVisuallyRelevantCanonicalEntities(scene, bible, profiles, chapter, frameState)) {
       if (!shouldUseVisualProfileForEntity(scene, entity)) continue;
@@ -131,8 +145,9 @@ export async function inspectArtworkVisualPreflightForScenes(options: {
     (entity.state === "missing_profile" || entity.state === "draft_profile") && !allowed.has(entity.entityId),
   );
   return {
-    ready: requiresDecision.length === 0 && castReviews.length === 0,
+    ready: requiresDecision.length === 0 && castReviews.length === 0 && sceneIssues.length === 0,
     castReviews,
+    sceneIssues,
     entities,
     requiresDecision,
     fingerprint: fingerprint({
@@ -140,6 +155,7 @@ export async function inspectArtworkVisualPreflightForScenes(options: {
       entities: entities.map(({ entityId, state, policy, profileId, profileRevision, affectedSceneIds }) => ({ entityId, state, policy, profileId, profileRevision, affectedSceneIds })),
       allowed: [...allowed].sort(),
       ...(castReviews.length ? { castReviews } : {}),
+      ...(sceneIssues.length ? { sceneIssues } : {}),
     }),
   };
 }

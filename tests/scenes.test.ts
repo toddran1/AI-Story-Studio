@@ -54,8 +54,38 @@ describe("scene planning", () => {
     expect(oneEnabled).toHaveLength(1);
     expect(oneEnabled[0]).toMatchObject({ startSeconds: 0, endSeconds: 60 });
   });
-  it("uses canonical Story Bible context and reuses its planning fingerprint", async () => { const { root, story } = await fixture(); const provider = new SceneLLM(); const first = await planStoredScenes({ root, story, chapter: 1, provider }); const second = await planStoredScenes({ root, story, chapter: 1, provider }); expect(first.reused).toBe(false); expect(second.reused).toBe(true); expect(provider.calls).toHaveLength(1); expect(provider.calls[0].input).toContain("CANONICAL STORY BIBLE"); expect(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "two")); expect(scenePlanningFingerprint("n", "b", "a1", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a2", story.scenes, "openai", "one")); });
-  it("retries a transient scene-planner failure", async () => { const { root, story } = await fixture(); const provider = new SceneLLM(); const generate = provider.generateStructured.bind(provider); let attempts = 0; provider.generateStructured = async (request: any) => { if (++attempts === 1) throw Object.assign(new Error("temporarily unavailable"), { status: 503, headers: { "retry-after": "0" } }); return generate(request); }; await expect(planStoredScenes({ root, story, chapter: 1, provider })).resolves.toMatchObject({ reused: false }); expect(attempts).toBe(2); });
+  it("uses canonical Story Bible context and reuses its planning fingerprint", async () => { const { root, story } = await fixture(); const provider = new SceneLLM(); const first = await planStoredScenes({ root, story, chapter: 1, provider }); const second = await planStoredScenes({ root, story, chapter: 1, provider }); expect(first.reused).toBe(false); expect(second.reused).toBe(true); expect(provider.calls).toHaveLength(2); expect(provider.calls[1].input).toContain("DRAFT SCENES TO REVIEW"); expect(provider.calls[0].input).toContain("CANONICAL STORY BIBLE"); expect(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "two")); expect(scenePlanningFingerprint("n", "b", "a1", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a2", story.scenes, "openai", "one")); });
+  it("uses the saved scene count when regenerating without a count override", async () => {
+    const { root, story } = await fixture();
+    await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    const provider = new SceneLLM();
+    const result = await planStoredScenes({ root, story, chapter: 1, provider, force: true });
+    expect(provider.calls[0].input).toContain("TARGET SCENE COUNT: exactly 2");
+    expect(result.manifest.scenes).toHaveLength(2);
+  });
+  it("enforces a requested count before spending on draft review", async () => {
+    const { root, story } = await fixture();
+    const provider = new SceneLLM();
+    await expect(planStoredScenes({ root, story, chapter: 1, provider, targetSceneCount: 1 }))
+      .rejects.toThrow("Exactly 1 scenes were requested");
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].input).toContain("TARGET SCENE COUNT: exactly 1");
+  });
+  it("retries a transient scene-planner failure", async () => { const { root, story } = await fixture(); const provider = new SceneLLM(); const generate = provider.generateStructured.bind(provider); let attempts = 0; provider.generateStructured = async (request: any) => { if (++attempts === 1) throw Object.assign(new Error("temporarily unavailable"), { status: 503, headers: { "retry-after": "0" } }); return generate(request); }; await expect(planStoredScenes({ root, story, chapter: 1, provider })).resolves.toMatchObject({ reused: false }); expect(attempts).toBe(3); });
+  it("retries a transient review failure without creating a second draft", async () => {
+    const { root, story } = await fixture();
+    const provider = new SceneLLM();
+    const generate = provider.generateStructured.bind(provider);
+    const stages: string[] = [];
+    provider.generateStructured = async request => {
+      const isReview = request.input.includes("DRAFT SCENES TO REVIEW");
+      stages.push(isReview ? "review" : "draft");
+      if (stages.length === 2) throw Object.assign(new Error("temporarily unavailable"), { status: 503, headers: { "retry-after": "0" } });
+      return generate(request);
+    };
+    await expect(planStoredScenes({ root, story, chapter: 1, provider })).resolves.toMatchObject({ reused: false });
+    expect(stages).toEqual(["draft", "review", "review"]);
+  });
   it("keeps manual edits as the image-generation source of truth", async () => { const { root, story } = await fixture(); const result = await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() }); const scenes = structuredClone(result.manifest.scenes); scenes[0]!.visualPrompt = "A manually art-directed brass observatory"; const updated = await updateStoredSceneManifest({ root, story, chapter: 1, scenes }); expect(updated.manuallyEdited).toBe(true); expect(updated.manualRevision).toBe(1); expect(updated.scenes[0]!.visualPrompt).toContain("manually art-directed"); expect(updated.scenes[0]!.artwork.status).toBe("pending"); });
   it("saves only the selected chapter scene and rejects an outdated draft", async () => {
     const { root, story } = await fixture();
@@ -174,7 +204,7 @@ describe("scene planning", () => {
   it("documents per-scene fields, the importance rubric, and subtitle timing usage", () => {
     // Bumped to v3: the planner schema gained visualChanges and the
     // instructions gained the PREVIOUS VISUAL CONTINUITY contract.
-    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v10-visible-effects");
+    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v20-review-grounding");
     expect(scenePlannerInstructions).toMatch(/summary.*characters.*location/s);
     expect(scenePlannerInstructions).toMatch(/major for a pivotal set-piece.*standard for a normal story beat.*transition for connective/s);
     expect(scenePlannerInstructions).toMatch(/OPTIONAL SUBTITLE TIMING is provided, use it/i);
@@ -263,7 +293,7 @@ describe("artwork generation", () => {
     expect(after.scenes[1]!.artwork).toEqual(history);
     expect(after.scenes[1]!.disabled).toBe(true);
   });
-  it("regenerates only edited scenes, remakes art after style changes, and leaves TTS untouched", async () => { const { root, story, paths } = await fixture(); const planner = new SceneLLM(); const planned = await planStoredScenes({ root, story, chapter: 1, provider: planner }); const images = new FakeImages(); await generateStoredArtwork({ root, story, chapter: 1, provider: images }); const beforeChapter = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8"))); const edited = structuredClone(planned.manifest.scenes); edited[1]!.visualPrompt = "A hand-directed cobalt constellation map"; await updateStoredSceneManifest({ root, story, chapter: 1, scenes: edited }); const partial = await generateStoredArtwork({ root, story, chapter: 1, provider: images }); expect(partial.generated).toBe(1); expect(images.calls).toHaveLength(3); const restyled = { ...story, artwork: { ...story.artwork, stylePrompt: `${story.artwork.stylePrompt}, watercolor texture` } }; const styleRun = await generateStoredArtwork({ root, story: restyled, chapter: 1, provider: images }); expect(styleRun.generated).toBe(2); expect(images.calls).toHaveLength(5); expect(planner.calls).toHaveLength(1); const afterChapter = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8"))); expect(afterChapter.stages.tts).toEqual(beforeChapter.stages.tts); });
+  it("regenerates only edited scenes, remakes art after style changes, and leaves TTS untouched", async () => { const { root, story, paths } = await fixture(); const planner = new SceneLLM(); const planned = await planStoredScenes({ root, story, chapter: 1, provider: planner }); const images = new FakeImages(); await generateStoredArtwork({ root, story, chapter: 1, provider: images }); const beforeChapter = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8"))); const edited = structuredClone(planned.manifest.scenes); edited[1]!.visualPrompt = "A hand-directed cobalt constellation map"; await updateStoredSceneManifest({ root, story, chapter: 1, scenes: edited }); const partial = await generateStoredArtwork({ root, story, chapter: 1, provider: images }); expect(partial.generated).toBe(1); expect(images.calls).toHaveLength(3); const restyled = { ...story, artwork: { ...story.artwork, stylePrompt: `${story.artwork.stylePrompt}, watercolor texture` } }; const styleRun = await generateStoredArtwork({ root, story: restyled, chapter: 1, provider: images }); expect(styleRun.generated).toBe(2); expect(images.calls).toHaveLength(5); expect(planner.calls).toHaveLength(2); const afterChapter = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8"))); expect(afterChapter.stages.tts).toEqual(beforeChapter.stages.tts); });
   it("routes providers without coupling scene planning to a vendor", () => { const images = new FakeImages(); expect(new ImageProviderRouter(new Map([["openai", images]])).forName("openai")).toBe(images); expect(() => new ImageProviderRouter(new Map()).forName("missing")).toThrow("not registered"); });
   it("verifies cached image bytes and does not require credentials for an intact cache hit", async () => {
     const { root, story, paths } = await fixture(); await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() }); const images = new FakeImages(); await generateStoredArtwork({ root, story, chapter: 1, provider: images, sceneId: "scene-001" });
@@ -293,7 +323,7 @@ describe("scene artwork video selection", () => {
       { summary: "Replanned stars", startSeconds: 12, endSeconds: 20, characters: ["Mara"], visualPrompt: "Different stars", importance: "standard" },
       { summary: "New final beat", startSeconds: 20, endSeconds: 30, characters: ["Mara"], visualPrompt: "An unfamiliar doorway", importance: "standard" },
     ] }) });
-    const replanned = await planStoredScenes({ root, story: { ...story, scenes: { ...story.scenes, targetDurationSeconds: 10 } }, chapter: 1, provider, force: true });
+    const replanned = await planStoredScenes({ root, story: { ...story, scenes: { ...story.scenes, targetDurationSeconds: 10 } }, chapter: 1, provider, force: true, targetSceneCount: 3 });
     expect(replanned.manifest.scenes[0]!.videoTreatment).toEqual({ motion: "pan_left" });
     expect(replanned.manifest.scenes[2]!.videoTreatment).toBeUndefined();
     expect(sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8"))).scenes[0]!.videoTreatment).toEqual({ motion: "pan_left" });

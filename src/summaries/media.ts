@@ -3,7 +3,8 @@ import { loadIdentityReveals, recapRevealChapters, recapRevealGuidance, scopeIde
 import { groupVisualSequences, normalizeSequence } from "../scenes/sequence.js";
 import { NARRATIVE_APPEARANCE_POLICY, visualPlanningContext } from "../visual-canon/appearance-policy.js";
 import { loadVisualProfiles } from "../visual-canon/profiles.js";
-import { SCENE_PLANNER_PROMPT_VERSION } from "../scenes/prompts.js";
+import { SCENE_PLANNER_PROMPT_VERSION, SCENE_STILL_DIRECTION } from "../scenes/prompts.js";
+import { loadPromptReviewContext, reviewSceneImagePrompt, type LoadSceneImagePromptContext } from "../scenes/regeneration.js";
 import { storyPronunciationPolicy } from "../tts/pronunciation-dictionary.js";
 import { prepareCreatureForms } from "../visual-canon/creature-forms.js";
 import { randomUUID } from "node:crypto";
@@ -37,6 +38,7 @@ import { fingerprint } from "../utils/hash.js";
 import { SummaryService, summaryPath } from "./service.js";
 import { invalidateSummaryReads } from "./read-revision.js";
 import { summarySchema, type StorySummary } from "./types.js";
+import { sceneArtworkContentState } from "../scenes/editable-state.js";
 import { planVisualScenes } from "../scenes/planner.js";
 import { normalizeProductionSceneTiming } from "../scenes/timing.js";
 import { normalizeVisualContinuityChange } from "../visual-canon/continuity.js";
@@ -194,7 +196,7 @@ export class SummaryMediaService {
           ? `Use the disguise through the opening. Start a new scene at or after narration word ${word} (zero based) to depict the transformed appearance.`
           : `Depict ${link.personaName} using the disguise in this recap.`;
       }).join("\n");
-      const planned = await planVisualScenes(this.llms.forStage(config), config, { sourceType: "summary", sourceId: id,
+      const planned = await planVisualScenes(this.llms.forStage(config), config, { sourceType: "summary", sourceId: id, reviewDraft: true,
         sourceLabel: `SUMMARY: ${summary.title}`, sourceChapters: summary.chapters, canonicalSummary: summary.text,
         narration: summary.narration.text, durationSeconds: estimate.durationSeconds, targetSceneCount: estimate.sceneCount,
         bible: input.context, settings: input.story.scenes, visualProfileContext, namingIdentities: identities, sceneCanon: sceneCanon || undefined });
@@ -211,14 +213,28 @@ export class SummaryMediaService {
         const roles = bindSceneRoles(scene, input.context.canonicalEntities, roleAssignments, undefined, id);
         summary.scenePlan.scenes[index] = { ...draft, entityIds: roles.scene.entityIds };
       }
-      // Retain image provenance atomically with the new plan. A restart between
-      // planning and artwork must never discard protected/approved image metadata.
+      // Keep originals and their review history. An approval applies to the
+      // depicted beat, so a different beat at the same index needs new artwork.
       await prepareCreatureForms(this.root, slug, input.context, summary.scenePlan.scenes, Math.max(...summary.chapters), `summary:${summary.id}`);
       for (const scene of summary.scenePlan.scenes) {
         const before = previousScenePlan?.scenes.find((item) => item.id === scene.id);
-        if (before) scene.artwork = before.artwork;
+        if (!before) continue;
+        scene.videoTreatment = before.videoTreatment;
+        if (fingerprint(sceneArtworkContentState(before)) === fingerprint(sceneArtworkContentState(scene)) &&
+            before.narrationText === scene.narrationText) {
+          scene.artwork = before.artwork;
+        } else {
+          scene.artwork.versions = before.artwork.versions;
+        }
       }
-      summary.scenes = { status: "current", inputFingerprint, outputFingerprint: productionSceneFingerprint(summary.scenePlan),
+      const outputFingerprint = productionSceneFingerprint(summary.scenePlan);
+      if (summary.artwork?.status === "current" && summary.scenePlan.scenes.some(scene => scene.artwork.status === "pending")) {
+        summary.artwork.status = "stale";
+      }
+      if (summary.video?.status === "current" && outputFingerprint !== productionSceneFingerprint(previousScenePlan)) {
+        summary.video.status = "stale";
+      }
+      summary.scenes = { status: "current", inputFingerprint, outputFingerprint,
         sourceFingerprint: fingerprint(summary.narration.text), configurationFingerprint: fingerprint({ config, settings: input.story.scenes }),
         durationSeconds: estimate.durationSeconds, generatedAt: now, provider: config.provider, model: config.model,
         manuallyEdited: false, reviewRequired: false };
@@ -229,12 +245,16 @@ export class SummaryMediaService {
     }
   }
 
-  async previewSceneRegeneration(slug: string, id: string, sceneId: string, raw: unknown) {
+  async previewSceneRegeneration(slug: string, id: string, sceneId: string, raw: unknown, loadReviewContext?: LoadSceneImagePromptContext) {
     const { mode } = z.object({ mode: summarySceneRegenerationModeSchema }).strict().parse(raw);
     const summary = await this.get(slug, id); const scene = summary.scenePlan?.scenes.find((item) => item.id === sceneId);
     if (!scene || !summary.narration?.text?.trim()) throw new Error("Narration text and an existing scene are required");
     const input = await this.inputs(slug, summary); const config = input.story.pipeline.scenePlanner;
     const provider = this.llms.forStage(config);
+    if (mode === "review_image_prompt") {
+      const context = await loadPromptReviewContext(scene, loadReviewContext);
+      return reviewSceneImagePrompt({ scene, provider, config, context });
+    }
     const storyArtDirection = await loadStoryArtDirection(this.root, slug);
     const effectiveDirection = resolveSummarySceneArtDirection(storyArtDirection, summary.artDirectionOverride, scene);
     const visualDirectionContext = JSON.stringify({ source: effectiveDirection.source, preset: effectiveDirection.source === "disabled" ? undefined : effectiveDirection.preset, missingPresetId: effectiveDirection.missingPresetId, direction: scene.direction, overrides: scene.overrides, creatureGroups: scene.creatureGroups });
@@ -245,7 +265,7 @@ export class SummaryMediaService {
       const result = await provider.generateStructured({ model: config.model,
         schemaName: "summary_scene_image_prompt_proposal",
         schema: z.object({ visualPrompt: z.string().trim().min(1).max(8000) }).strict(),
-        instructions: NARRATIVE_APPEARANCE_POLICY + "\nRewrite only the image prompt for this saved summary scene. Keep its visual beat, characters, location, importance, narration coverage, timing, and identity unchanged. Treat saved visual direction and manual overrides as editorial constraints, not suggestions. Describe the same moment with clear composition and scene state. Return only visualPrompt.",
+        instructions: NARRATIVE_APPEARANCE_POLICY + "\n" + SCENE_STILL_DIRECTION + "\nRewrite only the image prompt for this saved summary scene. Keep its visual beat, characters, location, importance, narration coverage, timing, and identity unchanged. Treat saved visual direction and manual overrides as editorial constraints, not suggestions. Describe the same moment with clear composition and scene state. Return only visualPrompt.",
         input: JSON.stringify({ scene: current, visualDirectionContext, narration: scene.narrationText ?? scene.summary,
           canonicalSummary: summary.text, canonicalEntities: input.context.canonicalEntities.map((entity) => ({ id: entity.id, name: entity.canonicalName, description: entity.description })) }),
       });

@@ -59,7 +59,8 @@ import { loadStoryBibleWithCanonicalOverlay } from "../story-bible/canonical.js"
 import { loadVisualProfiles } from "../visual-canon/profiles.js";
 import { loadStoryArtDirection } from "../visual-canon/art-direction.js";
 import { resolveVisualCanonPrompt } from "../visual-canon/resolver.js";
-import { inspectArtworkVisualPreflightForScenes } from "../visual-canon/preflight.js";
+import { artworkPreflightBlockMessage, inspectArtworkVisualPreflightForScenes } from "../visual-canon/preflight.js";
+import { loadPromptReviewContext, type LoadSceneImagePromptContext } from "../scenes/regeneration.js";
 import { continuityCanonicalEntities, loadVisualContinuityHistory, renderContinuityForPlanner, renderSceneContinuity, resolveVisualContinuity } from "../visual-canon/continuity.js";
 import { visualContinuityOverlaySchema, visualContinuityOverrideEntrySchema, type VisualContinuityOverlay, type VisualContinuityReferenceDecision } from "../visual-canon/continuity-state.js";
 import { MAX_REFERENCE_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, providerSupportsReferenceImages } from "../artwork/providers.js";
@@ -98,6 +99,7 @@ export const summarySingleSceneEditSchema = z.object({ scene: z.object({
   disabled: z.boolean().optional(), importance: z.enum(["transition", "standard", "major"]),
   creatureGroups: z.array(sceneCreatureGroupSchema).max(30).optional(),
   direction: sceneDirectionSchema.optional(), overrides: sceneOverridesSchema.optional(), videoTreatment: sceneVideoTreatmentSchema.optional(),
+  visualChanges: sceneSchema.shape.visualChanges,
 }).strict() }).strict();
 export type SummaryVisualProgress = (event: {
   type: string;
@@ -305,7 +307,10 @@ export class SummaryVisualService {
       }
     }
     const bookStyle = effectiveDirection.source === "disabled" ? "" : context.story.artwork.stylePrompt?.trim() ? `BOOK ART STYLE: ${context.story.artwork.stylePrompt.trim()}` : "";
-    const prompt = [resolved.prompt, bookStyle, referenceAssignmentPrompt(resolved, references.images), references.images.length ? REFERENCE_USAGE_INSTRUCTION : "", mixedCastIdentityPrompt(resolved, references.images)].filter(Boolean).join("\n\n");
+    const composePrompt = (images: typeof references.images) => [resolved.prompt, bookStyle, referenceAssignmentPrompt(resolved, images),
+      images.some(image => image.role !== "repair-source") ? REFERENCE_USAGE_INSTRUCTION : "",
+      mixedCastIdentityPrompt(resolved, images)].filter(Boolean).join("\n\n");
+    const prompt = composePrompt(references.images);
     verifyCastPrompt(prompt);
     verifyFrame?.({ ...effectiveScene, visualPrompt: prompt });
     const { provider: pName, model, quality, aspectRatio, size, stylePrompt, outputFormat } = context.story.artwork;
@@ -323,6 +328,7 @@ export class SummaryVisualService {
     return {
       ...context,
       prompt,
+      composePrompt,
       resolved,
       references,
       continuityReference,
@@ -528,7 +534,7 @@ export class SummaryVisualService {
     const editable = (scene: Scene) => ({ summary: scene.summary, visualPrompt: scene.visualPrompt, characters: scene.characters,
       ...(scene.creatureGroups?.length ? { creatureGroups: scene.creatureGroups } : {}),
       entityIds: scene.entityIds, location: scene.location, startSeconds: scene.startSeconds, endSeconds: scene.endSeconds,
-      disabled: scene.disabled, importance: scene.importance, direction: scene.direction, overrides: scene.overrides, videoTreatment: scene.videoTreatment });
+      disabled: scene.disabled, importance: scene.importance, direction: scene.direction, overrides: scene.overrides, visualChanges: scene.visualChanges, videoTreatment: scene.videoTreatment });
     if (fingerprint(editable(previous)) === fingerprint(editable(replacement))) return this.get(slug, id);
     const { videoTreatment: _previousTreatment, ...previousContent } = editable(previous);
     const { videoTreatment: _replacementTreatment, ...replacementContent } = editable(replacement);
@@ -540,14 +546,15 @@ export class SummaryVisualService {
     const scenes = summary.scenePlan.scenes.map((scene) => scene.id === sceneId ? replacement : scene);
     return this.editScenes(slug, id, { scenes });
   }
-  async applySceneRegeneration(slug: string, id: string, sceneId: string, raw: unknown) {
+  async applySceneRegeneration(slug: string, id: string, sceneId: string, raw: unknown, loadReviewContext?: LoadSceneImagePromptContext) {
     const proposal = summarySceneRegenerationProposalSchema.parse(raw);
     if (proposal.sceneId !== sceneId) throw new Error("Proposal scene ID does not match the selected scene");
     const summary = await this.media.get(slug, id);
     const scene = summary.scenePlan?.scenes.find((item) => item.id === sceneId);
     if (!scene) throw new Error("Scene was not found");
-    if (summarySceneProposalSourceFingerprint(scene) !== proposal.sourceFingerprint) throw new SummarySceneProposalConflictError("This scene changed since the proposal was generated. Generate a new proposal before applying it.");
-    const proposed = proposal.mode === "image_prompt" ? { visualPrompt: proposal.proposed.visualPrompt } : proposal.proposed;
+    const reviewContext = proposal.mode === "review_image_prompt" ? await loadPromptReviewContext(scene, loadReviewContext) : undefined;
+    if (summarySceneProposalSourceFingerprint(scene, undefined, reviewContext) !== proposal.sourceFingerprint) throw new SummarySceneProposalConflictError("The scene or its artwork context changed since the proposal was generated. Generate a new proposal before applying it.");
+    const proposed = proposal.mode === "full_visual_direction" ? proposal.proposed : { visualPrompt: proposal.proposed.visualPrompt };
     return this.updateScene(slug, id, sceneId, { scene: {
       summary: scene.summary, characters: scene.characters, entityIds: scene.entityIds ?? [], creatureGroups: scene.creatureGroups,
       location: scene.location, startSeconds: scene.startSeconds, endSeconds: scene.endSeconds,
@@ -674,7 +681,7 @@ export class SummaryVisualService {
       allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
     });
     if (!preflight.ready && !options.dryRun) {
-      throw new Error(`Visual Profile Check required before generating summary artwork: ${preflight.requiresDecision.map((entity) => entity.name).join(", ")}`);
+      throw new Error(artworkPreflightBlockMessage(preflight));
     }
 
     if (options.dryRun) {
@@ -763,7 +770,7 @@ export class SummaryVisualService {
             const source = scene.artwork.versions.find(v => v.id === options.repair!.sourceVersionId);
             if (!source) throw new Error("Repair source artwork version was not found");
             requireCurrentArtworkCast(scene, input.castFingerprint, source.provenance?.castFingerprint);
-            const repair = await prepareArtworkRepair(input.story, input.provider, paths.sceneVersionImage(scene.id, source.versionNumber), options.repair, referenceImages, input.resolved.prompt);
+            const repair = await prepareArtworkRepair(input.story, input.provider, paths.sceneVersionImage(scene.id, source.versionNumber), options.repair, referenceImages, input.composePrompt);
             prompt = repair.prompt; referenceImages = repair.references;
             const verifyFrame = await summaryRevealFrame(this.root, slug, summary, await loadIdentityReveals(this.root, slug));
             verifyFrame({ ...scene, visualPrompt: prompt });
@@ -1156,7 +1163,7 @@ export class SummaryVisualService {
   }
   private produceBlocked(id: string, preflight: Awaited<ReturnType<typeof inspectArtworkVisualPreflightForScenes>>, beforeUpstream: boolean) {
     return { id, status: "blocked" as const, reason: "visual-profile-decisions-required" as const, beforeUpstream,
-      message: preflight.castReviews.length ? "Verify the scene cast in Continuity Review → Shared titles." : "Visual Profile decisions are required before summary artwork can be generated.", preflight };
+      message: artworkPreflightBlockMessage(preflight), preflight };
   }
   private async planProduce(slug: string, id: string, options: z.infer<typeof summaryProduceInputSchema>) {
     // This path deliberately reads metadata and existing files only. It must never call a

@@ -20,7 +20,7 @@ export function pronunciationMatches(text: string, word: string): Array<{ start:
 }
 
 export function splitPronunciationTitle(text: string) {
-  const match = /^((?:(?:Senior|Junior|Elder|Younger|Big|Little)\s+(?:Brother|Sister)|Young\s+Master|Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Miss|Brother|Sister|Master|Senior|Junior|Elder|Doctor|Professor|Captain|General|Lord|Lady|Sir|Madam)\s+)(.+)$/iu.exec(text);
+  const match = /^((?:(?:Senior|Junior|Elder|Younger|Big|Little)\s+(?:Brother|Sister)|(?:Young|Old)\s+Master|(?:Staff\s+Officer|Team\s+Leader)|(?:(?:Platoon|Company|Battalion|Regiment|Brigade|Division|Corps|Army)\s+)?Commander|Mr\.?|Mrs\.?|Ms\.?|Dr\.?|Miss|Brother|Sister|Master|Senior|Junior|Elder|Doctor|Professor|Captain|General|Lord|Lady|Sir|Madam|Teacher|King|Queen|Old|Lao)\s+)(.+)$/iu.exec(text);
   return match ? { prefix: match[1]!, name: match[2]! } : undefined;
 }
 

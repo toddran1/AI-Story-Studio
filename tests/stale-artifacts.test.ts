@@ -88,7 +88,7 @@ describe("stale prerequisite consumption", () => {
     expect((await planStoredScenes({ root, story, chapter: 1, provider })).reused).toBe(true);
     await atomicWrite(paths.audio, Buffer.from("remastered chapter audio"));
     expect((await planStoredScenes({ root, story, chapter: 1, provider })).reused).toBe(false);
-    expect(provider.calls).toHaveLength(2);
+    expect(provider.calls).toHaveLength(4);
   });
   it("aligns from stale mastered audio with a warning, and blocks zero-byte audio", async () => {
     const { root, story, paths } = await fixture(); await markStale(paths, "audioMastering");

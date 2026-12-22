@@ -24,6 +24,7 @@ import { listJobErrors } from "./job-error-history.js";
 import { StudioOperations } from "./operations.js";
 import { exportPaths, mediaDownloadName, padChapterNumber, previewPaths, rangeMediaDownloadName, sanitizeFilenamePart, sceneImagePath, sceneVersionImagePath, storyPaths, videoExportPaths, visualProfileRefPath, voicePreviewPaths } from "../../src/storage/paths.js";
 import { SceneManifest, sceneManifestSchema } from "../../src/scenes/types.js";
+import { sceneRegenerationModeSchema } from "../../src/scenes/regeneration.js";
 import { bestProductionAsset } from "../../src/artwork/generator.js";
 import { readJsonIfExists } from "../../src/storage/story-files.js";
 import { BatchValidationError, ConfigurationError, ProviderError, SceneError, StorageError } from "../../src/pipeline/errors.js";
@@ -475,7 +476,10 @@ export function createApiHandler(operations: StudioOperations) {
       }
       const regenerationPlanMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-workflow\/regeneration\/(plan|start)$/.exec(url.pathname);
       if (regenerationPlanMatch && request.method === "POST") return send(response, regenerationPlanMatch[2] === "start" ? 202 : 200, await (regenerationPlanMatch[2] === "start" ? operations.startVisualRegeneration(regenerationPlanMatch[1]!, await jsonBody(request)) : operations.planVisualRegeneration(regenerationPlanMatch[1]!, await jsonBody(request))));
-      const visualCheckMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-workflow\/check\/(inspect|start)$/.exec(url.pathname);
+      const visualCheckMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-workflow\/check\/(inspect|start|repair)$/.exec(url.pathname);
+      if (visualCheckMatch?.[2] === "repair" && request.method === "POST") {
+        return send(response, 202, await operations.startArtworkReviewAndRepair(visualCheckMatch[1]!, await jsonBody(request)));
+      }
       if (visualCheckMatch && request.method === "POST") return send(response, visualCheckMatch[2] === "start" ? 202 : 200, await (visualCheckMatch[2] === "start" ? operations.startArtworkVisualCheck(visualCheckMatch[1]!, await jsonBody(request)) : operations.getArtworkVisualCheck(visualCheckMatch[1]!, await jsonBody(request))));
       const referencePlanMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-workflow\/references\/(plan|start)$/.exec(url.pathname);
       if (referencePlanMatch && request.method === "POST") return send(response, referencePlanMatch[2] === "start" ? 202 : 200, await (referencePlanMatch[2] === "start" ? operations.startVisualReferences(referencePlanMatch[1]!, await jsonBody(request)) : operations.planVisualReferences(referencePlanMatch[1]!, await jsonBody(request))));
@@ -622,7 +626,7 @@ export function createApiHandler(operations: StudioOperations) {
       }
       const chapterSceneProposalMatch = /^\/api\/stories\/([a-z0-9-]+)\/chapters\/(\d+)\/scenes\/(scene-\d{3})\/(regenerate-preview|apply-regeneration)$/.exec(url.pathname);
       if (chapterSceneProposalMatch && request.method === "POST" && chapterSceneProposalMatch[4] === "regenerate-preview") {
-        const input = z.object({ mode: z.enum(["image_prompt", "full_visual_direction"]) }).strict().parse(await jsonBody(request));
+        const input = z.object({ mode: sceneRegenerationModeSchema }).strict().parse(await jsonBody(request));
         return send(response, 200, { proposal: await operations.previewChapterSceneRegeneration(chapterSceneProposalMatch[1]!, chapterParam(chapterSceneProposalMatch[2]!), chapterSceneProposalMatch[3]!, input.mode) });
       }
       if (chapterSceneProposalMatch && request.method === "PUT" && chapterSceneProposalMatch[4] === "apply-regeneration") return send(response, 200, { manifest: await operations.applyChapterSceneRegeneration(chapterSceneProposalMatch[1]!, chapterParam(chapterSceneProposalMatch[2]!), chapterSceneProposalMatch[3]!, await jsonBody(request)) });

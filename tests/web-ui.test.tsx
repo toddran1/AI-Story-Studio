@@ -2001,6 +2001,7 @@ describe("Scene Reel artwork routing and versions", () => {
     ]);
     expect(artworkModelOptionsFor("gemini", "gpt-image-2.5-flare")).toEqual([
       "gemini-3.1-flash-image",
+      "gemini-nano-banana-3",
       "gpt-image-2.5-flare",
     ]);
     expect(artworkModelOptionsFor("unknown-provider", "custom-model")).toEqual(["custom-model"]);

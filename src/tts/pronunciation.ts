@@ -6,7 +6,7 @@ import type { LLMProvider } from "../llm/provider.js";
 import type { StageModelConfig } from "../domain/provider.js";
 import { fingerprint } from "../utils/hash.js";
 import { logger } from "../utils/logger.js";
-import { isGenericCharacterLabel } from "../story-bible/entity-identity.js";
+import { isGenericCharacterLabel, normalizeEntityName } from "../story-bible/entity-identity.js";
 import type { TTSProvider } from "./provider.js";
 
 export const PRONUNCIATION_VERSION = "pronunciation-v2-preserve-titles";
@@ -40,6 +40,43 @@ export type PronunciationOccurrence = {
 };
 export type PronunciationCapabilities = { ipa?: boolean; dictionary?: boolean; ssml?: boolean; languageTags?: boolean; phoneticText?: boolean };
 
+/** Identity aliases may describe a person without spelling that person's name. */
+function pronunciationNames(entity: CanonicalEntity): string[] {
+  const primary = [entity.canonicalName, entity.preferredNarrationName,
+    entity.localizedNaming?.fullName, entity.localizedNaming?.shortName].filter((name): name is string => Boolean(name));
+  const guidance = entity.pronunciation;
+  if (guidance?.mode === "custom") return primary.filter(name => entity.type !== "character" || !isGenericCharacterLabel(name));
+  const aliases = [entity.originalName, ...entity.aliases].filter(Boolean);
+  if (entity.type === "location") {
+    aliases.push(entity.canonicalName.replace(/\s+(City|Town|Village|Province)$/i, ""));
+  }
+  if (entity.type !== "character") return [...primary, ...aliases];
+  const canonical = normalizeEntityName(entity.canonicalName);
+  const variants = aliases.filter(alias => {
+    if (normalizeEntityName(alias) === canonical) return true;
+    const title = splitPronunciationTitle(alias);
+    return title && guidance?.phoneticHint && titledNameHint(title.name, entity.canonicalName, guidance.phoneticHint) !== undefined;
+  });
+  return [...primary, ...variants].filter(name => !isGenericCharacterLabel(name));
+}
+
+/** A titled alias may pronounce only the name tokens it actually contains. */
+function titledNameHint(name: string, canonical: string, spoken: string): string | undefined {
+  const canonicalName = splitPronunciationTitle(canonical)?.name ?? canonical;
+  const spokenName = splitPronunciationTitle(spoken)?.name ?? spoken;
+  const roots = canonicalName.trim().split(/\s+/u);
+  const hints = spokenName.trim().split(/\s+/u);
+  const nameKey = normalizeEntityName(name);
+  // A source hint that also pronounces an honorific (e.g. "yeh guh")
+  // cannot safely replace a single name token in "Brother Ye".
+  if (roots.length !== hints.length) return undefined;
+  if (nameKey === normalizeEntityName(canonicalName)) return spokenName;
+  const count = name.trim().split(/\s+/u).length;
+  const starts = roots.flatMap((_, start) =>
+    normalizeEntityName(roots.slice(start, start + count).join(" ")) === nameKey ? [start] : []);
+  return starts.length === 1 ? hints.slice(starts[0]!, starts[0]! + count).join(" ") : undefined;
+}
+
 /** Resolve again for each actual request, so censor splitting cannot corrupt offsets. */
 export function pronunciationProvider(provider: TTSProvider, entities: readonly CanonicalEntity[], policy: PronunciationPolicy = {}): TTSProvider {
   const conflicts: Record<string, string[]> = Object.create(null);
@@ -67,7 +104,7 @@ export function pronunciationProvider(provider: TTSProvider, entities: readonly 
       dictionary.some(rule => rule.text === placeRoot && rule.alphabet === "pinyin");
     const configured = hasExplicitPronunciationGuidance(entity) && !sourceBackedToneMarkedName(entity, policy) && !nativePlaceReading;
     return [
-      ...(configured ? [entity.canonicalName, ...entity.aliases, entity.preferredNarrationName, entity.pronunciation?.customPronunciation, entity.pronunciation?.phoneticHint] : []),
+      ...(configured ? [...pronunciationNames(entity), pronunciation?.customPronunciation, pronunciation?.phoneticHint] : []),
     ].filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name)));
   });
   const knownNames = provider.name !== "fish" ? [] : [...new Set(entities.filter(entity => entity.type === "character" || entity.type === "location")
@@ -111,14 +148,7 @@ export function resolvePronunciations(text: string, entities: readonly Canonical
     // a manual pronunciation for a duplicate or overlapping name.
     const guidance = entity.pronunciation;
     if (!guidance || !hasRenderablePronunciation(guidance)) continue;
-    const preferredNames = [entity.canonicalName, entity.preferredNarrationName,
-      entity.localizedNaming?.fullName, entity.localizedNaming?.shortName];
-    const placeRoot = entity.type === "location" ? entity.canonicalName.replace(/\s+(City|Town|Village|Province)$/i, "") : undefined;
-    // Identity aliases support context lookup. Only selected narration names
-    // may inherit a custom spoken form.
-    const forms = guidance.mode === "custom" ? preferredNames : [...preferredNames, placeRoot, entity.originalName, ...entity.aliases];
-    const names = new Set(forms.filter((name): name is string => Boolean(name) && (entity.type !== "character" || !isGenericCharacterLabel(name))));
-    for (const name of names) {
+    for (const name of new Set(pronunciationNames(entity))) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       // A plain-pinyin override for the same source-backed display name also
       // applies when a chapter uses only some of that name's written tones.
@@ -183,6 +213,7 @@ export function pronunciationFingerprint(occurrences: readonly PronunciationOccu
   return fingerprint({ version: PRONUNCIATION_VERSION, occurrences: occurrences.map(({ entityId, canonicalName, surfaceText, start, end, pronunciation: p }) => ({
     entityId, canonicalName, surfaceText, start, end, language: p.sourceLanguage, original: p.originalText,
     romanization: p.romanization, ipa: p.ipa, hint: p.phoneticHint, mode: p.mode, custom: p.customPronunciation, hintEnabled: p.confidence === undefined || p.confidence >= .7,
+    ...(splitPronunciationTitle(surfaceText) ? { titledRendering: phoneticPronunciation({ entityId, canonicalName, surfaceText, start, end, pronunciation: p }) } : {}),
     ...(text && hasAlreadySpokenPrefix(text, { surfaceText, start }, p.mode === "custom" ? p.customPronunciation : p.phoneticHint) ? { alreadySpokenPrefix: true } : {}),
   })) });
 }
@@ -201,36 +232,29 @@ function hasAlreadySpokenPrefix(text: string, occurrence: Pick<PronunciationOccu
   return fold(line.split(/[ \t]+/u).slice(-prefix.length).join(" ")) === fold(prefix.join(" "));
 }
 
+function phoneticPronunciation({ pronunciation: p, surfaceText, canonicalName }: PronunciationOccurrence): string | undefined {
+  // Romanization is metadata, not automatically an English phonetic spelling.
+  const spoken = p.mode === "custom" ? p.customPronunciation : (p.confidence !== undefined && p.confidence < .7 ? undefined : p.phoneticHint);
+  if (!spoken) return undefined;
+  const title = splitPronunciationTitle(surfaceText);
+  if (title) {
+    const hint = titledNameHint(title.name, canonicalName ?? surfaceText, spoken);
+    return hint === undefined ? undefined : title.prefix + hint;
+  }
+  // A translated place suffix remains audible; hints describe the foreign root.
+  const suffix = /\s+(City|Town|Village|Province)$/i.exec(surfaceText)?.[0];
+  return suffix && !spoken.toLocaleLowerCase().endsWith(suffix.toLocaleLowerCase()) ? spoken + suffix : spoken;
+}
+
 /** Provider fallback works on a separate synthesis string, never the stored manuscript. */
 export function adaptPronunciationText(text: string, occurrences: readonly PronunciationOccurrence[], capabilities: PronunciationCapabilities): string {
   if (!capabilities.phoneticText) return text;
   let result = text;
   for (const occurrence of [...occurrences].sort((a, b) => b.start - a.start)) {
     if (text.slice(occurrence.start, occurrence.end) !== occurrence.surfaceText) continue;
-    const p = occurrence.pronunciation;
-    const spoken = p.mode === "custom" ? p.customPronunciation : (p.confidence !== undefined && p.confidence < .7 ? undefined : p.phoneticHint);
-    // Romanization is metadata, not automatically an English phonetic spelling.
-    if (spoken) {
-      // A translated place suffix remains audible; hints describe the foreign root.
-      const suffix = /\s+(City|Town|Village|Province)$/i.exec(occurrence.surfaceText)?.[0];
-      let rendered = suffix && !spoken.toLocaleLowerCase().endsWith(suffix.toLocaleLowerCase()) ? spoken + suffix : spoken;
-      const title = splitPronunciationTitle(occurrence.surfaceText);
-      if (title) {
-        const spokenTitle = splitPronunciationTitle(spoken);
-        const canonical = occurrence.canonicalName ?? occurrence.surfaceText;
-        const canonicalName = splitPronunciationTitle(canonical)?.name ?? canonical;
-        const hints = (spokenTitle?.name ?? spoken).trim().split(/\s+/);
-        const roots = canonicalName.split(/\s+/);
-        const parts = title.name.split(/\s+/);
-        const matches = roots.flatMap((_, i) => roots.slice(i, i + parts.length).join(" ").toLowerCase() === title.name.toLowerCase() ? [i] : []);
-        // A source hint that also pronounces an honorific (e.g. "yeh guh")
-        // cannot safely replace a single name token in "Brother Ye".
-        if (matches.length !== 1 || roots.length !== hints.length) continue;
-        rendered = `${title.prefix}${hints.slice(matches[0]!, matches[0]! + parts.length).join(" ")}`;
-      }
-      if (hasAlreadySpokenPrefix(text, occurrence, rendered)) continue;
-      result = result.slice(0, occurrence.start) + rendered + result.slice(occurrence.end);
-    }
+    const rendered = phoneticPronunciation(occurrence);
+    if (!rendered || hasAlreadySpokenPrefix(text, occurrence, rendered)) continue;
+    result = result.slice(0, occurrence.start) + rendered + result.slice(occurrence.end);
   }
   return result;
 }

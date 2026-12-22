@@ -560,6 +560,85 @@ describe("summary visual production", () => {
     await visuals.artwork("demo-story", id, { force: true, scenes: ["scene-001"] }); expect(images.generate).toHaveBeenCalledTimes(3);
     await atomicWrite(visuals.paths("demo-story", id).image("scene-001"), "damaged"); expect((await visuals.get("demo-story", id)).artwork?.status).toBe("stale"); await expect(visuals.video("demo-story", id)).rejects.toThrow("missing, damaged, or rejected artwork"); await expect(visuals.reviewArtwork("demo-story", id, "scene-001", "approved")).rejects.toThrow("intact");
   });
+  it("keeps version history but clears the active approval when a recap beat changes", async () => {
+    await produce();
+    const original = await visuals.reviewArtwork("demo-story", id, "scene-001", "approved");
+    const originalScene = original.scenePlan!.scenes[0]!;
+    const oldImage = await readFile(visuals.paths("demo-story", id).sceneVersionImage("scene-001", 1));
+    const planner = vi.mocked(llm.generateStructured);
+    const generate = planner.getMockImplementation()!;
+    planner.mockImplementation(async request => {
+      const result = await generate(request);
+      const plan = result.value as { scenes: Array<{ visualPrompt: string }> };
+      plan.scenes[0]!.visualPrompt = "A close view of Su Ming's hand on the dungeon door";
+      return result;
+    });
+    const replanned = await media.scenes("demo-story", id, { force: true, pacing: "custom", sceneCount: 2 });
+    const artwork = replanned.scenePlan!.scenes[0]!.artwork;
+    expect(artwork).toMatchObject({ status: "pending", review: "unreviewed", versions: originalScene.artwork.versions });
+    expect(artwork.approvedVersionId).toBeUndefined();
+    expect(replanned.artwork?.status).toBe("stale");
+    expect(replanned.video?.status).toBe("stale");
+    expect(await readFile(visuals.paths("demo-story", id).sceneVersionImage("scene-001", 1))).toEqual(oldImage);
+    await expect(visuals.video("demo-story", id)).rejects.toThrow("missing, damaged, or rejected artwork");
+  });
+  it("automatically reviews recap Generate Artwork and stops at two repairs", async () => {
+    await media.audio("demo-story", id);
+    await visuals.scenes("demo-story", id, { sceneCount: 2 });
+    let reviewStatus: "mismatch" | "match" | "uncertain" = "mismatch";
+    let resolveOnRecheck = false;
+    const reviewer = {
+      name: "openai" as const, supportsImageInputs: true,
+      validateConfiguration: async () => {},
+      generateText: async () => { throw new Error("Expected structured review"); },
+      generateStructured: vi.fn(async request => ({ value: request.schema.parse({
+        summary: "Duplicate in crowd",
+        ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [category, {
+          status: category === "identity" && !(resolveOnRecheck && request.schemaName === "artwork_focused_recheck") ? reviewStatus : "match",
+          observation: category === "identity" ? "Remove the duplicate from the crowd." : "Matches.",
+        }])),
+      }) })),
+    };
+    const operations = new StudioOperations(root, loadEnvironment({}), undefined, {
+      llm: new LLMRouter(new Map([["openai", reviewer]])), tts, image: images,
+      censor: { version: "fake-censor", synthesize: async (provider, request) => provider.synthesize(request) },
+      audio: { version: "fake-master", master: async (_inputs, path) => { await atomicWrite(path, "fake-mastered-audio"); return { durationSeconds: 12, codec: "mp3", container: "mp3" }; } },
+    });
+    try {
+      const job = await operations.startSummaryMedia("demo-story", id, "artwork", { scenes: ["scene-001"] });
+      await vi.waitFor(() => expect(operations.jobs.get(job.id)?.status).toBe("completed"));
+      expect(operations.jobs.get(job.id)?.result, JSON.stringify((operations.jobs.get(job.id)?.result as { warnings?: string[] })?.warnings)).toMatchObject({
+        artworkReview: [{ sceneId: "scene-001", outcome: "limit_reached", versionId: "v3" }],
+      });
+      expect(reviewer.generateStructured).toHaveBeenCalledTimes(3);
+      expect(images.generate).toHaveBeenCalledTimes(3);
+      expect(images.generate.mock.calls[2]?.[0].prompt).toContain("Remove the duplicate from the crowd.");
+      expect((await visuals.get("demo-story", id)).scenePlan!.scenes[0]!.artwork.review).toBe("needs-regeneration");
+      reviewStatus = "match";
+      const passing = await operations.startSummaryMedia("demo-story", id, "artwork", { scenes: ["scene-001"] });
+      await vi.waitFor(() => expect(operations.jobs.get(passing.id)?.status).toBe("completed"));
+      expect((await visuals.get("demo-story", id)).scenePlan!.scenes[0]!.artwork).toMatchObject({ review: "approved", approvedVersionId: "v4" });
+      reviewStatus = "uncertain";
+      const uncertain = await operations.startSummaryMedia("demo-story", id, "artwork", { scenes: ["scene-002"] });
+      await vi.waitFor(() => expect(operations.jobs.get(uncertain.id)?.status).toBe("completed"));
+      expect(operations.jobs.get(uncertain.id)?.result).toMatchObject({
+        artworkReview: [{ sceneId: "scene-002", outcome: "review_required", versionId: "v1" }],
+      });
+      expect(images.generate).toHaveBeenCalledTimes(5);
+      expect(reviewer.generateStructured).toHaveBeenCalledTimes(6);
+      expect(reviewer.generateStructured.mock.calls[5]?.[0].schemaName).toBe("artwork_focused_recheck");
+      expect(reviewer.generateStructured.mock.calls[5]?.[0].images[0].data).toEqual(PNG);
+      resolveOnRecheck = true;
+      const resolved = await operations.startSummaryMedia("demo-story", id, "artwork", { scenes: ["scene-002"], force: true });
+      await vi.waitFor(() => expect(operations.jobs.get(resolved.id)?.status).toBe("completed"));
+      expect(operations.jobs.get(resolved.id)?.result).toMatchObject({
+        artworkReview: [{ sceneId: "scene-002", outcome: "passed", score: 100, versionId: "v2" }],
+      });
+      expect((await visuals.get("demo-story", id)).scenePlan!.scenes[1]!.artwork.approvedVersionId).toBe("v2");
+      expect(images.generate).toHaveBeenCalledTimes(6);
+      expect(reviewer.generateStructured).toHaveBeenCalledTimes(8);
+    } finally { await operations.close(); }
+  });
   it("recovers from an interrupted image operation without repeating completed provider calls", async () => {
     await media.audio("demo-story", id); await visuals.scenes("demo-story", id, { sceneCount: 2 }); let pause = false;
     await visuals.artwork("demo-story", id, {}, (event) => { if (event.type.endsWith("completed")) pause = true; }, () => pause);
@@ -684,6 +763,21 @@ describe("summary visual production", () => {
     expect(applied.scenePlan!.scenes[0]!.videoTreatment).toEqual({ motion: "pan_right" });
     expect((await visuals.sceneArtworkGrounding("demo-story", id))[0]!.status).toBe("stale");
   });
+  it("keeps recap prop conflicts in preflight until the single-scene edit resolves them", async () => {
+    const recap = await produce();
+    const scene = recap.scenePlan!.scenes[0]!;
+    const changes = { characters: [{
+      name: scene.characters[0]!, op: "update", set: { visibleEquipment: ["staff"], concealedItems: ["staff"] },
+    }] };
+    await visuals.updateScene("demo-story", id, scene.id, sceneEdit(scene, { visualChanges: changes }));
+    const options = { scenes: [scene.id], dryRun: true, force: true };
+    expect(await visuals.artwork("demo-story", id, options)).toMatchObject({
+      preflight: { ready: false, sceneIssues: [{ sceneId: scene.id, summaryId: id, kind: "prop_visibility" }] },
+    });
+    changes.characters[0]!.set.concealedItems = [];
+    await visuals.updateScene("demo-story", id, scene.id, sceneEdit(scene, { visualChanges: changes }));
+    expect(await visuals.artwork("demo-story", id, options)).toMatchObject({ preflight: { ready: true, sceneIssues: [] } });
+  });
   it("does not roll back a committed summary video when completion reporting fails",async()=>{
     await produce();
     render.mockImplementationOnce(async(input:any,output:string,settings:any)=>{await atomicWrite(output,"new-summary-video");return {durationSeconds:input.audioDurationSeconds,width:settings.width,height:settings.height,videoCodec:"h264",audioCodec:"aac",container:"mp4"};});
@@ -793,7 +887,7 @@ describe("summary visual production", () => {
     // An intact stale recording can still provide precise local word timing.
     expect(result.scenePlan?.timingMethod).toBe("aligned");
     // Only the scene planner ran: no narration regeneration, no TTS regeneration, upstream stays stale.
-    expect(vi.mocked(llm.generateStructured).mock.calls.length).toBe(structured + 1); expect(llm.calls.length).toBe(llmCalls);
+    expect(vi.mocked(llm.generateStructured).mock.calls.length).toBe(structured + 2); expect(llm.calls.length).toBe(llmCalls);
     expect(tts.calls).toBe(ttsCalls);
     const after = await media.get("demo-story", id); expect(after).toMatchObject({ narration: { status: "stale" }, audio: { status: "stale" } });
     // Regenerating narration later still correctly invalidates the scenes built from the stale text.

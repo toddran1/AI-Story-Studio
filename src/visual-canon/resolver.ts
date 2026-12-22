@@ -1,5 +1,5 @@
 import { hasRoleCast, safeSceneEntityIds, scopeRoleFrameState } from "../scenes/role-cast.js";
-import { isSharedCharacterTitle } from "../story-bible/entity-identity.js";
+import { isGenericCharacterLabel, isSharedCharacterTitle } from "../story-bible/entity-identity.js";
 import { resolveLastingVisualChanges } from "../story-bible/visual-evidence-resolution.js";
 import { referenceContext } from "./reference-selection.js";
 import { sequencePrompt } from "../scenes/sequence.js";
@@ -12,7 +12,7 @@ import { Story } from "../domain/story.js";
 import { ArtDirectionPreset } from "../domain/art-direction.js";
 import { isSceneAppearanceLook, VisualAppearanceEra, VisualEntityProfile, VisualReferenceImage } from "../domain/visual-profile.js";
 import { Scene, SceneDirection, SceneOverrides, SceneCreatureGroup, sceneDirectionSchema, sceneOverridesSchema } from "../scenes/types.js";
-import { resolveVisualEntities } from "../scenes/identity.js";
+import { resolveSceneVisualEntity, resolveVisualEntities } from "../scenes/identity.js";
 import { fingerprint } from "../utils/hash.js";
 import { artworkCompositionGuidance, resolveArtworkAspectRatio } from "../artwork/composition.js";
 import { resolveEntityVisualEvidence } from "../story-bible/visual-evidence.js";
@@ -216,6 +216,46 @@ function sceneCharacterFacts(scene: Scene, frameState?: import("./continuity-sta
     .map(delta => ({ name: delta.name, entityId: delta.entityId, ...delta.set }));
 }
 
+export type SceneFrameConflict = { kind: "duplicate_cast" | "prop_visibility"; message: string };
+
+export function sceneFrameConflicts(
+  scene: Scene, bible: StoryBible, profiles: Record<string, VisualEntityProfile>, chapter?: number,
+  frameState?: import("./continuity-state.js").VisualContinuityState,
+): SceneFrameConflict[] {
+  const conflicts: SceneFrameConflict[] = [];
+  const cast = sceneCast(scene, bible, profiles, chapter);
+  const people = bible.canonicalEntities.filter(entity => entity.type === "character");
+  const equipment = sceneEquipmentEntities(bible, profiles);
+  const key = (name: string) => name.trim().toLowerCase();
+  const castLabels = new Map<string, string>();
+  for (const name of scene.characters) {
+    if (isGenericCharacterLabel(name)) continue;
+    const actor = cast.get(key(name));
+    const entity = people.find(person => person.id === actor?.entityId || person.mergedFromIds?.includes(name))
+      ?? resolveVisualEntities([name], people)[0];
+    if (!entity) continue;
+    const firstLabel = castLabels.get(entity.id);
+    if (firstLabel) {
+      conflicts.push({ kind: "duplicate_cast", message: `“${firstLabel}” and “${name}” repeat ${entity.canonicalName}. Keep one cast entry for this individual.` });
+    } else castLabels.set(entity.id, name);
+  }
+
+  const identifyProp = (name: string) => {
+    const entity = resolveVisualEntities([name], equipment)[0];
+    return { id: entity?.id ?? key(name), name: entity?.canonicalName ?? name };
+  };
+  for (const character of sceneCharacterFacts(scene, frameState)) {
+    if (!character.concealedItems?.length || !character.visibleEquipment?.length) continue;
+    const actor = cast.get(character.entityId ?? "") ?? cast.get(key(character.name));
+    if (!actor) continue;
+    const visible = new Set(character.visibleEquipment.map(name => identifyProp(name).id));
+    for (const prop of character.concealedItems.map(identifyProp)) {
+      if (visible.has(prop.id)) conflicts.push({ kind: "prop_visibility", message: `“${prop.name}” is marked both visible and concealed for ${actor.name}. Set its visibility for this frame.` });
+    }
+  }
+  return conflicts.filter((conflict, index) => conflicts.findIndex(item => item.message === conflict.message) === index);
+}
+
 function visibleSceneEquipment(
   scene: Scene, bible: StoryBible, profiles: Record<string, VisualEntityProfile>, chapter?: number,
   frameState?: import("./continuity-state.js").VisualContinuityState,
@@ -357,6 +397,13 @@ export function fallbackArtworkDescription(description: string): string {
   return clipped.slice(0, Math.max(clipped.lastIndexOf(" "), 0)).trimEnd();
 }
 
+/** Keep readable crowd members visually distinct, including in crowd-only shots. */
+export function crowdIdentityDirection(scene: Scene): string {
+  const text = [scene.summary, scene.visualPrompt, scene.narrationText].join(" ");
+  if (!/\b(?:crowds?|spectators?|bystanders?|onlookers?|audience|passersby|extras|background (?:students|people|figures)|rows? of (?:students|soldiers|people)|jeer(?:s|ed|ing)?)\b/iu.test(text)) return "";
+  return "CROWD IDENTITY: Depict each named character once in this still, unless the scene explicitly calls for a duplicate or reflection. When this frame calls for visible extras, make them visibly different from one another in face shape, hairstyle, build, and posture. Keep off-screen crowds off-screen. Give them noticeably different garments and palettes suited to the setting. If narration or confirmed canon requires a uniform, keep only its required shared elements and vary permitted details such as fit and layers. Avoid repeating or mirroring face, hair, and outfit combinations. Keep named-character references on their assigned subjects only. Keep the crowd secondary when the shot has a separate focal action.";
+}
+
 export function resolveVisualCanonPrompt(options: {
   scene: Scene;
   story: Story;
@@ -367,6 +414,7 @@ export function resolveVisualCanonPrompt(options: {
   frameState?: import("./continuity-state.js").VisualContinuityState;
   chapter?: number;
   allowUnprofiledEntityIds?: readonly string[];
+  onCreatureFormIssue?: (issue: string) => void;
 }): ResolvedSceneVisualPrompt {
   const { scene, story, bible, artDirection, visualProfiles } = options;
   const ambiguousTitle = hasRoleCast(scene);
@@ -419,15 +467,23 @@ export function resolveVisualCanonPrompt(options: {
     const groupLabel = group ? `${group.count ?? ((savedProfile?.creatureIdentity ?? entity.visualIdentityKind) === "individual" ? 1 : "Unspecified number of")} ${group.label} [group ${group.id}; state ${group.state}]` : entity.canonicalName;
     const forms = savedProfile?.creatureForms?.filter(form => form.status === "approved" && form.state === group?.state) ?? [];
     const selectedForm = group && !individualEra ? group.formId ? forms.find(form => form.id === group.formId) : forms.length === 1 ? forms[0] : undefined : undefined;
-    if (enforceForms && group && !individualEra && !group.formId && forms.length > 1) throw new Error(`Creature group '${group.label}' has several approved ${group.state} forms. Select a form ID before generating artwork.`);
-    if (enforceForms && group?.formId && !selectedForm) throw new Error(`Creature group '${group.label}' requires an approved ${group.state} form matching '${group.formId}'. Review the creature forms before generating artwork.`);
+    const formIssue = !enforceForms || !group ? undefined
+      : !individualEra && !group.formId && forms.length > 1
+        ? `Creature group '${group.label}' has several approved ${group.state} forms. Select a form ID before generating artwork.`
+        : group.formId && !selectedForm
+          ? `Creature group '${group.label}' requires an approved ${group.state} form matching '${group.formId}'. Review the creature forms before generating artwork.`
+          : undefined;
+    if (formIssue) {
+      if (!options.onCreatureFormIssue) throw new Error(formIssue);
+      options.onCreatureFormIssue(formIssue);
+    }
     const eraOverride = overrides.appearanceEraOverrides?.[entityId] ?? overrides.appearanceEraOverrides?.[entity.canonicalName];
     const effectiveChapter = overrides.appearanceChapter ?? options.chapter;
     const look = savedProfile && sceneAppearanceLook(scene, savedProfile, effectiveChapter);
     const pinnedEra = savedProfile?.appearanceEras?.find((era) => era.id === (eraOverride ?? look?.id)
       && era.status === "approved" && hasWornLookItems(era, entityId, worn));
     const appearanceEra = individualEra ?? (group || (savedProfile?.creatureIdentity ?? entity.visualIdentityKind) === "template" ? undefined : pinnedEra ?? (savedProfile && effectiveChapter ? resolveApprovedAppearanceEra(savedProfile, effectiveChapter) : undefined));
-    const profile = savedProfile ? selectedForm ? effectiveVisualProfile(savedProfile, { ...selectedForm, startChapter: 1 }) : group && !individualEra && group.state !== "living" ? undefined : effectiveVisualProfile(savedProfile, appearanceEra) : undefined;
+    const profile = savedProfile && !formIssue ? selectedForm ? effectiveVisualProfile(savedProfile, { ...selectedForm, startChapter: 1 }) : group && !individualEra && group.state !== "living" ? undefined : effectiveVisualProfile(savedProfile, appearanceEra) : undefined;
     const lasting = group || eraOverride || !effectiveChapter ? [] : resolveLastingVisualChanges(entity, effectiveChapter).filter(item => {
       const provenance = profile?.fieldProvenance?.[item.field];
       return !provenance?.locked && provenance?.source !== "manual_override" && provenance?.source !== "user_edit" &&
@@ -662,8 +718,15 @@ export function resolveVisualCanonPrompt(options: {
   if (scene.sequence) promptParts.push(sequencePrompt(scene));
   if (ambiguousTitle) promptParts.push("Treat any unresolved title as an unnamed participant. Apply only appearance details established in this scene.");
   promptParts.push(`NAMED ON-SCREEN CAST: ${scene.characters.length ? scene.characters.map(name => bible.canonicalEntities.find(entity => entity.id === name)?.canonicalName ?? name).join(", ") : "No named characters established"}. Do not add other named people solely because they appear in inherited continuity or reference images. Depict additional crowds or creature groups only when the scene establishes them.`);
+  const visibleIdentityIds = new Set(characters.map(entity => entity.entityId));
+  const castNameBindings = scene.characters.flatMap(label => {
+    const match = resolveSceneVisualEntity(label, bible.canonicalEntities);
+    if (!match.entityId || !visibleIdentityIds.has(match.entityId) || !match.canonicalName || label === match.canonicalName || label === match.entityId) return [];
+    return [`“${label}” refers to ${match.canonicalName}. Use one character design for this person.`];
+  });
+  if (castNameBindings.length) promptParts.push(`CAST NAME BINDINGS: ${[...new Set(castNameBindings)].join(" ")}`);
   promptParts.push(`SCENE BEAT: ${scene.visualPrompt}`);
-  if (scene.narrationText?.trim()) promptParts.push(`EXACT NARRATED FRAME CONTEXT (authoritative for clothing, visibility and skill activation): ${scene.narrationText.slice(0, 8000)}`);
+  if (scene.narrationText?.trim()) promptParts.push(`SUPPORTING NARRATION (use only details visible at the selected instant): ${scene.narrationText.slice(0, 8000)}`);
   if (scene.summary) {
     promptParts.push(`NARRATIVE CONTEXT: ${scene.summary}`);
   }
@@ -704,6 +767,10 @@ export function resolveVisualCanonPrompt(options: {
 
   // Layer 6: Aspect-ratio-aware composition guidance & guard instructions
   const aspectRatio = resolveArtworkAspectRatio(story, direction.useStoryArtDirection === false ? undefined : artDirection);
+  const crowdDirection = crowdIdentityDirection(scene);
+  if (crowdDirection) promptParts.push(crowdDirection);
+  promptParts.push("FRAME FOR THIS SHOT: Match the stated crop and subject depth. Show the specified body orientation, head turn and gaze independently. Screen-left and screen-right are from the viewer’s perspective. For a rear view, keep the face out of view unless the shot calls for a visible head turn. Preserve exposed identifying marks in their established position, color and count. Keep each named subject’s distinctive marks on that subject only. Use the current staging and camera view with any reference image.");
+  promptParts.push("VISIBLE STATE: Render the specified outfit with only the clothing details and equipment established for this frame. Render a plain outfit as uninterrupted garment surfaces with its established seams and trim. Keep gloves, watches, tactical straps, harnesses, holsters, armor and weapons out unless the current frame establishes them. Keep explicitly visible props and effects inside the crop. Use location and previous-frame references for stable geography and design. Follow the current shot for sky, lighting and effect phase; show current lighting on visible surfaces when the sky is out of frame. Keep removed or concealed objects and effects outside the image.");
   promptParts.push(artworkCompositionGuidance(aspectRatio));
   promptParts.push("Create one polished still illustration. No text, captions, speech bubbles, logos, or watermarks.");
 

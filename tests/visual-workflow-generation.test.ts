@@ -48,6 +48,47 @@ async function finish(operations: StudioOperations, jobId: string) {
 }
 
 describe("visual workflow generation", () => {
+  it("reviews the grounded chapter prompt without an image call and protects the proposal from context changes", async () => {
+    const f = await fixture();
+    try {
+      const narration = "Two zombie goblins rose beside the wall.";
+      await atomicWrite(f.paths.narration, narration);
+      f.manifest.scenes[0]!.narrationText = narration;
+      await atomicWriteJson(f.paths.scenesManifest, f.manifest);
+      const images = new Images();
+      const findings = [{ issue: "The existing prompt has no focal action.", recommendation: "Show the goblins rising together with the wall behind them." }];
+      const revised = "Two zombie goblins rising together in the foreground, a stone wall behind them.";
+      let input: Record<string, unknown> = {};
+      const llm: LLMProvider = {
+        name: "openai", validateConfiguration: async () => {},
+        generateText: async () => { throw new Error("Expected structured review"); },
+        generateStructured: async request => {
+          expect(request.schemaName).toBe("scene_image_prompt_review");
+          input = JSON.parse(request.input);
+          return { value: request.schema.parse({ findings, visualPrompt: revised }) };
+        },
+      };
+      const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, {
+        image: images, scenePlanner: llm,
+      });
+      const request = [f.story.slug, 1, f.scene.id] as const;
+      const stored = await readFile(f.paths.scenesManifest, "utf8");
+      const proposal = await operations.previewChapterSceneRegeneration(...request, "review_image_prompt");
+      expect(proposal).toMatchObject({ findings, proposed: { visualPrompt: revised } });
+      expect(input).toMatchObject({ narration, scene: { visualPrompt: f.scene.visualPrompt }, artworkBrief: expect.stringContaining(f.scene.visualPrompt) });
+      expect(input.sceneIssues).toEqual(expect.arrayContaining([expect.stringContaining("requires an approved zombie form")]));
+      expect(await readFile(f.paths.scenesManifest, "utf8")).toBe(stored);
+      expect(images.requests).toHaveLength(0);
+
+      await operations.updateSceneContinuity(...request, { note: "The left wall remains in shadow." });
+      await expect(operations.applyChapterSceneRegeneration(...request, proposal)).rejects.toThrow("changed since the proposal");
+      const fresh = await operations.previewChapterSceneRegeneration(...request, "review_image_prompt");
+      const applied = await operations.applyChapterSceneRegeneration(...request, fresh);
+      expect(applied.scenes[0]).toMatchObject({ visualPrompt: revised, narrationText: narration, creatureGroups: f.scene.creatureGroups, startSeconds: f.scene.startSeconds, endSeconds: f.scene.endSeconds });
+      expect(applied.scenes[0]!.artwork.versions).toEqual(f.scene.artwork.versions);
+      expect(images.requests).toHaveLength(0);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
   it("conditions a skeleton sheet on an approved identity image without inheriting living anatomy", async () => {
     const f = await fixture(); try {
       const images = new Images(); const generated = await generateStyleSheet(f.root, f.story.slug, id, images, f.story, { creatureFormId: "skeleton" });
@@ -122,7 +163,7 @@ describe("visual workflow generation", () => {
   it("runs an advisory image check, reuses it, flags changed artwork and never changes approval", async () => {
     const f = await fixture(); try {
       f.profile.creatureForms![0]!.status = "approved"; await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
-      const response = visualCheckResponseSchema.parse({ summary: "Count needs review", identity: { status: "match", observation: "Goblin shapes" }, creatureForm: { status: "match", observation: "Rotting flesh" }, count: { status: "mismatch", observation: "Only one goblin is visible" }, signatureFeatures: { status: "uncertain", observation: "Too small to see" }, composition: { status: "match", observation: "Clear scene" } });
+      const response = visualCheckResponseSchema.parse({ summary: "Count needs review", crowdDiversity: { status: "not_applicable", observation: "No extras" }, identity: { status: "match", observation: "Goblin shapes" }, creatureForm: { status: "match", observation: "Rotting flesh" }, count: { status: "mismatch", observation: "Only one goblin is visible" }, signatureFeatures: { status: "uncertain", observation: "Too small to see" }, composition: { status: "match", observation: "Clear scene" } });
       const requests: any[] = [];
       const llm: LLMProvider = { name: "openai", supportsImageInputs: true, async validateConfiguration() {}, async generateText() { throw new Error("Not used"); }, async generateStructured(request) { requests.push(request); return { value: request.schema.parse(response) }; } };
       const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, { llm: new LLMRouter(new Map([["openai", llm]])) });
@@ -190,12 +231,52 @@ describe("visual workflow generation", () => {
       expect((await finish(operations, job.id)).status).toBe("completed");
       expect(images.requests[0]?.referenceImages?.[0]?.data).toEqual(PNG);
       expect(images.requests[0]?.prompt).toContain("TARGETED REPAIR");
+      expect(images.requests[0]?.prompt).toContain("Reference image 1 is the source frame to edit.");
       expect(images.requests[0]?.prompt).toContain("Remove the sword");
       const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8")));
       expect(manifest.scenes[0]?.artwork.approvedVersionId).toBe("v1");
       expect(manifest.scenes[0]?.artwork.versions).toHaveLength(2);
       expect(manifest.scenes[0]?.artwork.versions[1]?.provenance?.repair).toMatchObject(input.repair);
       expect(await readFile(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1))).toEqual(PNG);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+  it.each([
+    { category: "identity", observation: "A duplicate of the foreground character appears in the background." },
+    { category: "crowdDiversity", observation: "The extras on both sides have matching hair and jackets." },
+  ])("repairs a confirmed $category mismatch, rechecks the new version, and stops on a pass", async ({ category, observation }) => {
+    const f = await fixture();
+    try {
+      f.profile.creatureForms![0]!.status = "approved";
+      await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
+      const images = new Images();
+      let checks = 0;
+      const llm: LLMProvider = {
+        name: "openai", supportsImageInputs: true,
+        async validateConfiguration() {},
+        async generateText() { throw new Error("Not used"); },
+        async generateStructured(request) {
+          checks++;
+          const findings = Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [
+            category, { status: "match", observation: "Matches visible evidence." },
+          ]));
+          if (checks === 1) findings[category] = { status: "mismatch", observation };
+          return { value: request.schema.parse({ summary: "Crowd identity review", ...findings }) };
+        },
+      };
+      const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, { image: images, llm: new LLMRouter(new Map([["openai", llm]])) });
+      const target = { chapter: 1, sceneId: f.scene.id, versionId: "v1" };
+      const { sourceFingerprint } = await operations.getArtworkVisualCheck(f.story.slug, target);
+      const job = await operations.startArtworkReviewAndRepair(f.story.slug, { target, sourceFingerprint, passingScore: 90, maxRepairs: 2 });
+      const finished = await finish(operations, job.id);
+      expect(finished.status, finished.error).toBe("completed");
+      expect(finished.result).toMatchObject({ outcome: "passed", versionId: "v2", repairs: 1, imageRequests: 1, attempts: [{ versionId: "v1", score: 91 }, { versionId: "v2", score: 100 }] });
+      expect(checks).toBe(2);
+      expect(images.requests).toHaveLength(1);
+      expect(images.requests[0]?.prompt).toContain(observation);
+      expect(images.requests[0]?.prompt).toContain("preserving the focal cast, crowd presence");
+      const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8")));
+      expect(manifest.scenes[0]?.artwork.approvedVersionId).toBe("v1");
+      expect(manifest.scenes[0]?.artwork.versions[1]?.review).toBe("unreviewed");
     } finally { await rm(f.root, { recursive: true, force: true }); }
   });
   it("automatically checks protected artwork, reuses the check, and never regenerates the approved frame", async () => {

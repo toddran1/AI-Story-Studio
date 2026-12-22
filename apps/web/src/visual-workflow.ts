@@ -24,7 +24,16 @@ export const startReferenceSheets = (slug: string, selection: ReferenceSelection
 export const planVisualRegeneration = (slug: string, entityId: string, selection: SceneSelection[], includeProtected: boolean) => post<RegenerationPlan>(`/stories/${encodeURIComponent(slug)}/visual-workflow/regeneration/plan`, { entityId, selection, includeProtected });
 export const startVisualRegeneration = (slug: string, entityId: string, selection: SceneSelection[], includeProtected: boolean, plan: RegenerationPlan) => post<import("./api.js").Job>(`/stories/${encodeURIComponent(slug)}/visual-workflow/regeneration/start`, { entityId, selection, includeProtected, planFingerprint: plan.fingerprint });
 export type VisualCheckFinding = { status: "match" | "mismatch" | "uncertain" | "not_applicable"; observation: string };
-export type VisualCheck = { wardrobe: VisualCheckFinding; eyesAndAbilities: VisualCheckFinding; equipment: VisualCheckFinding; injuries: VisualCheckFinding; setting: VisualCheckFinding; spatialContinuity: VisualCheckFinding; summary: string; identity: VisualCheckFinding; creatureForm: VisualCheckFinding; count: VisualCheckFinding; signatureFeatures: VisualCheckFinding; composition: VisualCheckFinding; checkedAt: string; imageFingerprint: string; targetFingerprint: string; promptVersion: string; provider: string; model: string };
+export type VisualCheck = { wardrobe: VisualCheckFinding; eyesAndAbilities: VisualCheckFinding; equipment: VisualCheckFinding; injuries: VisualCheckFinding; setting: VisualCheckFinding; spatialContinuity: VisualCheckFinding; summary: string; identity: VisualCheckFinding; crowdDiversity?: VisualCheckFinding; creatureForm: VisualCheckFinding; count: VisualCheckFinding; signatureFeatures: VisualCheckFinding; composition: VisualCheckFinding; checkedAt: string; imageFingerprint: string; targetFingerprint: string; promptVersion: string; provider: string; model: string };
 export type VisualCheckTarget = SceneSelection & { versionId?: string };
-export const inspectVisualCheck = (slug: string, target: VisualCheckTarget) => post<{ check: VisualCheck | null; stale: boolean; provider: string; model: string }>(`/stories/${encodeURIComponent(slug)}/visual-workflow/check/inspect`, target);
+export const inspectVisualCheck = (slug: string, target: VisualCheckTarget) => post<{ sourceFingerprint: string; check: VisualCheck | null; stale: boolean; provider: string; model: string }>(`/stories/${encodeURIComponent(slug)}/visual-workflow/check/inspect`, target);
+export type ArtworkRepairReview = {
+  outcome: "passed" | "review_required" | "limit_reached" | "paused";
+  passingScore: number;
+  repairs: number;
+  versionId: string;
+  attempts: Array<{ versionId: string; versionNumber: number; score: number; check: VisualCheck }>;
+};
+export const startArtworkReviewAndRepair = (slug: string, target: VisualCheckTarget, sourceFingerprint: string, passingScore: number, maxRepairs: number) =>
+  post<import("./api.js").Job>(`/stories/${encodeURIComponent(slug)}/visual-workflow/check/repair`, { target, sourceFingerprint, passingScore, maxRepairs });
 export const startVisualCheck = (slug: string, target: VisualCheckTarget, force = false) => post<import("./api.js").Job>(`/stories/${encodeURIComponent(slug)}/visual-workflow/check/start`, { target, force });

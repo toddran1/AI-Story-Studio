@@ -214,11 +214,11 @@ describe("Gemini image adapter", () => {
     quality: "medium", size: "1536x1024", outputFormat: "png",
     referenceImages: [{ data: PNG_ALT, mimeType: "image/png", role: "face_portrait" }],
   };
-  it("maps the normalized intent onto generateContent with image parts", async () => {
+  it.each(["gemini-3.1-flash-image", "gemini-nano-banana-3"])("maps the normalized intent onto generateContent with image parts for %s", async (model) => {
     const captured: any = {};
     const provider = new GeminiImageProvider("key", 1000, geminiClient(captured, okResponse) as any);
-    const result = await provider.generate(request);
-    expect(captured.request.model).toBe("gemini-3.1-flash-image");
+    const result = await provider.generate({ ...request, model });
+    expect(captured.request.model).toBe(model);
     expect(captured.request.config.responseModalities).toEqual(["IMAGE"]);
     expect(captured.request.config.imageConfig).toEqual({ aspectRatio: "16:9", imageSize: "2K" });
     const parts = captured.request.contents[0].parts;
@@ -266,6 +266,29 @@ describe("Gemini image adapter", () => {
     await expect(new GeminiImageProvider("key", 1000, geminiClient({}, empty) as any).generate(request)).rejects.toThrow(/no image data|empty image/);
     const blocked = { promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "blocked" } };
     await expect(new GeminiImageProvider("key", 1000, geminiClient({}, blocked) as any).generate(request)).rejects.toThrow(/blocked/i);
+  });
+  it("skips thought images and converts the final JPEG to PNG", async () => {
+    const jpeg = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAxAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAHAQEBAAAAAAAAAAAAAAAAAAAFBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AI4Av4p//9k=";
+    const thought = { ...okResponse.candidates[0]!.content.parts[0]!, thought: true };
+    const response = { candidates: [{ finishReason: "STOP", content: { parts: [
+      thought, { inlineData: { mimeType: "image/jpeg", data: jpeg } },
+    ] } }] };
+    const provider = new GeminiImageProvider("key", 1000, geminiClient({}, response) as any);
+    const image = await provider.generate({ ...request, model: "gemini-nano-banana-3" });
+    expect(image.mimeType).toBe("image/png");
+    expect(image.data.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    expect(image.data.readUInt32BE(16)).toBe(16);
+    expect(image.data.readUInt32BE(20)).toBe(16);
+  });
+  it("classifies a transport failure as retryable and a missing model as permanent", async () => {
+    const failures = [
+      { error: new Error("fetch failed", { cause: { code: "ENOTFOUND" } }), category: "network_error", retryable: true },
+      { error: Object.assign(new Error("Not found"), { status: 404 }), category: "model_unavailable", retryable: false },
+    ];
+    for (const { error, category, retryable } of failures) {
+      const failing = { models: { generateContent: async () => { throw error; } } };
+      await expect(new GeminiImageProvider("key", 1000, failing as any).generate(request)).rejects.toMatchObject({ category, retryable });
+    }
   });
   it("classifies rate-limit errors", async () => {
     const failing = { models: { generateContent: async () => { throw Object.assign(new Error("Resource exhausted"), { status: 429 }); } } };

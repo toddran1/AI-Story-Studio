@@ -36,15 +36,26 @@ const GEMINI_FULL_TIERS: Record<"16:9" | "1:1" | "9:16", ImageNativeTier[]> = {
   ],
 };
 
+const NANO_BANANA_3 = "gemini-nano-banana-3";
+const NANO_BANANA_3_TIERS: typeof GEMINI_FULL_TIERS = {
+  "16:9": [
+    { label: "1K", width: 1344, height: 756 },
+    { label: "2K", width: 2720, height: 1530 },
+    { label: "4K", width: 5440, height: 3060 },
+  ],
+  "1:1": GEMINI_FULL_TIERS["1:1"],
+  "9:16": [
+    { label: "1K", width: 756, height: 1344 },
+    { label: "2K", width: 1530, height: 2720 },
+    { label: "4K", width: 3060, height: 5440 },
+  ],
+};
+
 const GEMINI_1K_TIERS: Record<"16:9" | "1:1" | "9:16", ImageNativeTier[]> = {
   "16:9": [{ label: "1K", width: 1376, height: 768 }],
   "1:1": [{ label: "1K", width: 1024, height: 1024 }],
   "9:16": [{ label: "1K", width: 768, height: 1376 }],
 };
-
-export function geminiSupportedImageSizes(model: string): string[] {
-  return model === "gemini-2.5-flash-image" ? ["1K"] : ["1K", "2K", "4K"];
-}
 
 export const IMAGE_PROVIDER_CATALOG: Record<ImageProviderName, ImageProviderCatalogEntry> = {
   openai: {
@@ -59,10 +70,14 @@ export const IMAGE_PROVIDER_CATALOG: Record<ImageProviderName, ImageProviderCata
   },
   gemini: {
     defaultModel: "gemini-3.1-flash-image",
-    models: ["gemini-3.1-flash-image", "gemini-2.5-flash-image"],
-    supportsReferenceImages: (model) => /^gemini-.*-image/.test(model),
+    models: ["gemini-3.1-flash-image", NANO_BANANA_3, "gemini-2.5-flash-image"],
+    supportsReferenceImages: (model) => model === NANO_BANANA_3 || /^gemini-.*-image/.test(model),
     // Quality intent selects the tier: low -> 1K, medium -> 2K, high -> 4K (or 1K only on 1K-native models).
-    nativeTiers: (model: string) => (model === "gemini-2.5-flash-image" ? GEMINI_1K_TIERS : GEMINI_FULL_TIERS),
+    nativeTiers: (model) => {
+      if (model === NANO_BANANA_3) return NANO_BANANA_3_TIERS;
+      if (model === "gemini-2.5-flash-image") return GEMINI_1K_TIERS;
+      return GEMINI_FULL_TIERS;
+    },
   },
 };
 

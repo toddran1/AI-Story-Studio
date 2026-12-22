@@ -62,6 +62,42 @@ describe("Artwork Visual Profile Preflight", () => {
     expect(drafted.entities.find((entity) => entity.entityId === characterId)).toMatchObject({ state: "draft_profile" });
   });
 
+  it("blocks repeated named cast and conflicting prop aliases without treating ownership as visibility", async () => {
+    const { root, story, paths } = await fixture();
+    const telescopeId = "ent_333333333333333333333333";
+    const bible = await loadStoryBibleWithCanonicalOverlay(root, story.slug);
+    bible.canonicalEntities.find(entity => entity.id === characterId)!.aliases.push("Mara Vale");
+    bible.canonicalEntities.push(canonicalEntitySchema.parse({
+      id: telescopeId, type: "item", canonicalName: "Pocket Telescope", aliases: ["Spyglass"],
+      firstAppearance: 1, lastKnownAppearance: 1,
+    }));
+    await atomicWriteJson(paths.bible, bible);
+    const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8")));
+    manifest.scenes[0]!.characters = ["Mara", "Mara Vale", "Student", "Student"];
+    manifest.scenes[0]!.visualChanges = { characters: [{
+      name: "Mara", op: "update",
+      set: { visibleEquipment: [telescopeId], concealedItems: ["Spyglass"] },
+    }] };
+    manifest.scenes[1]!.visualChanges = { characters: [{
+      name: "Mara", op: "update", set: { carriedItems: ["Spyglass"], concealedItems: ["Spyglass"] },
+    }] };
+    await atomicWriteJson(paths.scenesManifest, manifest);
+    const request = { root, slug: story.slug, chapters: [1], allowUnprofiledEntityIds: [characterId, locationId, telescopeId] };
+    const report = await inspectArtworkVisualPreflight(request);
+    expect(report).toMatchObject({ ready: false, requiresDecision: [], sceneIssues: [
+      { sceneId: "scene-001", chapter: 1, kind: "duplicate_cast", message: expect.stringContaining("Mara Vale") },
+      { sceneId: "scene-001", chapter: 1, kind: "prop_visibility", message: expect.stringContaining("Pocket Telescope") },
+    ] });
+    expect(await inspectArtworkVisualPreflight({ ...request, sceneId: "scene-002" })).toMatchObject({ ready: true, sceneIssues: [] });
+
+    await atomicWriteJson(paths.chapterMeta, { chapter: 1, sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage, counts: { originalCharacters: 1, englishWords: 1, narrationWords: 1 }, createdAt: now, updatedAt: now, stages: { ingestion: { status: "complete", fingerprint: "a", outputFingerprint: "a" }, translation: { status: "complete", fingerprint: "b", outputFingerprint: "b" }, narration: { status: "complete", fingerprint: "c", outputFingerprint: "c" }, qa: { status: "complete", fingerprint: "d", outputFingerprint: "d" }, storyBible: { status: "complete", fingerprint: "e", outputFingerprint: "e" }, tts: { status: "pending" } } });
+    let calls = 0;
+    const provider = { name: story.artwork.provider, version: "test", validateConfiguration: async () => { calls++; }, generate: async () => { calls++; return { data: PNG, mimeType: "image/png" as const }; } };
+    await expect(generateStoredArtwork({ root, story, chapter: 1, provider, allowUnprofiledEntityIds: request.allowUnprofiledEntityIds }))
+      .rejects.toThrow(/scene-001.*Mara Vale.*Pocket Telescope/);
+    expect(calls).toBe(0);
+  });
+
   it("uses approved profiles first, permits one-time fallback without persistence, and respects persistent skip", async () => {
     const { root, story } = await fixture();
     await updateVisualProfile(root, story.slug, characterId, { visualType: "character", status: "approved", appearance: "A sharp-eyed astronomer." });

@@ -109,7 +109,7 @@ describe("image continuity desk", () => {
   it("does not allow a text-only model to masquerade as an image-conditioned repair", async () => {
     const story=testStory(); story.artwork.model="gpt-image-1";
     const provider={name:"openai",version:"fake",capabilities:{supportsReferenceImages:true,maxReferenceImages:4,aspectRatios:["16:9" as const],models:[story.artwork.model],defaultModel:story.artwork.model},async validateConfiguration(){},async generate(){throw new Error("Must not run");}};
-    await expect(prepareArtworkRepair(story,provider,"/not-read.png",{sourceVersionId:"v1",instruction:"Remove sword"},[],"Frame")).rejects.toThrow("cannot consume");
+    await expect(prepareArtworkRepair(story,provider,"/not-read.png",{sourceVersionId:"v1",instruction:"Remove sword"},[],() => "Frame")).rejects.toThrow("cannot consume");
   });
   it("recomputes downstream handoffs after an earlier manifest changes and uses a newer unpersisted chapter", async () => {
     const root=await mkdtemp(join(tmpdir(),"image-handoff-freshness-"));

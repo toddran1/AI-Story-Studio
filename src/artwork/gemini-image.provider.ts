@@ -1,9 +1,12 @@
 import { GoogleGenAI, HarmBlockThreshold, HarmCategory } from "@google/genai";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCommand } from "../audio/ffmpeg.js";
 import { ConfigurationError, ArtworkError, ProviderError } from "../pipeline/errors.js";
-import { ImageGenerationRequest, ImageGenerationResult, ImageProvider, ImageProviderCapabilities, ImageQualityIntent } from "./provider.js";
-import { geminiSupportedImageSizes, IMAGE_PROVIDER_CATALOG, MAX_REFERENCE_IMAGES } from "./providers.js";
-
-const IMAGE_SIZE_BY_QUALITY: Record<ImageQualityIntent, string> = { low: "1K", medium: "2K", high: "4K" };
+import { ImageGenerationRequest, ImageGenerationResult, ImageProvider, ImageProviderCapabilities } from "./provider.js";
+import { IMAGE_PROVIDER_CATALOG, imageNativeTiers, MAX_REFERENCE_IMAGES } from "./providers.js";
+import { estimateNativeDimensions, imageDimensions, qualityTierIndex } from "./resolution.js";
 
 const SAFETY_SETTINGS = [
   HarmCategory.HARM_CATEGORY_HARASSMENT,
@@ -33,9 +36,8 @@ export class GeminiImageProvider implements ImageProvider {
     for (const reference of (request.referenceImages ?? []).slice(0, this.capabilities.maxReferenceImages)) {
       parts.push({ inlineData: { mimeType: reference.mimeType, data: reference.data.toString("base64") } });
     }
-    const desiredSize = IMAGE_SIZE_BY_QUALITY[request.quality];
-    const legalSizes = geminiSupportedImageSizes(request.model);
-    const imageSize = legalSizes.includes(desiredSize) ? desiredSize : legalSizes[legalSizes.length - 1] ?? "1K";
+    const tiers = imageNativeTiers(this.name, request.aspectRatio, request.model);
+    const imageSize = estimateNativeDimensions(tiers, qualityTierIndex(request.quality))?.label ?? "1K";
     try {
       const response = await this.client.models.generateContent({
         model: request.model,
@@ -46,7 +48,7 @@ export class GeminiImageProvider implements ImageProvider {
           safetySettings: SAFETY_SETTINGS,
         },
       });
-      return decodeGeminiImageResponse(response);
+      return await decodeGeminiImageResponse(response);
     } catch (error) {
       if (error instanceof ConfigurationError || error instanceof ArtworkError) throw error;
       throw toGeminiImageProviderError(error, request.model);
@@ -54,12 +56,12 @@ export class GeminiImageProvider implements ImageProvider {
   }
 }
 
-function decodeGeminiImageResponse(response: {
+async function decodeGeminiImageResponse(response: {
   responseId?: string;
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number; candidatesTokensDetails?: Array<{ modality?: unknown; tokenCount?: number }> };
   promptFeedback?: { blockReason?: unknown; blockReasonMessage?: string };
-  candidates?: Array<{ finishReason?: unknown; content?: { parts?: Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }> } }>;
-}): ImageGenerationResult {
+  candidates?: Array<{ finishReason?: unknown; content?: { parts?: Array<{ thought?: boolean; inlineData?: { mimeType?: string; data?: string } }> } }>;
+}): Promise<ImageGenerationResult> {
   const requestId = typeof response.responseId === "string" ? response.responseId : undefined;
   const blocked = response.promptFeedback?.blockReason;
   if (blocked) {
@@ -71,20 +73,41 @@ function decodeGeminiImageResponse(response: {
   if (candidate?.finishReason && !["STOP", "MAX_TOKENS"].includes(String(candidate.finishReason))) {
     throw new ArtworkError(`Gemini image generation finished abnormally (${String(candidate.finishReason)})`);
   }
-  const part = candidate?.content?.parts?.find((item) => item.inlineData?.data);
+  const part = candidate?.content?.parts?.find((item) => !item.thought && item.inlineData?.data);
   const raw = part?.inlineData?.data;
   if (!raw) throw new ArtworkError("Gemini returned no image data");
-  const data = Buffer.from(raw, "base64");
-  if (!data.length) throw new ArtworkError("Gemini returned an empty image");
+  const data = await normalizeGeminiImage(Buffer.from(raw, "base64"));
   const usage = response.usageMetadata;
   const imageDetails = usage?.candidatesTokensDetails?.filter(item => item.modality === "IMAGE");
   return { data, mimeType: "image/png", requestId, ...(usage ? { usage: { inputTokens: usage.promptTokenCount, inputTextTokens: usage.promptTokenCount, inputImageTokens: 0, cachedInputTokens: usage.cachedContentTokenCount, reasoningTokens: usage.thoughtsTokenCount, outputTokens: usage.candidatesTokenCount === undefined ? undefined : usage.candidatesTokenCount + (usage.thoughtsTokenCount ?? 0), outputImageTokens: imageDetails?.length ? imageDetails.reduce((sum, item) => sum + (item.tokenCount ?? 0), 0) : undefined } } : {}) };
+}
+
+async function normalizeGeminiImage(data: Buffer): Promise<Buffer> {
+  if (!imageDimensions(data)) throw new ArtworkError("Gemini returned invalid image data. Studio supports PNG and JPEG responses.");
+  if (data.readUInt16BE(0) !== 0xffd8) return data;
+
+  const directory = await mkdtemp(join(tmpdir(), "story-gemini-image-"));
+  try {
+    const source = join(directory, "source.jpg");
+    const output = join(directory, "image.png");
+    await writeFile(source, data);
+    await runCommand(process.env.FFMPEG_PATH || "ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-i", source, "-frames:v", "1", "-c:v", "png", output,
+    ], 30_000);
+    return await readFile(output);
+  } catch (error) {
+    throw new ArtworkError("Could not convert Gemini’s JPEG response to PNG. Check that FFmpeg is installed and FFMPEG_PATH points to it.", { cause: error });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 function toGeminiImageProviderError(error: unknown, model: string): ProviderError {
   const err = (error ?? {}) as Record<string, unknown>;
   const status = typeof err.status === "number" ? err.status : typeof err.statusCode === "number" ? err.statusCode : undefined;
   const message = typeof err.message === "string" ? err.message : String(error);
+  const cause = err.cause as { code?: string } | undefined;
+  const code = typeof err.code === "string" ? err.code : cause?.code;
   let category = "unknown_provider_error";
   let retryable = false;
   let summary = `Gemini image generation request failed: ${message}`;
@@ -95,6 +118,17 @@ function toGeminiImageProviderError(error: unknown, model: string): ProviderErro
     category = "rate_limited";
     retryable = true;
     summary = `Gemini rate limit or quota exceeded: ${message}`;
+  } else if (status === 404) {
+    category = "model_unavailable";
+    summary = `Gemini could not find or access '${model}'. Check the image model selected in Artwork settings.`;
+  } else if (status === 408 || err.name === "TimeoutError" || err.name === "AbortError" || /^(?:ETIMEDOUT|UND_ERR_.*TIMEOUT)$/.test(code ?? "")) {
+    category = "provider_timeout";
+    retryable = true;
+    summary = "Gemini image generation timed out.";
+  } else if (/^(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|UND_ERR_SOCKET)$/.test(code ?? "")) {
+    category = "network_error";
+    retryable = true;
+    summary = "Could not connect to Gemini for image generation.";
   } else if (/safety|blocked/i.test(message)) {
     category = "content_blocked";
     summary = `Gemini image generation was blocked: ${message}`;
@@ -103,5 +137,5 @@ function toGeminiImageProviderError(error: unknown, model: string): ProviderErro
     retryable = true;
     summary = `Gemini service unavailable (${status}): ${message}`;
   }
-  return new ProviderError(summary, { cause: error, status, category, provider: "gemini", model, retryable });
+  return new ProviderError(summary, { cause: error, status, code, category, provider: "gemini", model, retryable });
 }

@@ -308,8 +308,11 @@ describe("subscription processing", () => {
     let run = await start(await plan(["scenePlanning"]));
     expect(run.request?.schemaName).toBe("chapter_scene_plan");
     run = await respond(run, { scenes: [{ summary: "The star lamp lights up.", startSeconds: 0, endSeconds: 20, characters: [], visualPrompt: "An illuminated star lamp in a room", importance: "standard" }] });
+    expect(run.request?.input).toContain("DRAFT SCENES TO REVIEW");
+    run = await respond(run, { scenes: [{ summary: "The star lamp lights up.", startSeconds: 0, endSeconds: 19, characters: [], visualPrompt: "A single star lamp lights the dark room", importance: "standard" }] });
     expect(run.steps[0]?.status, run.steps[0]?.reason).toBe("complete");
     const saved = sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8")));
+    expect(saved.scenes[0]?.visualPrompt).toBe("A single star lamp lights the dark room");
     expect(saved.planner.provider).toBe("codex");
     expect(saved.durationSeconds).toBe(20);
     expect(fetch).not.toHaveBeenCalled();

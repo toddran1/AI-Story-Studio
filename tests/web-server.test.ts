@@ -1,3 +1,4 @@
+import { VISUAL_CHECK_CATEGORIES } from "../src/artwork/visual-check.js";
 import { withStoryLock } from "../src/storage/story-lock.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -642,7 +643,18 @@ describe("web service layer", () => {
   });
 
   it("runs mastering and audiobook exports through web jobs", async () => {
-    const root = await mkdtemp(join(tmpdir(), "story-web-audio-")); const jobs = new JobManager(); const operations = new StudioOperations(root, env, jobs, { audio: webAudio, audiobook: webBook, video: webVideo, videoExport: webVideoExport, scenePlanner: webScenePlanner, image: webImages });
+    const checks = {
+      name: "openai" as const, supportsImageInputs: true,
+      validateConfiguration: async () => {},
+      generateText: async () => { throw new Error("Expected structured review"); },
+      generateStructured: async <T,>(request: import("../src/llm/types.js").StructuredLLMRequest<T>) => ({
+        value: request.schema.parse({
+          summary: "Artwork matches the scene",
+          ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(key => [key, { status: key === "crowdDiversity" ? "not_applicable" : ["composition", "setting"].includes(key) ? "uncertain" : "match", observation: "Checked." }])),
+        }),
+      }),
+    };
+    const root = await mkdtemp(join(tmpdir(), "story-web-audio-")); const jobs = new JobManager(); const operations = new StudioOperations(root, env, jobs, { audio: webAudio, audiobook: webBook, video: webVideo, videoExport: webVideoExport, scenePlanner: webScenePlanner, image: webImages, llm: new LLMRouter(new Map([["openai", checks], ["gemini", checks], ["kimi", checks]])) });
     const inspection = await operations.inspectSource({ filename: "chapter.txt", file: Buffer.from("A chapter."), chapter: 1 }); const imported = await operations.importInspection("audio-story", inspection.id); const paths = storyPaths(root, imported.story.slug, 1); const manifest = sourceManifestSchema.parse(JSON.parse(await readFile(paths.sourceManifest, "utf8"))); const now = new Date().toISOString(); const complete = { status: "complete" as const, fingerprint: "input", outputFingerprint: "output" };
     await atomicWriteJson(paths.chapterMeta, chapterSchema.parse({ chapter: 1, originalTitle: "Opening", source: { type: manifest.chapters[0]!.ref.sourceType, sourceId: manifest.chapters[0]!.ref.sourceId, fingerprint: manifest.chapters[0]!.contentFingerprint!, metadata: manifest.chapters[0]!.ref.metadata }, sourceLanguage: imported.story.sourceLanguage, outputLanguage: imported.story.outputLanguage, counts: { originalCharacters: 10, englishWords: 2, narrationWords: 2 }, createdAt: now, updatedAt: now,
       stages: { ingestion: complete, translation: complete, narration: complete, qa: complete, storyBible: complete, tts: complete, audioMastering: pending() } })); await atomicWrite(paths.narration, "The chapter opens. The lantern burns brightly."); await atomicWrite(paths.audioRaw, Buffer.from("raw"));
@@ -657,7 +669,7 @@ describe("web service layer", () => {
     expect((await waitForJob(jobs, operations.startAudiobook(imported.story.slug, { from: 1, to: 1, format: "m4b" }).id)).status).toBe("completed");
     expect((await getAudioDashboard(root, imported.story.slug)).exports).toHaveLength(1);
     expect((await waitForJob(jobs, operations.startSubtitles(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); expect((await waitForJob(jobs, operations.startVideo(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); expect((await waitForJob(jobs, operations.startVideoExport(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const videoDashboard = await getVideoDashboard(root, imported.story.slug); expect(videoDashboard.counts).toMatchObject({ subtitles: 1, videos: 1 }); expect(videoDashboard.exports[0]?.downloadUrl).toBe("/api/stories/audio-story/video-exports/1-1.mp4");
-    expect((await waitForJob(jobs, operations.startScenes(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const estimate = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1, dryRun: true }).id); expect(estimate.result).toMatchObject({ dryRun: true, imageCountEstimate: 1 }); expect((await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const scenes = await getScenesDashboard(root, imported.story.slug, 1); expect(scenes.manifest?.scenes[0]).toMatchObject({ summary: "The lantern wakes.", imageUrl: "/api/stories/audio-story/chapters/1/scenes/scene-001.png" });
+    expect((await waitForJob(jobs, operations.startScenes(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const estimate = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1, dryRun: true }).id); expect(estimate.result).toMatchObject({ dryRun: true, imageCountEstimate: 1 }); const artwork = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1 }).id); expect(artwork.result).toMatchObject({ artworkReview: [{ chapter: 1, sceneId: "scene-001", outcome: "passed", score: 81 }] }); const scenes = await getScenesDashboard(root, imported.story.slug, 1); expect(scenes.manifest?.scenes[0]).toMatchObject({ summary: "The lantern wakes.", artwork: { approvedVersionId: "v1", review: "approved" }, imageUrl: "/api/stories/audio-story/chapters/1/scenes/scene-001.png" });
     const staleMetadata = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8")));
     staleMetadata.stages.audioMastering = { status: "pending", staleReason: "Narration settings changed" }; await atomicWriteJson(paths.chapterMeta, staleMetadata); await invalidateChapterStatusDerivedReads(root, imported.story.slug);
     const staleDashboard = await getAudioDashboard(root, imported.story.slug);
@@ -676,7 +688,7 @@ describe("web service layer", () => {
     const inspection = await operations.inspectSource({ filename: "chapter.txt", file: Buffer.from("A chapter."), chapter: 1 }); const imported = await operations.importInspection("image-routing-story", inspection.id);
     const paths = storyPaths(root, imported.story.slug, 1);
     const storyConfig = JSON.parse(await readFile(paths.storyConfig, "utf8"));
-    storyConfig.artwork = { ...storyConfig.artwork, provider: "gemini", model: "gemini-3.1-flash-image" };
+    storyConfig.artwork = { ...storyConfig.artwork, provider: "gemini", model: "gemini-nano-banana-3" };
     await atomicWriteJson(paths.storyConfig, storyConfig);
     const manifest = sourceManifestSchema.parse(JSON.parse(await readFile(paths.sourceManifest, "utf8"))); const now = new Date().toISOString();
     const complete = { status: "complete" as const, fingerprint: "input", outputFingerprint: "output" };
@@ -688,7 +700,9 @@ describe("web service layer", () => {
     expect(artwork.status).toBe("completed");
     expect(geminiCalls.length).toBeGreaterThan(0); expect(openaiCalls).toHaveLength(0);
     const scenes = await getScenesDashboard(root, imported.story.slug, 1);
-    expect(scenes.artworkRouting).toMatchObject({ provider: "gemini", model: "gemini-3.1-flash-image" });
+    expect(scenes.artworkRouting).toMatchObject({ provider: "gemini", model: "gemini-nano-banana-3" });
+    expect(scenes.artworkRouting?.availableProviders.find((provider) => provider.name === "gemini")?.models).toContain("gemini-nano-banana-3");
+    expect(geminiCalls).toEqual(expect.arrayContaining([expect.objectContaining({ model: "gemini-nano-banana-3" })]));
     expect(scenes.artworkRouting?.availableProviders.map((provider) => provider.name).sort()).toEqual(["gemini", "openai"]);
     const entityId = "ent_0123456789abcdef01234567";
     await atomicWriteJson(paths.bible, { ...emptyStoryBible(), canonicalEntities: [canonicalEntitySchema.parse({ id: entityId, type: "character", canonicalName: "Li Chen", aliases: [], description: "Young swordsman.", firstAppearance: 1, lastKnownAppearance: 1 })] });

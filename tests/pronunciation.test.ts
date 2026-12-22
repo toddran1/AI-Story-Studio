@@ -14,6 +14,33 @@ describe("provider-neutral pronunciation foundation", () => {
     expect(resolvePronunciations("The Family Head met Grandpa.", [nong])).toEqual([]);
     expect(resolvePronunciations("Nong Family Head spoke.", [nong])).toEqual([]);
   });
+  it("keeps commander titles audible when a character has an original-language hint", () => {
+    const bai = canonicalEntitySchema.parse({ ...entity, canonicalName: "Bai Le", originalName: "Bai Le",
+      aliases: ["Battalion Commander", "Battalion Commander Bai", "Company Commander"],
+      pronunciation: { mode: "original_language", phoneticHint: "bye luh", source: "manual" } });
+    const text = "The Battalion Commander met the Company Commander. Battalion Commander Bai spoke. Bai Le waved.";
+    const occurrences = resolvePronunciations(text, [bai]);
+    expect(occurrences.map(item => item.surfaceText)).toEqual(["Battalion Commander Bai", "Bai Le"]);
+    expect(adaptPronunciationText(text, occurrences, { phoneticText: true }))
+      .toBe("The Battalion Commander met the Company Commander. Battalion Commander bye spoke. bye luh waved.");
+  });
+  it.each(["automatic", "original_language"] as const)("limits %s hints to written names and their spelling variants", mode => {
+    const lei = canonicalEntitySchema.parse({ ...entity, canonicalName: "Lei Ming", originalName: "head of the military",
+      aliases: ["Ice Falcon King", "Ice Falcon King Lei Ming", "Leiming", "Ming", "Staff Officer Lei"],
+      pronunciation: { mode, phoneticHint: "lay ming", source: "manual" } });
+    const text = "The head of the military met the Ice Falcon King. Ice Falcon King Lei Ming thanked Ming, Staff Officer Lei, and Leiming.";
+    const occurrences = resolvePronunciations(text, [lei]);
+    expect(occurrences.map(item => item.surfaceText)).toEqual(["Lei Ming", "Staff Officer Lei", "Leiming"]);
+    expect(adaptPronunciationText(text, occurrences, { phoneticText: true }))
+      .toBe("The head of the military met the Ice Falcon King. Ice Falcon King lay ming thanked Ming, Staff Officer lay, and lay ming.");
+  });
+  it("keeps a separate name alias and uses the address actually present in the narration", () => {
+    const gang = canonicalEntitySchema.parse({ ...entity, canonicalName: "Brother Gang", originalName: "Brother Gang",
+      aliases: ["Liu Gang", "Old Gang"], pronunciation: { mode: "original_language", phoneticHint: "Brother gahng" } });
+    const text = "Liu Gang waved. Old Gang sat down. Brother Gang stood.";
+    expect(adaptPronunciationText(text, resolvePronunciations(text, [gang]), { phoneticText: true }))
+      .toBe("Liu Gang waved. Old gahng sat down. Brother gahng stood.");
+  });
   it("applies a custom pronunciation only to canonical and preferred names in the chapter 967 example", () => {
     const zhou = canonicalEntitySchema.parse({ ...entity, canonicalName: "Zhou Ao", originalName: "周傲",
       preferredNarrationName: "Zhou Al", aliases: ["Vice President", "Vice Guild Master Zhou Ao", "Vice President Zhou", "Vice Guild Master"],

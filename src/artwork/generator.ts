@@ -22,7 +22,7 @@ import { withRetry } from "../batch/retry.js";
 import { retryConfigSchema } from "../batch/types.js";
 import { loadVisualProfiles } from "../visual-canon/profiles.js";
 import { loadStoryArtDirection, resolveActiveArtDirection } from "../visual-canon/art-direction.js";
-import { resolveVisualCanonPrompt, ResolvedSceneVisualPrompt, MATURE_ARTWORK_STYLING } from "../visual-canon/resolver.js";
+import { resolveVisualCanonPrompt, ResolvedSceneVisualPrompt, MATURE_ARTWORK_STYLING, crowdIdentityDirection } from "../visual-canon/resolver.js";
 import { renderSceneContinuity, resolveChapterVisualContinuity, VisualContinuityReferenceDecision } from "../visual-canon/continuity.js";
 import { loadStoryBibleWithCanonicalOverlay } from "../story-bible/canonical.js";
 import { assertImageModelCompatible, imageNativeTiers, MAX_REFERENCE_IMAGES, MAX_REFERENCE_IMAGE_BYTES, MAX_REFERENCE_TOTAL_BYTES, providerSupportsReferenceImages } from "./providers.js";
@@ -34,13 +34,13 @@ import { ImageUpscaler, upscaleFingerprint } from "./upscaler.js";
 import { createLocalUpscaler } from "./local-realesrgan.upscaler.js";
 import { FfmpegLanczosUpscaler } from "./ffmpeg-lanczos.upscaler.js";
 import { loadEnvironment } from "../config/env.js";
-import { inspectArtworkVisualPreflight } from "../visual-canon/preflight.js";
+import { artworkPreflightBlockMessage, inspectArtworkVisualPreflight } from "../visual-canon/preflight.js";
 import { enabledProductionScenes } from "../scenes/production.js";
 
 /** Reference images establish recognizable identity only. They must never
  * silently override temporary state described by the current scene. */
 export const REFERENCE_USAGE_INSTRUCTION =
-  "REFERENCE USAGE: Use supplied reference images only to preserve recognizable identity and permanent traits. Do not copy conflicting clothing, shoes, accessories, weapons, equipment, pose, expression, injury state, dirt, damage, or environment from a reference image. Follow CURRENT VISUAL CONTINUITY, SCENE BEAT, SCENE DIRECTION, and SCENE OVERRIDES for this artwork.";
+  "REFERENCE USAGE: Use design references only for their assigned identity, setting, or permanent traits. Do not copy conflicting clothing, shoes, accessories, weapons, equipment, pose, expression, injury state, dirt, damage, or environment from a reference image. Follow CURRENT VISUAL CONTINUITY, SCENE BEAT, SCENE DIRECTION, and SCENE OVERRIDES for this artwork.";
 
 // Bump when shared Visual Canon prompt semantics change. This intentionally
 // makes old artwork eligible for regeneration without touching story text.
@@ -65,7 +65,9 @@ export function mixedCastIdentityPrompt(resolved: ResolvedSceneVisualPrompt, ima
 export function referenceAssignmentPrompt(resolved: ResolvedSceneVisualPrompt, images: ImageReferenceImage[]): string {
   const characters = resolved.resolvedEntities.filter((entity) => entity.type === "character");
   if (!images.length && characters.length < 2) return "";
-  const lines = images.map((image, index) => image.sourceKind === "visual-profile" && image.entityId
+  const lines = images.map((image, index) => image.role === "repair-source"
+    ? `Reference image ${index + 1} is the source frame to edit.`
+    : image.sourceKind === "visual-profile" && image.entityId
     ? `Reference image ${index + 1} depicts ${image.entityName} only; apply its identity traits only to ${image.entityName}.`
     : `Reference image ${index + 1} is scene continuity, not a character identity reference.`);
   for (const character of characters) {
@@ -291,7 +293,7 @@ export async function generateStoredArtwork(options: {
     allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
   });
   if (!preflight.ready && !options.dryRun) {
-    throw new ArtworkError(`Visual Profile Check required before generating artwork: ${preflight.requiresDecision.map((entity) => entity.name).join(", ")}`);
+    throw new ArtworkError(artworkPreflightBlockMessage(preflight));
   }
 
   if (options.dryRun) {
@@ -406,15 +408,18 @@ export async function generateStoredArtwork(options: {
 
     try {
       const references = item.loadedReferences;
-      let providerPrompt = [item.prompt, referenceAssignmentPrompt(item.resolved, references.images), references.images.length ? REFERENCE_USAGE_INSTRUCTION : "", mixedCastIdentityPrompt(item.resolved, references.images)].filter(Boolean).join("\n\n");
+      const composePrompt = (images: ImageReferenceImage[]) => [item.prompt, referenceAssignmentPrompt(item.resolved, images),
+        images.some(image => image.role !== "repair-source") ? REFERENCE_USAGE_INSTRUCTION : "",
+        mixedCastIdentityPrompt(item.resolved, images)].filter(Boolean).join("\n\n");
       let referenceImages = references.images;
+      let providerPrompt: string;
       if (options.repair) {
         const version = item.scene.artwork.versions.find(v => v.id === options.repair!.sourceVersionId);
         if (!version) throw new ArtworkError("Repair source artwork version was not found");
         requireCurrentArtworkCast(item.scene, item.castFingerprint, version.provenance?.castFingerprint);
-        const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, item.prompt);
+        const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, composePrompt);
         providerPrompt = repair.prompt; referenceImages = repair.references;
-      }
+      } else providerPrompt = composePrompt(referenceImages);
       item.verifyCastPrompt(providerPrompt);
       verifySceneReveal({ ...item.scene, visualPrompt: providerPrompt }, revealNarration, reveals, options.chapter, revealAlignment);
       const result = await generateSceneImage(options.provider, options.story, providerPrompt, {
@@ -751,6 +756,7 @@ export function artworkFingerprint(
     model: story.artwork.model,
     providerVersion,
     visualCanonArtworkVersion: VISUAL_CANON_ARTWORK_VERSION,
+    ...(crowdIdentityDirection(scene) ? { crowdIdentity: crowdIdentityDirection(scene) } : {}),
     ...(extra?.referenceInputs?.length ? { referenceInputs: extra.referenceInputs } : {}),
     ...(artDirectionFingerprint ? { artDirectionFingerprint } : {}),
     ...(extra?.entityVisualFingerprints && Object.keys(extra.entityVisualFingerprints).length > 0
