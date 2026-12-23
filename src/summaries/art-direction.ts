@@ -10,7 +10,7 @@ export type SummaryArtDirectionSource = "story-default" | "summary-override" | "
 export function resolveSummarySceneArtDirection(
   storyDirection: StoryArtDirection,
   summaryOverride: SummaryArtDirectionOverride | undefined,
-  scene: Scene,
+  scene: Pick<Scene, "direction" | "overrides">,
 ): { preset: ArtDirectionPreset; source: SummaryArtDirectionSource; missingPresetId?: string } {
   const fallback = resolveActiveArtDirection(storyDirection);
   if (scene.direction?.useStoryArtDirection === false) return { preset: fallback, source: "disabled" };

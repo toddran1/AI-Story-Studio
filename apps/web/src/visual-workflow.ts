@@ -1,4 +1,5 @@
 import type { ContinuityDifference } from "../../../src/visual-canon/continuity-state.js";
+import type { VisualCheck as StoredVisualCheck } from "../../../src/artwork/visual-check.js";
 import { api, post, type VisualEntityProfile, type Scene } from "./api.js";
 export type VisualTask = { key: string; kind: "profile" | "era" | "form" | "conflict" | "reference"; scopeId?: string; label: string; needsSheet: boolean; stale?: boolean };
 export type VisualCatalogEntity = { id: string; name: string; type: string; profile?: VisualEntityProfile; tasks: VisualTask[]; baseReferenceIds: string[] };
@@ -23,8 +24,8 @@ export const planReferenceSheets = (slug: string, selection: ReferenceSelection[
 export const startReferenceSheets = (slug: string, selection: ReferenceSelection[], plan: ReferenceBatchPlan) => post<import("./api.js").Job>(`/stories/${encodeURIComponent(slug)}/visual-workflow/references/start`, { selection, force: plan.force, planFingerprint: plan.fingerprint });
 export const planVisualRegeneration = (slug: string, entityId: string, selection: SceneSelection[], includeProtected: boolean) => post<RegenerationPlan>(`/stories/${encodeURIComponent(slug)}/visual-workflow/regeneration/plan`, { entityId, selection, includeProtected });
 export const startVisualRegeneration = (slug: string, entityId: string, selection: SceneSelection[], includeProtected: boolean, plan: RegenerationPlan) => post<import("./api.js").Job>(`/stories/${encodeURIComponent(slug)}/visual-workflow/regeneration/start`, { entityId, selection, includeProtected, planFingerprint: plan.fingerprint });
-export type VisualCheckFinding = { status: "match" | "mismatch" | "uncertain" | "not_applicable"; observation: string };
-export type VisualCheck = { wardrobe: VisualCheckFinding; eyesAndAbilities: VisualCheckFinding; equipment: VisualCheckFinding; injuries: VisualCheckFinding; setting: VisualCheckFinding; spatialContinuity: VisualCheckFinding; summary: string; identity: VisualCheckFinding; crowdDiversity?: VisualCheckFinding; creatureForm: VisualCheckFinding; count: VisualCheckFinding; signatureFeatures: VisualCheckFinding; composition: VisualCheckFinding; checkedAt: string; imageFingerprint: string; targetFingerprint: string; promptVersion: string; provider: string; model: string };
+export type VisualCheckFinding = { status: "match" | "mismatch" | "uncertain" | "not_applicable"; observation: string; impact?: "blocking" | "advisory" | null };
+export type VisualCheck = Omit<StoredVisualCheck, "crowdDiversity"> & { crowdDiversity?: VisualCheckFinding };
 export type VisualCheckTarget = SceneSelection & { versionId?: string };
 export const inspectVisualCheck = (slug: string, target: VisualCheckTarget) => post<{ sourceFingerprint: string; check: VisualCheck | null; stale: boolean; provider: string; model: string }>(`/stories/${encodeURIComponent(slug)}/visual-workflow/check/inspect`, target);
 export type ArtworkRepairReview = {

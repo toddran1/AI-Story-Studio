@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ArtworkError } from "../pipeline/errors.js";
 import { Story } from "../domain/story.js";
-import { ImageNativeTier, ImageProvider } from "./provider.js";
+import type { ImageNativeTier, ImageProvider, ImageSize } from "./provider.js";
 import { ImageProviderRouter } from "./router.js";
 
 export const imageProviderNameSchema = z.enum(["openai", "gemini"]);
@@ -11,8 +11,7 @@ type ImageProviderCatalogEntry = {
   defaultModel: string;
   models: string[];
   supportsReferenceImages: (model: string) => boolean;
-  /** Native generation tiers per aspect ratio, ordered ascending. Providers
-   * are only ever asked for these tiers — never arbitrary dimensions. */
+  /** Default native generation tiers per aspect ratio, ordered ascending. */
   nativeTiers:
     | Partial<Record<"16:9" | "1:1" | "9:16", ImageNativeTier[]>>
     | ((model: string) => Partial<Record<"16:9" | "1:1" | "9:16", ImageNativeTier[]>> | undefined);
@@ -81,7 +80,11 @@ export const IMAGE_PROVIDER_CATALOG: Record<ImageProviderName, ImageProviderCata
   },
 };
 
-export function imageNativeTiers(provider: string, aspectRatio: "16:9" | "1:1" | "9:16", model?: string): ImageNativeTier[] | undefined {
+export function imageNativeTiers(provider: string, aspectRatio: "16:9" | "1:1" | "9:16", model?: string, requestedSize?: ImageSize): ImageNativeTier[] | undefined {
+  if (provider === "openai" && requestedSize) {
+    const [width, height] = requestedSize.split("x").map(Number);
+    return [{ label: requestedSize, width: width!, height: height! }];
+  }
   const entry = IMAGE_PROVIDER_CATALOG[provider as ImageProviderName];
   if (!entry) return undefined;
   const tiers = typeof entry.nativeTiers === "function" ? entry.nativeTiers(model ?? entry.defaultModel) : entry.nativeTiers;

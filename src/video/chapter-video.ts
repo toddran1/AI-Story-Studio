@@ -1,3 +1,5 @@
+import { bindNarrationSpans, timeNarrationScenes } from "../scenes/narration-spans.js";
+import { readTextIfExists } from "../storage/story-files.js";
 import { chapterVideoCastArtworkFingerprint, loadVideoCastContext } from "./cast-artwork.js";
 import { activeIdentityReveals, cutAtIdentityReveals, loadIdentityReveals, readRevealAlignment, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal } from "../story-bible/identity-reveals.js";
 import { commitRenderedVideo } from "./commit.js";
@@ -50,6 +52,7 @@ export async function renderStoredChapterVideo(options: { root: string; story: S
   if (configuredSubtitles && !needsSubtitles) warnings.push("Subtitles are unavailable; rendering this Chapter without subtitles.");
   const artwork = await approvedSceneArtwork(options.root, options.story, options.chapter, chapter.audio.durationSeconds);
   const { scenes: sceneArtwork, castArtworkFingerprint } = artwork ?? {};
+  if (artwork?.estimatedTiming) warnings.push("Scene cuts use saved timing because current audio alignment could not be applied.");
   const availableCover = await findCover(options.root, options.story.slug); const cover = sceneArtwork ? undefined : options.story.video.backgroundMode === "gradient" ? undefined : availableCover; const backgroundFingerprint = sceneArtwork ? fingerprint(sceneArtwork.map((item) => ({ id: item.id, durationSeconds: item.durationSeconds, fingerprint: item.fingerprint, videoTreatment: item.videoTreatment, motionContext: item.motionContext, clip: item.clip }))) : cover ? await fileFingerprint(cover) : "generated-fallback-v1"; const audioFingerprint = await fileFingerprint(paths.audio); const subtitleFileFingerprint = needsSubtitles ? await fileFingerprint(paths.subtitlesSrt) : undefined; const inputFingerprint = videoFingerprint(audioFingerprint, subtitleFileFingerprint, backgroundFingerprint, videoSettings, visibleTitle, options.story.title);
   const belowTarget = sceneArtwork ? await artworkBelowCanvas(sceneArtwork, videoSettings) : false; if (belowTarget) warnings.push(`Chapter ${options.chapter} visual sources are below the ${videoSettings.width}x${videoSettings.height} canvas; FFmpeg will scale it up.`);
   const currentOutput = await fileFingerprint(paths.video); if (!options.force && chapter.stages.video.status === "complete" && !chapter.stages.video.staleReason && chapter.video?.castArtworkFingerprint === castArtworkFingerprint && chapter.stages.video.fingerprint === inputFingerprint && currentOutput === chapter.stages.video.outputFingerprint && chapter.video) { options.onEvent?.({ status: "reused", chapter: options.chapter, state: chapter.stages.video }); return { chapter, reused: true, cover: Boolean(cover), scenes: sceneArtwork?.length ?? 0, warnings, belowTargetResolution: belowTarget }; }
@@ -78,12 +81,24 @@ async function approvedSceneArtwork(root: string, story: Story, chapter: number,
   if (enabled.some((scene) => ["rejected", "needs-regeneration"].includes(scene.artwork.review))) {
     throw new VideoError(`Chapter ${chapter} has rejected scene artwork; select usable artwork before rendering.`);
   }
-  const timeline = retimeScenesToDuration(enabled, durationSeconds);
+  let timeline = retimeScenesToDuration(enabled, durationSeconds);
+  let estimatedTiming = true;
+  const manualTiming = parsed.data.manualTiming ?? parsed.data.manuallyEdited;
   const context = await loadVideoCastContext(root, slug);
   const reveals = context.reveals;
   const castArtworkFingerprint = await chapterVideoCastArtworkFingerprint(root, slug, chapter, enabled, context);
-  const narration = reveals.length ? await readFile(storyPaths(root, slug, chapter).narration, "utf8") : "";
-  const aligned = reveals.some(link => link.revealChapter === chapter) ? await readRevealAlignment(root, slug, chapter, narration) : undefined;
+  const narration = await readTextIfExists(storyPaths(root, slug, chapter).narration) ?? "";
+  const aligned = narration ? await readRevealAlignment(root, slug, chapter, narration) : undefined;
+  if (aligned && !manualTiming && enabled.every(scene => scene.narrationText && scene.narrationStartWord != null && scene.narrationEndWord != null)) {
+    // Old plans can be rendered against fresh alignment without regenerating art,
+    // provided their saved excerpts still describe these exact word ranges.
+    const bound = bindNarrationSpansForVideo(enabled, narration);
+    if (bound?.every((scene, index) => scene.narrationText === enabled[index]!.narrationText &&
+      scene.narrationEndWord === enabled[index]!.narrationEndWord && scene.narrationStartWord === enabled[index]!.narrationStartWord)) {
+      const timed = timeNarrationScenes(bound, durationSeconds, aligned);
+      if (timed.timingMethod === "aligned") { timeline = timed.scenes; estimatedTiming = false; }
+    }
+  }
   const hidden = timeline.map(scene => {
     const artworkPrompt = backingArtworkVersion(scene)?.prompt ?? scene.artwork.prompt ?? scene.visualPrompt;
     return verifySceneReveal({ ...scene, visualPrompt: artworkPrompt }, narration, reveals, chapter, aligned);
@@ -113,6 +128,9 @@ async function approvedSceneArtwork(root: string, story: Story, chapter: number,
     result.push({ id: scene.id, path: usableAsset?.path ?? inspected.imagePath, durationSeconds: scene.endSeconds - scene.startSeconds, fingerprint: usableAsset?.fingerprint ?? scene.artwork.imageFingerprint, videoTreatment: scene.videoTreatment, motionContext: sceneMotionContext(scene), clip: await selectedMotionAsset(root, slug, { chapter, sceneId: scene.id }, originalScenes.get(scene.id)!) });
   }
   if (Math.abs(result.reduce((sum, item) => sum + item.durationSeconds, 0) - durationSeconds) > 0.02) throw new VideoError("Enabled scene artwork timing does not cover the mastered Chapter duration");
-  return { scenes: result, castArtworkFingerprint };
+  return { scenes: result, castArtworkFingerprint, estimatedTiming: estimatedTiming && !manualTiming };
+}
+function bindNarrationSpansForVideo(scenes: SceneManifest["scenes"], narration: string) {
+  try { return bindNarrationSpans(scenes, narration); } catch { return undefined; }
 }
 async function persist(path: string, chapter: Chapter) { chapter.updatedAt = new Date().toISOString(); await atomicWriteJson(path, chapterSchema.parse(chapter)); }

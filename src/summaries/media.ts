@@ -1,3 +1,5 @@
+import { loadSceneChapterContext } from "../scenes/chapter-context.js";
+import { sceneArtDirectionContext } from "../domain/art-direction.js";
 import { bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft } from "../scenes/role-cast.js";
 import { loadIdentityReveals, recapRevealChapters, recapRevealGuidance, scopeIdentityBible, showsHiddenIdentity, verifyRecapReveal, verifySceneReveal, visualRevealWord } from "../story-bible/identity-reveals.js";
 import { groupVisualSequences, normalizeSequence } from "../scenes/sequence.js";
@@ -44,7 +46,7 @@ import { normalizeProductionSceneTiming } from "../scenes/timing.js";
 import { normalizeVisualContinuityChange } from "../visual-canon/continuity.js";
 import { scenePacingSchema, estimateScenePacing } from "../scenes/pacing.js";
 import { resolveVisualEntities } from "../scenes/identity.js";
-import { bindNarrationSpans } from "../scenes/narration-spans.js";
+import { bindNarrationSpans, neighboringNarration } from "../scenes/narration-spans.js";
 import { productionSceneFingerprint } from "../scenes/manifest.js";
 import { sceneRegenerationModeSchema as summarySceneRegenerationModeSchema, sceneRegenerationProposalSchema as summarySceneRegenerationProposalSchema, sceneVisualSnapshotSchema as summarySceneVisualSnapshotSchema, sceneVisualSnapshot as summarySceneVisualSnapshot, sceneProposalSourceFingerprint as summarySceneProposalSourceFingerprint, type SceneRegenerationProposal as SummarySceneRegenerationProposal } from "../scenes/regeneration.js";
 export { summarySceneRegenerationModeSchema, summarySceneRegenerationProposalSchema, summarySceneVisualSnapshot, summarySceneProposalSourceFingerprint };
@@ -181,7 +183,10 @@ export class SummaryMediaService {
       originalName: entity.originalName, narrationNames: [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName, entity.preferredNarrationName].filter((value): value is string => Boolean(value)) }));
     const visualProfileContext = visualPlanningContext(await loadVisualProfiles(this.root, slug), input.context, Math.max(...summary.chapters));
     const roleAssignments = await loadRoleAssignments(this.root, slug);
-    const inputFingerprint = fingerprint({ version: SCENE_PLANNER_PROMPT_VERSION, visualProfileContext, narration: summary.narration.text, context: input.context,
+    const direction = resolveSummarySceneArtDirection(await loadStoryArtDirection(this.root, slug), summary.artDirectionOverride, {});
+    const visualDirectionContext = direction.source === "disabled" ? undefined : sceneArtDirectionContext(direction.preset);
+    const chapterContext = await loadSceneChapterContext(this.root, slug, Math.min(...summary.chapters), Math.max(...summary.chapters));
+    const inputFingerprint = fingerprint({ version: SCENE_PLANNER_PROMPT_VERSION, chapterContext, visualProfileContext, visualDirectionContext, narration: summary.narration.text, context: input.context,
       identities, estimate, pacing, config: input.story.pipeline.scenePlanner, settings: input.story.scenes });
     if (!force && summary.scenes?.status === "current" && summary.scenes.inputFingerprint === inputFingerprint && summary.scenePlan) return summary;
     if (!force && summary.scenePlan?.manuallyEdited) throw new Error("Manual scenes require explicit regeneration to replace them");
@@ -197,9 +202,9 @@ export class SummaryMediaService {
           : `Depict ${link.personaName} using the disguise in this recap.`;
       }).join("\n");
       const planned = await planVisualScenes(this.llms.forStage(config), config, { sourceType: "summary", sourceId: id, reviewDraft: true,
-        sourceLabel: `SUMMARY: ${summary.title}`, sourceChapters: summary.chapters, canonicalSummary: summary.text,
+        sourceLabel: `SUMMARY: ${summary.title}`, chapterContext, sourceChapters: summary.chapters, canonicalSummary: summary.text,
         narration: summary.narration.text, durationSeconds: estimate.durationSeconds, targetSceneCount: estimate.sceneCount,
-        bible: input.context, settings: input.story.scenes, visualProfileContext, namingIdentities: identities, sceneCanon: sceneCanon || undefined });
+        bible: input.context, settings: input.story.scenes, visualProfileContext, visualDirectionContext, namingIdentities: identities, sceneCanon: sceneCanon || undefined });
       const now = new Date().toISOString();
       summary.scenePlan = { version: 1, sourceType: "summary", sourceId: id, sourceChapters: summary.chapters,
         durationSeconds: estimate.durationSeconds, timingMethod: "estimated", planningFingerprint: inputFingerprint,
@@ -267,6 +272,7 @@ export class SummaryMediaService {
         schema: z.object({ visualPrompt: z.string().trim().min(1).max(8000) }).strict(),
         instructions: NARRATIVE_APPEARANCE_POLICY + "\n" + SCENE_STILL_DIRECTION + "\nRewrite only the image prompt for this saved summary scene. Keep its visual beat, characters, location, importance, narration coverage, timing, and identity unchanged. Treat saved visual direction and manual overrides as editorial constraints, not suggestions. Describe the same moment with clear composition and scene state. Return only visualPrompt.",
         input: JSON.stringify({ scene: current, visualDirectionContext, narration: scene.narrationText ?? scene.summary,
+          surroundingNarration: neighboringNarration(summary.scenePlan?.scenes ?? [], scene.id),
           canonicalSummary: summary.text, canonicalEntities: input.context.canonicalEntities.map((entity) => ({ id: entity.id, name: entity.canonicalName, description: entity.description })) }),
       });
       proposed = { ...current, visualPrompt: result.value.visualPrompt };

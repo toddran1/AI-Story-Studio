@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { CONTEMPORARY_US_URBAN_FANTASY } from "../../../src/domain/art-direction.js";
 import {
   StoryArtDirection,
   ArtDirectionPreset,
@@ -112,12 +113,12 @@ export function ArtDirectionModal({
     }
   };
 
-  const handleCreatePreset = async () => {
+  const handleCreatePreset = async (template?: CreateArtDirectionPresetInput) => {
     if (!artDirection) return;
     setSaving(true);
     setError(null);
     try {
-      const newPreset: CreateArtDirectionPresetInput = {
+      const newPreset: CreateArtDirectionPresetInput = template ?? {
         name: `Preset ${artDirection.presets.length + 1}`,
       };
       const result = await createArtDirectionPreset(slug, newPreset);
@@ -228,12 +229,17 @@ export function ArtDirectionModal({
               <button
                 type="button"
                 className="button small text-btn"
-                onClick={handleCreatePreset}
+                onClick={() => void handleCreatePreset()}
                 disabled={saving}
               >
                 + New
               </button>
             </div>
+            <button type="button" className="button small text-btn"
+              disabled={saving || artDirection.presets.some(preset => preset.name === CONTEMPORARY_US_URBAN_FANTASY.name)}
+              onClick={() => void handleCreatePreset(CONTEMPORARY_US_URBAN_FANTASY)}>
+              Add U.S. Urban Fantasy preset
+            </button>
             <div className="preset-list">
               {artDirection.presets.map((preset) => (
                 <div

@@ -1,8 +1,12 @@
+import { alignmentAudioFingerprint, alignStoredChapter } from "../alignment/chapter-alignment.js";
+import type { AlignmentConfig, AlignmentEngine } from "../alignment/types.js";
+import { loadSceneChapterContext } from "./chapter-context.js";
+import { sceneArtDirectionContext } from "../domain/art-direction.js";
 import { bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft } from "./role-cast.js";
 import { activeIdentityReveals, loadIdentityReveals, scopeIdentityBible, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal, visualRevealWord } from "../story-bible/identity-reveals.js";
 import { alignmentArtifactSchema } from "../alignment/types.js";
 import { groupVisualSequences, normalizeSequence } from "./sequence.js";
-import { bindNarrationSpans, timeChapterNarrationScenes } from "./narration-spans.js";
+import { bindNarrationSpans, neighboringNarration, sceneNarrationIssues, timeChapterNarrationScenes } from "./narration-spans.js";
 import { NARRATIVE_APPEARANCE_POLICY, visualPlanningContext } from "../visual-canon/appearance-policy.js";
 import { loadVisualProfiles } from "../visual-canon/profiles.js";
 import { prepareCreatureForms } from "../visual-canon/creature-forms.js";
@@ -31,12 +35,12 @@ import { retimeScenesToDuration } from "./production.js";
 import { planVisualScenes } from "./planner.js";
 import { loadPromptReviewContext, reviewSceneImagePrompt, sceneRegenerationModeSchema, sceneRegenerationProposalSchema, sceneProposalSourceFingerprint, sceneVisualSnapshot, sceneVisualSnapshotSchema, type LoadSceneImagePromptContext } from "./regeneration.js";
 import { SCENE_STILL_DIRECTION } from "./prompts.js";
-import { loadStoryArtDirection } from "../visual-canon/art-direction.js";
+import { loadStoryArtDirection, resolveActiveArtDirection } from "../visual-canon/art-direction.js";
 import { Scene, SceneManifest, sceneManifestSchema, sceneSchema } from "./types.js";
 import { loadVisualContinuityOverlay, normalizeVisualContinuityChange, persistChapterVisualContinuity, renderContinuityForPlanner, resolvePreviousVisualContinuity, visualContinuityOverlayFingerprint } from "../visual-canon/continuity.js";
 import { buildSceneCanonPacket } from "./canon-packet.js";
 
-export async function planStoredScenes(options: { root: string; story: Story; chapter: number; provider: LLMProvider; force?: boolean; targetSceneCount?: number; onPhase?: import("./planner.js").VisualPlanningInput["onPhase"] }) {
+export async function planStoredScenes(options: { root: string; story: Story; chapter: number; provider: LLMProvider; force?: boolean; targetSceneCount?: number; alignmentConfig?: AlignmentConfig; alignmentEngine?: AlignmentEngine; onPhase?: import("./planner.js").VisualPlanningInput["onPhase"] }) {
   const paths = storyPaths(options.root, options.story.slug, options.chapter); const rawChapter = await readJsonIfExists<Chapter>(paths.chapterMeta); if (!rawChapter) throw new SceneError(`Chapter ${options.chapter} has no pipeline metadata`); const chapter = chapterSchema.parse(rawChapter);
   const narrationArtifact = await inspectStageArtifact(options.root, options.story.slug, options.chapter, "narration");
   if (narrationArtifact.availability === "missing") throw new SceneError(`Chapter ${options.chapter} narration is missing`);
@@ -85,10 +89,25 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
   const previousContinuity = await resolvePreviousVisualContinuity(options.root, options.story.slug, options.chapter); const continuityOverlay = await loadVisualContinuityOverlay(options.root, options.story.slug, options.chapter);
   const continuityInput = previousContinuity || continuityOverlay.entries.length ? fingerprint({ handoff: previousContinuity?.stateFingerprint ?? "none", overlay: visualContinuityOverlayFingerprint(continuityOverlay) }) : "none";
   const alignment = alignmentArtifactSchema.safeParse(await readJsonIfExists(paths.alignment));
-  const aligned = alignment.success && alignment.data.mode === "aligned" && alignment.data.audioFingerprint === audioFileFingerprint && alignment.data.narrationFingerprint === fingerprint(narration) ? alignment.data : undefined;
+  const currentAlignment = alignment.success && alignment.data.chapter === options.chapter && alignment.data.mode === "aligned" &&
+    alignment.data.narrationFingerprint === fingerprint(narration) &&
+    (alignment.data.audioFingerprint === audioFileFingerprint ||
+      alignment.data.audioFingerprint === await alignmentAudioFingerprint(paths.audio)) ? alignment.data : undefined;
+  let aligned = currentAlignment;
+  if (!aligned && options.alignmentEngine && options.alignmentConfig) {
+    const refreshed = await alignStoredChapter({ root: options.root, storySlug: options.story.slug, chapter: options.chapter,
+      language: options.story.outputLanguage, config: options.alignmentConfig, engine: options.alignmentEngine });
+    chapter.alignment = refreshed.chapter.alignment;
+    chapter.stages.alignment = refreshed.chapter.stages.alignment;
+    if (refreshed.artifact.mode === "aligned") aligned = refreshed.artifact;
+    else if (refreshed.artifact.warning) warnings.push(refreshed.artifact.warning);
+  }
+  if (!aligned) warnings.push("Scene timing is estimated because current word alignment is unavailable.");
   const spokenTiming = aligned?.words.slice(0, 10000).map((word, index) => `${index}: ${word.start.toFixed(2)}-${word.end.toFixed(2)} ${word.text}`).join("\n");
   const roleAssignments = await loadRoleAssignments(options.root, options.story.slug);
-  const inputFingerprint = scenePlanningFingerprint(fingerprint(narration), fingerprint({ bible, visualProfileContext, spokenTiming, sceneCanon, ...(allReveals.length ? { identityReveals: allReveals } : {}) }), audioFileFingerprint, options.story.scenes, config.provider, config.model, continuityInput, options.targetSceneCount);
+  const visualDirectionContext = sceneArtDirectionContext(resolveActiveArtDirection(await loadStoryArtDirection(options.root, options.story.slug)));
+  const chapterContext = await loadSceneChapterContext(options.root, options.story.slug, options.chapter);
+  const inputFingerprint = scenePlanningFingerprint(fingerprint(narration), fingerprint({ chapterContext, bible, visualProfileContext, visualDirectionContext, spokenTiming, alignmentTiming: aligned ? fingerprint(aligned.words) : undefined, sceneCanon, ...(allReveals.length ? { identityReveals: allReveals } : {}) }), audioFileFingerprint, options.story.scenes, config.provider, config.model, continuityInput, options.targetSceneCount);
   if (!options.force && cached?.success && cached.data.planningFingerprint === inputFingerprint && (options.targetSceneCount === undefined || cached.data.scenes.filter(scene => !scene.disabled).length === options.targetSceneCount) && chapter.stages.scenePlanning.status === "complete") {
     for (const scene of cached.data.scenes.filter(item => !item.disabled)) {
       const hidden = verifySceneReveal(scene, narration, allReveals, options.chapter, undefined, undefined, true, true);
@@ -103,8 +122,9 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
   try {
     const chapterTitle = chapter.translatedTitle ?? chapter.originalTitle;
     const sceneTitle = showsHiddenIdentity(chapterTitle ?? "", reveals) ? undefined : chapterTitle;
-    const result = await planScenes(options.provider, config, { chapter: options.chapter, title: sceneTitle, narration, durationSeconds: audioDurationSeconds, bible, settings: options.story.scenes, targetSceneCount, onPhase: options.onPhase, subtitles: spokenTiming, visualProfileContext, sceneCanon, requireNarrationSpans: Boolean(allReveals.length), visualContinuity: previousContinuity && !reveals.length ? renderContinuityForPlanner(previousContinuity.state) : undefined });
-    const scenes = groupVisualSequences(timeChapterNarrationScenes(bindNarrationSpans(normalizeSceneTiming(result.value.scenes.map((scene) => ({
+    const result = await planScenes(options.provider, config, { chapter: options.chapter, title: sceneTitle, narration, durationSeconds: audioDurationSeconds, bible, settings: options.story.scenes, targetSceneCount, chapterContext, onPhase: options.onPhase, subtitles: spokenTiming, visualProfileContext, visualDirectionContext, sceneCanon, requireNarrationSpans: Boolean(allReveals.length), visualContinuity: previousContinuity && !reveals.length ? renderContinuityForPlanner(previousContinuity.state) : undefined });
+    warnings.push(...result.warnings);
+    const timed = timeChapterNarrationScenes(bindNarrationSpans(normalizeSceneTiming(result.value.scenes.map((scene) => ({
       ...scene,
       sequence: normalizeSequence(scene.sequence),
       overrides: scene.appearanceChapter ? { appearanceChapter: scene.appearanceChapter, wardrobeOverrides: {} } : undefined,
@@ -113,7 +133,9 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
       creatureGroups: scene.creatureGroups ?? undefined,
       visualChanges: normalizeVisualContinuityChange(scene.visualChanges),
       entityIds: resolveVisualEntities(scene.characters, fullBible.canonicalEntities).map((e) => e.id),
-    })), audioDurationSeconds, options.story.scenes), narration), audioDurationSeconds, options.story.scenes, aligned?.words, result.value.scenes.every(scene => scene.narrationStartWord != null && scene.narrationEndWord != null)));
+    })), audioDurationSeconds, options.story.scenes), narration), audioDurationSeconds, options.story.scenes, aligned?.words, result.value.scenes.every(scene => scene.narrationStartWord != null && scene.narrationEndWord != null));
+    const scenes = groupVisualSequences(timed.scenes);
+    if (aligned && timed.timingMethod === "estimated") warnings.push("Scene timing is estimated because alignment does not cover the scene word spans.");
     if (allReveals.length) for (const scene of scenes) {
       const { entityIds: _unscopedIds, ...depiction } = scene;
       const hidden = verifySceneReveal(depiction, narration, allReveals, options.chapter, undefined, undefined, true);
@@ -142,8 +164,8 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
         scene.artwork.versions = previous.artwork.versions;
       }
     }
-    validateSceneCoverage(scenes, audioDurationSeconds, options.story.scenes);
-    await prepareCreatureForms(options.root, options.story.slug, fullBible, scenes, options.chapter); const now = new Date().toISOString(); const manifest = sceneManifestSchema.parse({ version: 1, chapter: options.chapter, durationSeconds: audioDurationSeconds, planningFingerprint: inputFingerprint, planner: { provider: config.provider, model: config.model, promptVersion: SCENE_PLANNER_PROMPT_VERSION }, manualRevision: 0, manuallyEdited: false, createdAt: cached?.success ? cached.data.createdAt : now, updatedAt: now, scenes });
+    validateSceneCoverage(scenes, audioDurationSeconds, timed.timingMethod === "aligned" ? undefined : options.story.scenes);
+    await prepareCreatureForms(options.root, options.story.slug, fullBible, scenes, options.chapter); const now = new Date().toISOString(); const manifest = sceneManifestSchema.parse({ version: 1, chapter: options.chapter, durationSeconds: audioDurationSeconds, timingMethod: timed.timingMethod, planningFingerprint: inputFingerprint, planner: { provider: config.provider, model: config.model, promptVersion: SCENE_PLANNER_PROMPT_VERSION }, manualRevision: 0, manuallyEdited: false, createdAt: cached?.success ? cached.data.createdAt : now, updatedAt: now, scenes });
     await writeArtworkOutputManifest(options.root, options.story.slug, options.chapter, manifest); const outputFingerprint = await fileFingerprint(paths.scenesManifest); chapter.stages.scenePlanning = { ...chapter.stages.scenePlanning, status: "complete", outputFingerprint, completedAt: now, durationMs: Date.now() - started, usage: result.usage }; chapter.scenes = { total: scenes.length, generated: scenes.filter((scene) => scene.artwork.status === "complete").length, approved: scenes.filter((scene) => scene.artwork.review === "approved").length }; chapter.stages.artwork = { status: "pending" }; chapter.stages.video = { status: "pending" }; chapter.video = undefined; await persistChapter(paths.chapterMeta, chapter); await persistChapterVisualContinuity({ root: options.root, slug: options.story.slug, chapter: options.chapter, manifest }); return { manifest, reused: false, warnings };
   } catch (error) {
     const errMessage = error instanceof Error ? error.message : String(error);
@@ -161,10 +183,31 @@ export async function planStoredScenes(options: { root: string; story: Story; ch
   }
 }
 
-export async function updateStoredSceneManifest(options: { root: string; story: Story; chapter: number; scenes: unknown }) {
+export async function updateStoredSceneManifest(options: {
+  root: string; story: Story; chapter: number; scenes: unknown;
+  narrationCorrection?: { expectedManifestFingerprint: string };
+}) {
   const paths = storyPaths(options.root, options.story.slug, options.chapter); const raw = await readJsonIfExists<SceneManifest>(paths.scenesManifest); if (!raw) throw new SceneError(`Chapter ${options.chapter} has no scene plan`); const manifest = sceneManifestSchema.parse(raw);
   const incoming = sceneSchema.array().min(1).max(100).parse(options.scenes); const previous = new Map(manifest.scenes.map((scene) => [scene.id, scene])); const ids = new Set<string>();
   if (incoming.every((scene) => scene.disabled)) throw new SceneError("At least one scene must remain enabled");
+  if (options.narrationCorrection) {
+    if (fingerprint(raw) !== options.narrationCorrection.expectedManifestFingerprint) throw new SceneError("The scene plan changed before the narration correction could be saved.");
+    if (incoming.length !== manifest.scenes.length || incoming.some((scene, index) =>
+      scene.id !== manifest.scenes[index]?.id || Boolean(scene.disabled) !== Boolean(manifest.scenes[index].disabled))) {
+      throw new SceneError("A narration correction must keep the existing scene slots and order.");
+    }
+    const narration = await readTextIfExists(paths.narration);
+    if (!narration?.trim()) throw new SceneError("Current narration is required to correct scene boundaries.");
+    const active = incoming.filter(scene => !scene.disabled);
+    const bound = bindNarrationSpans(active, narration);
+    if (bound.some((scene, index) => scene.narrationStartWord !== active[index]!.narrationStartWord ||
+      scene.narrationEndWord !== active[index]!.narrationEndWord || scene.narrationText !== active[index]!.narrationText)) {
+      throw new SceneError("The corrected word spans must cover the current narration exactly once.");
+    }
+    const issue = sceneNarrationIssues(bound, undefined, true)[0];
+    if (issue) throw new SceneError(issue);
+    validateSceneCoverage(active, manifest.durationSeconds, options.story.scenes);
+  }
   const changedCharacters = incoming.some((scene) => { const before = previous.get(scene.id); return before && JSON.stringify(before.characters) !== JSON.stringify(scene.characters); });
   const canonicalEntities = changedCharacters
     ? (await rebuildStoryBibleBeforeChapter(options.root, options.story.slug, options.chapter + 1)).canonicalEntities
@@ -176,7 +219,14 @@ export async function updateStoredSceneManifest(options: { root: string; story: 
     const entityIds = JSON.stringify(before.characters) !== JSON.stringify(scene.characters)
       ? resolveVisualEntities(scene.characters, canonicalEntities ?? []).map((entity) => entity.id)
       : before.entityIds ?? [];
-    const next = { ...scene, entityIds, artwork: fingerprint(sceneArtworkContentState(before)) === fingerprint(sceneArtworkContentState({ ...scene, entityIds })) ? before.artwork : { ...before.artwork, status: "pending" as const, review: "unreviewed" as const } };
+    const sameShot = fingerprint(sceneArtworkContentState(before)) === fingerprint(sceneArtworkContentState({
+      ...scene, entityIds,
+      ...(options.narrationCorrection ? { startSeconds: before.startSeconds, endSeconds: before.endSeconds } : {}),
+    }));
+    const artwork = sameShot ? before.artwork : options.narrationCorrection
+      ? { status: "pending" as const, review: "unreviewed" as const, versions: before.artwork.versions }
+      : { ...before.artwork, status: "pending" as const, review: "unreviewed" as const };
+    const next = { ...scene, entityIds, artwork };
     return next;
   });
   const active = scenes.filter((scene) => !scene.disabled);
@@ -201,12 +251,18 @@ export async function updateStoredSceneManifest(options: { root: string; story: 
     return updated;
   }
   if (active.some((scene) => !scene.summary || !scene.visualPrompt)) throw new SceneError("Fill in the scene beat and image prompt before enabling a scene");
-  const retimed = retimeScenesToDuration(active, manifest.durationSeconds, options.story.scenes);
+  const previousActive = manifest.scenes.filter(scene => !scene.disabled);
+  const preserveTiming = active.length === previousActive.length && active.every((scene, index) => {
+    const prior = previousActive[index]!;
+    return scene.id === prior.id && scene.startSeconds === prior.startSeconds && scene.endSeconds === prior.endSeconds &&
+      scene.narrationStartWord === prior.narrationStartWord && scene.narrationEndWord === prior.narrationEndWord;
+  });
+  const retimed = options.narrationCorrection || preserveTiming ? active : retimeScenesToDuration(active, manifest.durationSeconds, options.story.scenes);
   await prepareCreatureForms(options.root, options.story.slug, await rebuildStoryBibleBeforeChapter(options.root, options.story.slug, options.chapter+1), scenes, options.chapter);
 
   const byId = new Map(retimed.map((scene) => [scene.id, scene]));
   const nextSceneNumber = Math.max(manifest.nextSceneNumber ?? 1, ...incoming.map((scene) => Number(scene.id.slice(6)) + 1));
-  const updated = sceneManifestSchema.parse({ ...manifest, scenes: scenes.map((scene) => byId.get(scene.id) ?? scene), nextSceneNumber, manuallyEdited: true, manualRevision: manifest.manualRevision + 1, updatedAt: new Date().toISOString() }); await writeArtworkOutputManifest(options.root, options.story.slug, options.chapter, updated); await invalidateAfterSceneEdit(options.root, options.story.slug, options.chapter, paths.chapterMeta, updated); await persistChapterVisualContinuity({ root: options.root, slug: options.story.slug, chapter: options.chapter, manifest: updated }); return updated;
+  const updated = sceneManifestSchema.parse({ ...manifest, timingMethod: preserveTiming ? manifest.timingMethod : "estimated", manualTiming: !preserveTiming || (manifest.manualTiming ?? manifest.manuallyEdited), scenes: scenes.map((scene) => byId.get(scene.id) ?? scene), nextSceneNumber, manuallyEdited: true, manualRevision: manifest.manualRevision + 1, updatedAt: new Date().toISOString() }); await writeArtworkOutputManifest(options.root, options.story.slug, options.chapter, updated); await invalidateAfterSceneEdit(options.root, options.story.slug, options.chapter, paths.chapterMeta, updated, Boolean(options.narrationCorrection)); await persistChapterVisualContinuity({ root: options.root, slug: options.story.slug, chapter: options.chapter, manifest: updated }); return updated;
 }
 
 /** Persist one visual beat without accepting unrelated drafts or structural edits. */
@@ -224,7 +280,7 @@ export async function updateStoredScene(options: { root: string; story: Story; c
   const replacement = sceneSchema.parse({
     ...previous,
     summary: input.summary, startSeconds: input.startSeconds, endSeconds: input.endSeconds,
-    characters: input.characters, entityIds: previous.entityIds ?? [], location: input.location, visualPrompt: input.visualPrompt,
+    characters: input.characters, entityIds: previous.entityIds ?? [], location: input.location, locationEntityId: input.locationEntityId, visualPrompt: input.visualPrompt,
     importance: input.importance, disabled: input.disabled, direction: input.direction,
     overrides: input.overrides, visualChanges: input.visualChanges, creatureGroups: input.creatureGroups,
     videoTreatment: input.videoTreatment,
@@ -264,7 +320,7 @@ export async function previewStoredSceneRegeneration(options: { root: string; st
       schemaName: "chapter_scene_image_prompt_proposal",
       schema: z.object({ visualPrompt: z.string().trim().min(1).max(8000) }).strict(),
       instructions: NARRATIVE_APPEARANCE_POLICY + "\n" + SCENE_STILL_DIRECTION + "\nRewrite only the image prompt for this saved chapter scene. Keep the visual beat, characters, location, importance, narration timing, identities, and saved art direction unchanged. Honor references, wardrobe, negative prompt, and continuity as editorial constraints. Return only visualPrompt.",
-      input: JSON.stringify({ scene: current, visualDirectionContext, sceneNarration: scene.narrationText ?? scene.summary, chapterContext: narration.slice(0, 8000), canonicalEntities: context.canonicalEntities.map((entity) => ({ id: entity.id, name: entity.canonicalName, description: entity.description })) }),
+      input: JSON.stringify({ scene: current, visualDirectionContext, sceneNarration: scene.narrationText ?? scene.summary, surroundingNarration: neighboringNarration(manifest.scenes, scene.id), canonicalEntities: context.canonicalEntities.map((entity) => ({ id: entity.id, name: entity.canonicalName, description: entity.description })) }),
     });
     proposed = { ...current, visualPrompt: result.value.visualPrompt };
   } else {
@@ -304,9 +360,12 @@ export function productionSceneFingerprint(plan: { scenes: Scene[]; [key: string
 }
 export function sceneContentFingerprint(scene: Scene) { return fingerprint(sceneEditableState(scene)); }
 export function sceneEditFingerprint(scene: Scene) { return fingerprint(sceneEditState(scene)); }
-async function invalidateAfterSceneEdit(root: string, slug: string, chapterNumber: number, path: string, manifest: SceneManifest) {
+async function invalidateAfterSceneEdit(root: string, slug: string, chapterNumber: number, path: string, manifest: SceneManifest, narrationCorrected = false) {
   const raw = await readJsonIfExists<Chapter>(path); if (!raw) return;
   const chapter = chapterSchema.parse(raw);
+  if (narrationCorrected && chapter.stages.scenePlanning.status === "complete") {
+    chapter.stages.scenePlanning.outputFingerprint = await fileFingerprint(storyPaths(root, slug, chapterNumber).scenesManifest);
+  }
   chapter.scenes = { total: manifest.scenes.length, generated: manifest.scenes.filter((scene) => scene.artwork.status === "complete").length, approved: manifest.scenes.filter((scene) => scene.artwork.review === "approved").length };
   const artwork = await inspectStageArtifact(root, slug, chapterNumber, "artwork");
   if (artwork.availability === "available") {

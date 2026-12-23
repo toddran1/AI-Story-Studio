@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { artworkFingerprint, generateStoredArtwork, reviewStoredArtwork, referenceAssignmentPrompt, loadApprovedVisualProfileReferences } from "../src/artwork/generator.js";
 import { GeminiImageProvider } from "../src/artwork/gemini-image.provider.js";
 import { OpenAIImageProvider } from "../src/artwork/openai-image.provider.js";
-import { ImageGenerationRequest, ImageProvider } from "../src/artwork/provider.js";
+import { ImageGenerationRequest, ImageProvider, openAIImageSizeOptions } from "../src/artwork/provider.js";
 import {
   assertImageModelCompatible,
   defaultImageModel,
@@ -25,7 +25,7 @@ import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
 import { storyPaths, visualProfileRefPath } from "../src/storage/paths.js";
 import { loadVisualProfiles, saveVisualProfiles } from "../src/visual-canon/profiles.js";
 import { fallbackArtworkDescription, resolveVisualCanonPrompt } from "../src/visual-canon/resolver.js";
-import { loadStoryArtDirection, resolveActiveArtDirection } from "../src/visual-canon/art-direction.js";
+import { createPreset, loadStoryArtDirection, resolveActiveArtDirection, setDefaultPreset } from "../src/visual-canon/art-direction.js";
 import { pricingFor, calculateCost } from "../src/cost/pricing.js";
 import { pngWithDims, testStory } from "./helpers.js";
 
@@ -173,6 +173,22 @@ describe("OpenAI image adapter", () => {
     expect(result.mimeType).toBe("image/png");
     expect(result.revisedPrompt).toBe("revised");
   });
+  it("persists and sends a custom generation size independently of production resolution", async () => {
+    const settings = artworkSettingsSchema.parse({ model: request.model, size: "1280x720", outputResolution: "1440p" });
+    expect(openAIImageSizeOptions(settings.model, "16:9")).toContain(settings.size);
+    expect(openAIImageSizeOptions("gpt-image-1", "16:9")).not.toContain(settings.size);
+    expect(artworkSettingsSchema.safeParse({ provider: "gemini", model: "gemini-3.1-flash-image", size: settings.size }).success).toBe(false);
+    expect(imageNativeTiers(settings.provider, settings.aspectRatio, settings.model, settings.size)).toEqual([
+      { label: "1280x720", width: 1280, height: 720 },
+    ]);
+    const captured: { generate?: unknown; edit?: unknown } = {};
+    const provider = new OpenAIImageProvider("key", 1000, okClient(captured) as any);
+    await provider.generate({ ...request, size: settings.size });
+    await provider.generate({ ...request, size: settings.size, referenceImages: [{ data: PNG_ALT, mimeType: "image/png" }] });
+    expect(captured.generate).toMatchObject({ size: "1280x720" });
+    expect(captured.edit).toMatchObject({ size: "1280x720" });
+    expect(settings.outputResolution).toBe("1440p");
+  });
   it("requests the least restrictive moderation level on generation", async () => {
     const captured: any = {};
     const provider = new OpenAIImageProvider("key", 1000, okClient(captured) as any);
@@ -297,6 +313,32 @@ describe("Gemini image adapter", () => {
 });
 
 describe("artwork routing and provenance", () => {
+  it.each([
+    ["Photorealistic", "an inked anime turnaround"],
+    ["Cinematic anime", "a studio portrait photograph"],
+  ] as const)("uses %s Art Direction with %s as design evidence", async (artStyle, sheetDescription) => {
+    const { root, story } = await fixture({ provider: "gemini", model: "gemini-3.1-flash-image" }, { withCanon: true });
+    const profiles = await loadVisualProfiles(root, story.slug);
+    profiles[ENTITY_ID]!.visualPrompt = `Reference sheet shows ${sheetDescription} and a silver forelock.`;
+    profiles[ENTITY_ID]!.negativePrompt = `no ${artStyle}, no beard`;
+    await saveVisualProfiles(root, story.slug, profiles);
+    const selected = await createPreset(root, story.slug, { name: "Current style", artStyle });
+    await setDefaultPreset(root, story.slug, selected.id);
+    const provider = fakeImages("gemini");
+    await generateStoredArtwork({ root, story, chapter: 1, provider });
+    await generateStoredArtwork({ root, story, chapter: 1, provider, force: true, sceneId: "scene-001",
+      repair: { sourceVersionId: "v1", instruction: "Preserve his silver forelock and correct the posture." } });
+    expect(provider.calls[0]?.referenceImages?.some(image => image.referenceId === "ref-1")).toBe(true);
+    const repaired = provider.calls.at(-1)!;
+    expect(repaired.referenceImages?.[0]?.role).toBe("repair-source");
+    for (const request of [provider.calls[0]!, repaired]) {
+      expect(request.prompt).toContain(`FINAL RENDERING STYLE: Render the entire shot in ${artStyle}`);
+      expect(request.prompt).toContain("silver forelock");
+      expect(request.prompt).toContain("A reference image or a style label in a profile does not select the rendering style.");
+      expect(request.prompt).toContain("PROFILE DESIGN EXCLUSIONS:");
+      expect(request.negativePrompt).not.toContain(`no ${artStyle}`);
+    }
+  });
   it("keeps fallback artwork identity concise when the Story Bible has accumulated plot history", () => {
     const description = [
       "A young academy classmate of Li Chen from a wealthy family.",
@@ -329,7 +371,8 @@ describe("artwork routing and provenance", () => {
       { entityId: ENTITY_ID, entityName: "Li Chen", referenceId: "ref-1", role: "face_portrait" },
     ]);
     expect(loaded.available).toBe(2);
-    expect(referenceAssignmentPrompt(resolved, [...loaded.images, { data: PNG_ALT, mimeType: "image/png", sourceKind: "continuity" }])).toContain("Reference image 2 is scene continuity");
+    expect(referenceAssignmentPrompt(resolved, [...loaded.images, { data: PNG_ALT, mimeType: "image/png", sourceKind: "continuity" }]))
+      .toContain("Reference image 2 is a continuity reference for stable setting and design. Use the current shot for staging, pose, lighting, and effects.");
     const images = fakeImages("gemini");
     await generateStoredArtwork({ root, story, chapter: 1, provider: images, sceneId: manifest.scenes[0]!.id, allowUnprofiledEntityIds: [fallbackId] });
     const request = images.calls[0]!;

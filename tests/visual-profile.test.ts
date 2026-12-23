@@ -20,6 +20,7 @@ import {
   applyVisualProfileProposal,
   inspectVisualProfile,
   proposeMissingVisualDetails,
+  proposeCreatureFormDetails,
   resolveVisualProfileConflict,
   visualProfileProposalResponseSchema,
 } from "../src/visual-canon/completion.js";
@@ -79,6 +80,26 @@ describe("Visual Entity Profiles", () => {
 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("grounds a form draft in the selected state and source without saving or approving it", async () => {
+    const bible = emptyStoryBible();
+    bible.canonicalEntities.push(canonicalEntitySchema.parse({ id: entityId, type: "concept",
+      sourceBucket: "creatures", canonicalName: "Goblin", description: "A small green creature",
+      firstAppearance: 1, lastKnownAppearance: 1 }));
+    const form = { id: "dead", name: "Dead goblin", state: "dead" as const, status: "draft" as const,
+      appearance: "", visualPrompt: "", referenceIds: [], sourceExcerpts: ["The fallen goblin lay motionless."] };
+    const fields = { appearance: "Motionless, with green skin", visualPrompt: "A fallen goblin", negativePrompt: "Upright posture" };
+    const generateStructured = vi.fn(async ({ input }: { input: string }) => {
+      expect(JSON.parse(input)).toMatchObject({ form: { state: "dead", sourceExcerpts: form.sourceExcerpts },
+        canonicalEntity: { name: "Goblin", description: "A small green creature" } });
+      return { value: fields };
+    });
+    const before = await getVisualProfile(root, slug, entityId);
+    await expect(proposeCreatureFormDetails(root, slug, bible, entityId, form,
+      { name: "openai", generateStructured } as any, { provider: "openai", model: "fake" })).resolves.toEqual(fields);
+    expect(generateStructured).toHaveBeenCalledOnce();
+    expect(await getVisualProfile(root, slug, entityId)).toEqual(before);
   });
 
   it("applies an unsaved draft proposal after time passes but rejects actual edits", async () => {

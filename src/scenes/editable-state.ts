@@ -10,6 +10,7 @@ export function sceneEditableState(scene: Scene) {
     ...(scene.creatureGroups?.length ? { creatureGroups: scene.creatureGroups } : {}),
     entityIds: scene.entityIds ?? [],
     location: scene.location,
+    ...(scene.locationEntityId ? { locationEntityId: scene.locationEntityId } : {}),
     visualPrompt: scene.visualPrompt,
     importance: scene.importance,
     disabled: scene.disabled ?? false,

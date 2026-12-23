@@ -178,7 +178,7 @@ function unsupportedRoleCast(scene: Scene, entities: CanonicalEntity[]) {
     if (containsIdentityRendering(prompt, entity.canonicalName)) cast.set(entity.id, entity);
   }
   return [...cast.values()].flatMap(entity => {
-    if (entity.type !== "character" || identityNames(entity).some(name => containsIdentityRendering(passage, name))) return [];
+    if (entity.type !== "character" || scene.characters.includes(entity.id) || identityNames(entity).some(name => containsIdentityRendering(passage, name))) return [];
     const titles = [entity.canonicalName, entity.originalName, ...entity.aliases].filter(isSharedCharacterTitle);
     const relevant = mentions.find(mention => titles.some(title => roleKey(title) === roleKey(mention.title)));
     return [{ name: entity.canonicalName, title: (relevant ?? mentions[0]!).title.replace(/^the\s+/iu, "") }];
@@ -195,7 +195,10 @@ export function prepareRoleCastDraft(scene: Scene, entities: CanonicalEntity[]) 
   const narrated = titleMentions(passage);
   const depicted = titleMentions(`${scene.summary}\n${scene.visualPrompt}\n${scene.overrides?.customVisualPrompt ?? ""}`);
   const named = new Set(resolveVisualEntities(scene.characters, entities).map(entity => entity.id));
+  const selectedTitles = new Set(entities.filter(entity => scene.characters.includes(entity.id))
+    .flatMap(entity => [entity.canonicalName, ...entity.aliases]).filter(isSharedCharacterTitle).map(roleKey));
   const missingTitles = narrated.filter(mention => depicted.some(item => roleKey(mention.title) === roleKey(item.title)) &&
+    !selectedTitles.has(roleKey(mention.title)) &&
     !scene.characters.some(label => roleKey(label) === roleKey(mention.title)) &&
     !explicitTitleHolders(passage, mention.title, entities, narrated).some(entity => named.has(entity.id)));
   if (!guesses.length && !missingTitles.length) return scene;

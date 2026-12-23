@@ -1,3 +1,4 @@
+import { alignmentAudioFingerprint } from "../src/alignment/chapter-alignment.js";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,14 @@ import { sceneImagePath, storyPaths } from "../src/storage/paths.js";
 import { buildVideoArgs, VideoProcessor } from "../src/video/renderer.js";
 import { renderStoredChapterVideo } from "../src/video/chapter-video.js";
 import { testStory } from "./helpers.js";
+import { sceneNarrationIssues } from "../src/scenes/narration-spans.js";
+import { fingerprint } from "../src/utils/hash.js";
+import { tokenizeNarration } from "../src/alignment/quality.js";
+import { CONTEMPORARY_US_URBAN_FANTASY } from "../src/domain/art-direction.js";
+import { createPreset, setDefaultPreset } from "../src/visual-canon/art-direction.js";
+import { emptyStoryBible } from "../src/domain/story-bible.js";
+import { planVisualScenes } from "../src/scenes/planner.js";
+
 
 const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 
@@ -29,6 +38,91 @@ class CaptureVideo implements VideoProcessor { readonly version = "capture-video
 async function fixture() { const root = await mkdtemp(join(tmpdir(), "story-scenes-")); const story = testStory(); const paths = storyPaths(root, story.slug, 1); const now = new Date().toISOString(); const complete = { status: "complete" as const, fingerprint: "input", outputFingerprint: "output" }; const chapter = chapterSchema.parse({ chapter: 1, originalTitle: "The Observatory", sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage, counts: { originalCharacters: 50, englishWords: 20, narrationWords: 18 }, createdAt: now, updatedAt: now, stages: { ingestion: complete, translation: complete, narration: complete, qa: complete, storyBible: complete, tts: complete, audioMastering: complete, subtitles: { status: "pending" }, scenePlanning: { status: "pending" }, artwork: { status: "pending" }, video: { status: "pending" } }, audio: { durationSeconds: 30, codec: "mp3", container: "mp3" } }); await atomicWriteJson(paths.chapterMeta, chapter); await atomicWrite(paths.narration, "Mara entered the old observatory. Above her, a map of blue stars awakened."); await atomicWrite(paths.audio, Buffer.from("mastered")); return { root, story, paths }; }
 
 describe("scene planning", () => {
+  it("rejects collapsed narration and anchors assigned to a different beat", () => {
+    const scenes = [
+      { startSeconds: 0, endSeconds: 20, narrationStartWord: 0, narrationEndWord: 67,
+        narrationText: "Mara opens the door. The crowd goes quiet.", narrationAnchor: "the tower goes dark" },
+      { startSeconds: 20, endSeconds: 30, narrationStartWord: 67, narrationEndWord: 68, narrationText: "the" },
+      { startSeconds: 30, endSeconds: 40, narrationStartWord: 68, narrationEndWord: 69, narrationText: "end" },
+    ];
+    expect(sceneNarrationIssues(scenes)).toEqual([
+      expect.stringContaining("within its assigned words"),
+      expect.stringContaining("1 narration words to 10.0 seconds"),
+      expect.stringContaining("1 narration words to 10.0 seconds"),
+    ]);
+  });
+  it.each(["chapter", "summary"] as const)("reallocates collapsed slots during %s scene review", async sourceType => {
+    const story = testStory();
+    const passages = [
+      "Mara enters the observatory. She pauses beneath the telescope and waits as the door closes behind her. A clock ticks steadily.",
+      "The astronomer opens the star map. Bearings etch themselves onto the disk while tiny lights travel along the rim and into the dark.",
+      "Mara lifts the brass lens. Reflected light forms a bright line across the bench and points directly up between the stone rafters.",
+      "The tower lamp goes dark. The astronomer shuts the window as clouds pass by and the last of the evening light fades.",
+    ];
+    const narration = passages.join(" ");
+    const words = tokenizeNarration(narration);
+    const starts = passages.map((_, index) => tokenizeNarration(passages.slice(0, index).join(" ")).length);
+    const anchors = ["Mara enters the observatory.", "The astronomer opens the star map.", "Mara lifts the brass lens.", "The tower lamp goes dark."];
+    const provider = new SceneLLM();
+    provider.generateStructured = async request => {
+      provider.calls.push(request);
+      const fixed = provider.calls.length === 3;
+      if (fixed) expect(request.instructions).toContain("Locate the quoted action evidence first");
+      const proposed = fixed ? starts : [0, words.length - 3, words.length - 2, words.length - 1];
+      return { value: request.schema.parse({ scenes: proposed.map((start, i) => ({
+        summary: anchors[i], visualPrompt: `Still frame ${i + 1} showing the observatory action.`,
+        startSeconds: 10 * i, endSeconds: 10 * (i + 1),
+        narrationStartWord: start, narrationEndWord: proposed[i + 1] ?? words.length,
+        narrationAnchor: anchors[i],
+      })) }) };
+    };
+    const result = await planVisualScenes(provider, story.pipeline.scenePlanner, {
+      sourceType, sourceId: "fixture", sourceLabel: "Observatory", narration, durationSeconds: 40,
+      bible: emptyStoryBible(), settings: story.scenes, targetSceneCount: 4, exactSceneCount: true, reviewDraft: true,
+    });
+    expect(result.value.scenes.map(scene => scene.narrationStartWord)).toEqual(starts);
+    expect(result.warnings).toContain("Scene review corrected narration grounding and boundaries.");
+    expect(provider.calls).toHaveLength(3);
+  });
+  it("rejects an unsupported narration anchor during artwork preflight before the provider runs", async () => {
+    const { root, story, paths } = await fixture();
+    const result = await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    result.manifest.scenes[0]!.narrationAnchor = "Mara climbs the clock tower";
+    await atomicWriteJson(paths.scenesManifest, result.manifest);
+    const provider = new FakeImages();
+    await expect(generateStoredArtwork({ root, story, chapter: 1, provider })).rejects.toThrow("scene plan needs narration review");
+    expect(provider.calls).toHaveLength(0);
+  });
+  it("saves an anchored timing correction without replacing the approved image versions", async () => {
+    const { root, story, paths } = await fixture();
+    await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    await generateStoredArtwork({ root, story, chapter: 1, provider: new FakeImages() });
+    await reviewStoredArtwork({ root, story, chapter: 1, sceneId: "scene-001", review: "approved" });
+    const before = JSON.parse(await readFile(paths.scenesManifest, "utf8")) as SceneManifest;
+    const revised = [
+      { ...before.scenes[0]!, startSeconds: 0, endSeconds: 14, narrationStartWord: 0, narrationEndWord: 5,
+        narrationText: "Mara entered the old observatory.", narrationAnchor: "Mara entered the old observatory." },
+      { ...before.scenes[1]!, startSeconds: 14, endSeconds: 30, narrationStartWord: 5, narrationEndWord: 13,
+        narrationText: "Above her, a map of blue stars awakened.", narrationAnchor: "a map of blue stars awakened." },
+    ];
+    const after = await updateStoredSceneManifest({ root, story, chapter: 1, scenes: revised,
+      narrationCorrection: { expectedManifestFingerprint: fingerprint(before) } });
+    expect(after.scenes.map(scene => scene.startSeconds)).toEqual([0, 14]);
+    expect(after.scenes[0]!.artwork).toEqual(before.scenes[0]!.artwork);
+    expect(after.scenes[1]!.artwork.versions).toEqual(before.scenes[1]!.artwork.versions);
+  });
+  it("uses a selected visual setting preset in scene planning and live-action rendering", async () => {
+    const { root, story } = await fixture();
+    const preset = await createPreset(root, story.slug, CONTEMPORARY_US_URBAN_FANTASY);
+    await setDefaultPreset(root, story.slug, preset.id);
+    const planner = new SceneLLM();
+    await planStoredScenes({ root, story, chapter: 1, provider: planner });
+    expect(planner.calls[0]?.input).toContain("use contemporary U.S. locations");
+    const artwork = new FakeImages();
+    await generateStoredArtwork({ root, story, chapter: 1, provider: artwork });
+    expect(artwork.calls[0]?.prompt).toContain("Render one believable live-action still");
+    expect(artwork.calls[0]?.prompt).toContain("use contemporary U.S. locations");
+  });
   it("normalizes structured scenes into full, non-overlapping chapter coverage", () => { const story = testStory(); const scenes = normalizeSceneTiming([{ summary: "A", startSeconds: 2, endSeconds: 10, characters: [], visualPrompt: "A", importance: "standard", location: undefined }, { summary: "B", startSeconds: 14, endSeconds: 20, characters: [], visualPrompt: "B", importance: "major", location: undefined }], 30, story.scenes); validateSceneCoverage(scenes, 30); expect(scenes[0]!.startSeconds).toBe(0); expect(scenes.at(-1)!.endSeconds).toBe(30); expect(scenes[1]!.startSeconds).toBe(scenes[0]!.endSeconds); });
   it("enforces configured scene duration bounds", () => { const story = testStory(); const raw = [{ summary: "A", startSeconds: 0, endSeconds: 60, characters: [], visualPrompt: "A", importance: "standard" as const, location: undefined }]; expect(() => normalizeSceneTiming(raw, 60, story.scenes)).toThrow("at least 2"); expect(() => validateSceneCoverage([{ ...raw[0]!, id: "scene-001", artwork: { status: "pending", review: "unreviewed", versions: [] }, entityIds: [] }], 60, story.scenes)).toThrow("maximum"); });
   it("derives contiguous enabled timelines without changing stored scene timing", async () => {
@@ -54,6 +148,43 @@ describe("scene planning", () => {
     expect(oneEnabled).toHaveLength(1);
     expect(oneEnabled[0]).toMatchObject({ startSeconds: 0, endSeconds: 60 });
   });
+  it("keeps verified spoken cuts even when a shot exceeds the estimated pacing limit", async () => {
+    const { root, story, paths } = await fixture();
+    story.scenes.maximumDurationSeconds = 20;
+    const narration = await readFile(paths.narration, "utf8");
+    const words = tokenizeNarration(narration).map((text, index) => {
+      const start = index < 5 ? index : 24 + (index - 5) * 0.5;
+      return { text, start, end: start + 0.2, confidence: 1, matched: true };
+    });
+    await atomicWriteJson(paths.alignment, {
+      version: 1, chapter: 1, mode: "aligned", engine: "test", engineVersion: "1",
+      createdAt: new Date().toISOString(), audioFingerprint: await alignmentAudioFingerprint(paths.audio),
+      narrationFingerprint: fingerprint(narration), inputFingerprint: "test",
+      metrics: { matchedWordPercentage: 100, matchedWordCount: words.length, unmatchedWordCount: 0,
+        alignmentDurationSeconds: 29, audioDurationSeconds: 30, maximumGapSeconds: 0 }, words,
+    });
+    const provider = new SceneLLM();
+    const { manifest } = await planStoredScenes({ root, story, chapter: 1, provider });
+    expect(manifest.timingMethod).toBe("aligned");
+    const cutWord = manifest.scenes[1]!.narrationStartWord!;
+    expect(manifest.scenes[0]!.endSeconds).toBe(words[cutWord]!.start);
+    expect(manifest.scenes[0]!.endSeconds).toBeGreaterThan(20);
+    expect(manifest.scenes[1]!.endSeconds).toBe(30);
+  });
+
+  it("uses the next chapter as context in drafting and review without adding a call", async () => {
+    const { root, story } = await fixture();
+    const next = storyPaths(root, story.slug, 2);
+    await atomicWrite(next.english, "The next morning, the telescope was gone.");
+    const provider = new SceneLLM();
+    const result = await planStoredScenes({ root, story, chapter: 1, provider });
+    expect(provider.calls).toHaveLength(2);
+    for (const call of provider.calls) {
+      expect(call.input).toContain('"chapter":2,"position":"after","excerpt":"The next morning, the telescope was gone."');
+    }
+    expect(result.manifest.scenes.map(scene => scene.narrationText).join(" ")).not.toContain("the telescope was gone");
+  });
+
   it("uses canonical Story Bible context and reuses its planning fingerprint", async () => { const { root, story } = await fixture(); const provider = new SceneLLM(); const first = await planStoredScenes({ root, story, chapter: 1, provider }); const second = await planStoredScenes({ root, story, chapter: 1, provider }); expect(first.reused).toBe(false); expect(second.reused).toBe(true); expect(provider.calls).toHaveLength(2); expect(provider.calls[1].input).toContain("DRAFT SCENES TO REVIEW"); expect(provider.calls[0].input).toContain("CANONICAL STORY BIBLE"); expect(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a", story.scenes, "openai", "two")); expect(scenePlanningFingerprint("n", "b", "a1", story.scenes, "openai", "one")).not.toBe(scenePlanningFingerprint("n", "b", "a2", story.scenes, "openai", "one")); });
   it("uses the saved scene count when regenerating without a count override", async () => {
     const { root, story } = await fixture();
@@ -85,6 +216,83 @@ describe("scene planning", () => {
     };
     await expect(planStoredScenes({ root, story, chapter: 1, provider })).resolves.toMatchObject({ reused: false });
     expect(stages).toEqual(["draft", "review", "review"]);
+  });
+  it("identifies a copied narration prompt and rejects it if review leaves it intact", async () => {
+    const { root, story, paths } = await fixture();
+    const copied = await readFile(paths.narration, "utf8");
+    const provider = new SceneLLM();
+    const generate = provider.generateStructured.bind(provider);
+    provider.generateStructured = async request => {
+      const response = await generate(request);
+      if (request.input.includes("DRAFT SCENES TO REVIEW")) {
+        expect(request.input).toContain('"copiedNarrationPrompt":true');
+      }
+      response.value.scenes[0].visualPrompt = copied;
+      return response;
+    };
+    await expect(planStoredScenes({ root, story, chapter: 1, provider })).rejects.toThrow("copies the narration");
+  });
+  it("keeps the automatic draft when review tries to change the scene count", async () => {
+    const { root, story } = await fixture();
+    const provider = new SceneLLM();
+    const generate = provider.generateStructured.bind(provider);
+    provider.generateStructured = async request => {
+      const response = await generate(request);
+      if (!request.input.includes("DRAFT SCENES TO REVIEW")) return response;
+      expect(request.instructions).toContain("Return exactly 2 scenes");
+      return { value: request.schema.parse({ scenes: response.value.scenes.slice(0, 1) }) };
+    };
+    const result = await planStoredScenes({ root, story, chapter: 1, provider });
+    expect(result.manifest.scenes.map(scene => scene.summary)).toEqual(["Mara enters the observatory.", "The star map ignites."]);
+    expect(result.warnings).toContain("Scene review returned a different scene count. Kept the 2-scene draft.");
+    expect(provider.calls).toHaveLength(2);
+  });
+  it.each([true, false])("applies a boundary correction only when it covers narration (valid=%s)", async valid => {
+    const { root, story } = await fixture();
+    const provider = new SceneLLM();
+    const generate = provider.generateStructured.bind(provider);
+    provider.generateStructured = async request => {
+      const response = await generate(request);
+      const scenes = response.value.scenes;
+      const review = request.input.includes("DRAFT SCENES TO REVIEW");
+      if (review) expect(request.input).toContain("assignedNarration");
+      scenes[0].narrationStartWord = 0;
+      scenes[0].narrationEndWord = review ? 5 : 7;
+      scenes[1].narrationStartWord = review ? (valid ? 5 : 6) : 7;
+      scenes[1].narrationEndWord = 13;
+      if (review) scenes[0].visualPrompt = "Revised observatory shot";
+      return response;
+    };
+    const { manifest, warnings } = await planStoredScenes({ root, story, chapter: 1, provider });
+    expect(manifest.scenes[0]).toMatchObject({
+      narrationEndWord: valid ? 5 : 7,
+      visualPrompt: valid ? "Revised observatory shot" : "Mara beneath the brass telescope",
+    });
+    expect(manifest.scenes[1]?.narrationStartWord).toBe(manifest.scenes[0]?.narrationEndWord);
+    expect(manifest.scenes[1]?.narrationEndWord).toBe(13);
+    expect(provider.calls).toHaveLength(valid ? 2 : 3);
+    if (!valid) expect(warnings).toContain("Scene review returned invalid narration boundaries and could not preserve the original spans on retry. Kept the draft.");
+  });
+  it("accepts shot improvements when a bounded retry keeps the original narration partition", async () => {
+    const { root, story } = await fixture();
+    const provider = new SceneLLM();
+    const generate = provider.generateStructured.bind(provider);
+    provider.generateStructured = async request => {
+      const response = await generate(request);
+      const [first, second] = response.value.scenes;
+      const fixed = request.instructions.includes("Keep every supplied draft word span exactly");
+      const review = request.input.includes("DRAFT SCENES TO REVIEW");
+      Object.assign(first, {
+        narrationStartWord: 0, narrationEndWord: 7,
+        ...(review ? { visualPrompt: "Mara looks up at the brass telescope through the open hatch." } : {}),
+      });
+      Object.assign(second, { narrationStartWord: review && !fixed ? 8 : 7, narrationEndWord: 13 });
+      return response;
+    };
+    const result = await planStoredScenes({ root, story, chapter: 1, provider });
+    expect(result.manifest.scenes[0]).toMatchObject({ narrationEndWord: 7, visualPrompt: expect.stringContaining("open hatch") });
+    expect(result.warnings).toContain("Scene review returned invalid narration boundaries. Reviewed again using the original scene spans.");
+    expect(provider.calls).toHaveLength(3);
   });
   it("keeps manual edits as the image-generation source of truth", async () => { const { root, story } = await fixture(); const result = await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() }); const scenes = structuredClone(result.manifest.scenes); scenes[0]!.visualPrompt = "A manually art-directed brass observatory"; const updated = await updateStoredSceneManifest({ root, story, chapter: 1, scenes }); expect(updated.manuallyEdited).toBe(true); expect(updated.manualRevision).toBe(1); expect(updated.scenes[0]!.visualPrompt).toContain("manually art-directed"); expect(updated.scenes[0]!.artwork.status).toBe("pending"); });
   it("saves only the selected chapter scene and rejects an outdated draft", async () => {
@@ -204,7 +412,7 @@ describe("scene planning", () => {
   it("documents per-scene fields, the importance rubric, and subtitle timing usage", () => {
     // Bumped to v3: the planner schema gained visualChanges and the
     // instructions gained the PREVIOUS VISUAL CONTINUITY contract.
-    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v21-visible-staging");
+    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v29-shot-consistency");
     expect(scenePlannerInstructions).toMatch(/summary.*characters.*location/s);
     expect(scenePlannerInstructions).toMatch(/major for a pivotal set-piece.*standard for a normal story beat.*transition for connective/s);
     expect(scenePlannerInstructions).toMatch(/OPTIONAL SUBTITLE TIMING is provided, use it/i);

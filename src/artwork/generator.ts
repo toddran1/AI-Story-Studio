@@ -36,15 +36,16 @@ import { FfmpegLanczosUpscaler } from "./ffmpeg-lanczos.upscaler.js";
 import { loadEnvironment } from "../config/env.js";
 import { artworkPreflightBlockMessage, inspectArtworkVisualPreflight } from "../visual-canon/preflight.js";
 import { enabledProductionScenes } from "../scenes/production.js";
+import { sceneNarrationIssues } from "../scenes/narration-spans.js";
 
 /** Reference images establish recognizable identity only. They must never
  * silently override temporary state described by the current scene. */
 export const REFERENCE_USAGE_INSTRUCTION =
-  "REFERENCE USAGE: Use design references only for their assigned identity, setting, or permanent traits. Do not copy conflicting clothing, shoes, accessories, weapons, equipment, pose, expression, injury state, dirt, damage, or environment from a reference image. Follow CURRENT VISUAL CONTINUITY, SCENE BEAT, SCENE DIRECTION, and SCENE OVERRIDES for this artwork.";
+  "REFERENCE USAGE: Use each reference for its assigned design evidence. Preserve recognizable characters, established features and relevant geography. Translate stylized proportions, marks, surfaces and materials into the requested medium. Do not inherit a sheet's linework, rendering technique, background styling, palette treatment, lighting, or layout. Do not copy conflicting clothing, props, pose, expression, or temporary state. Follow CURRENT SHOT REQUIREMENTS and CURRENT VISUAL CONTINUITY for what is visible, worn, held or happening.";
 
 // Bump when shared Visual Canon prompt semantics change. This intentionally
 // makes old artwork eligible for regeneration without touching story text.
-const VISUAL_CANON_ARTWORK_VERSION = "visual-canon-v4-mixed-cast";
+const VISUAL_CANON_ARTWORK_VERSION = "visual-canon-v5-reference-style-priority";
 
 /** Keep the final instruction close to the provider request's end, where a
  * mixed cast and a strong single-person reference otherwise invite cloning. */
@@ -66,15 +67,30 @@ export function referenceAssignmentPrompt(resolved: ResolvedSceneVisualPrompt, i
   const characters = resolved.resolvedEntities.filter((entity) => entity.type === "character");
   if (!images.length && characters.length < 2) return "";
   const lines = images.map((image, index) => image.role === "repair-source"
-    ? `Reference image ${index + 1} is the source frame to edit.`
+    ? `Reference image ${index + 1} is the source frame to edit. Retain its relevant content and apply the current requested visual style.`
     : image.sourceKind === "visual-profile" && image.entityId
-    ? `Reference image ${index + 1} depicts ${image.entityName} only; apply its identity traits only to ${image.entityName}.`
-    : `Reference image ${index + 1} is scene continuity, not a character identity reference.`);
+    ? resolved.resolvedEntities.some(entity => entity.entityId === image.entityId && entity.type !== "character")
+      ? `Reference image ${index + 1} supplies design details for ${image.entityName} only. Use the selected Art Direction for its treatment in the current shot.`
+      : `Reference image ${index + 1} depicts ${image.entityName} only; apply its identity traits only to ${image.entityName}.`
+    : `Reference image ${index + 1} is a continuity reference for stable setting and design. Use the current shot for staging, pose, lighting, and effects.`);
   for (const character of characters) {
     const indexes = images.flatMap((image, index) => image.sourceKind === "visual-profile" && image.entityId === character.entityId ? [index + 1] : []);
     lines.push(`${character.name}: ${indexes.length ? `character reference image${indexes.length === 1 ? "" : "s"} ${indexes.join(", ")} only` : "no character reference image; use only their own Story Bible or approved profile description"}.`);
   }
   return `CHARACTER REFERENCE ASSIGNMENT:\n${lines.join("\n")}`;
+}
+
+export function composeReferencedScenePrompt(resolved: ResolvedSceneVisualPrompt, images: ImageReferenceImage[]) {
+  const medium = resolved.renderingMedium;
+  const style = medium && medium !== "Custom" ? `${medium}, as specified in STORY ART DIRECTION`
+    : medium ? "the custom STORY ART DIRECTION" : "the style specified for the current shot";
+  return [
+    resolved.prompt,
+    referenceAssignmentPrompt(resolved, images),
+    images.some(image => image.role !== "repair-source") && REFERENCE_USAGE_INSTRUCTION,
+    mixedCastIdentityPrompt(resolved, images),
+    images.length && `FINAL RENDERING STYLE: Render the entire shot in ${style}. Redraw supplied designs in that visual language. A reference image or a style label in a profile does not select the rendering style.`,
+  ].filter(Boolean).join("\n\n");
 }
 
 export function characterReferenceProvenance(images: ImageReferenceImage[]) {
@@ -93,6 +109,66 @@ export function needsProductionDerivative(story: Story): boolean {
 
 export function resolveUpscaler(provided?: ImageUpscaler, engine: "ffmpeg-lanczos" | "local-realesrgan" = "ffmpeg-lanczos"): ImageUpscaler {
   return provided ?? (engine === "ffmpeg-lanczos" ? new FfmpegLanczosUpscaler() : createLocalUpscaler(loadEnvironment()));
+}
+
+/** Resolve the same chapter frame for image generation and production review. */
+export async function loadChapterArtworkFrames(options: {
+  root: string; story: Story; chapter: number; allowUnprofiledEntityIds?: string[];
+}, manifest: SceneManifest) {
+  const paths = storyPaths(options.root, options.story.slug, options.chapter);
+  const bible = await loadStoryBibleWithCanonicalOverlay(options.root, options.story.slug);
+
+  const artDirectionConfig = await loadStoryArtDirection(options.root, options.story.slug);
+  const visualProfiles = await loadVisualProfiles(options.root, options.story.slug);
+
+  // Recompute-on-read visual continuity: manifest deltas + previous handoff +
+  // manual overlay. Textual continuity joins the prompt; approved prior artwork
+  // may join the reference images. Never blocks generation.
+  const continuity = await resolveChapterVisualContinuity({
+    root: options.root,
+    slug: options.story.slug,
+    chapter: options.chapter,
+    manifest,
+    contentFingerprints: Object.fromEntries(manifest.scenes.map((scene) => [scene.id, sceneContentFingerprint(scene)])),
+  });
+  const continuityByScene = new Map(continuity.resolved.perScene.map((entry) => [entry.sceneId, entry]));
+
+  const reveals = await loadIdentityReveals(options.root, options.story.slug);
+  const currentReveals = activeIdentityReveals(reveals, options.chapter);
+  const revealNarration = reveals.length ? await readFile(paths.narration, "utf8") : "";
+  verifyNarrationReveal(revealNarration, currentReveals, options.chapter);
+  const revealAlignment = currentReveals.some(link => link.revealChapter === options.chapter)
+    ? await readRevealAlignment(options.root, options.story.slug, options.chapter, revealNarration) : undefined;
+  const roleAssignments = await loadRoleAssignments(options.root, options.story.slug);
+  return (scene: Scene) => {
+    const hidden = verifySceneReveal(scene, revealNarration, reveals, options.chapter, revealAlignment);
+    const sceneBible = scopeIdentityBible(bible, hidden);
+    const sceneProfiles = hidden.length
+      ? Object.fromEntries(Object.entries(visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
+      : visualProfiles;
+    const castDraft = prepareRoleCastDraft(scene, sceneBible.canonicalEntities);
+    const roleCast = bindSceneRoles(scene, sceneBible.canonicalEntities, roleAssignments, options.chapter);
+    if (roleCast.unresolved.length) return { roleCast };
+    const activePreset = resolveActiveArtDirection(artDirectionConfig, scene.overrides?.artDirectionPresetId);
+    const inherited = continuityByScene.get(scene.id);
+    const sceneContinuity = hidden.length ? undefined : hasRoleCast(castDraft)
+      ? scopeRoleContinuity(inherited, roleCast.scene, sceneBible.canonicalEntities) : inherited;
+    const continuityText = sceneContinuity ? renderSceneContinuity(sceneContinuity) : undefined;
+    const resolved = resolveVisualCanonPrompt({
+      scene: roleCast.scene,
+      story: options.story,
+      bible: sceneBible,
+      artDirection: activePreset,
+      visualProfiles: sceneProfiles,
+      visualContinuity: continuityText,
+      frameState: sceneContinuity?.endState,
+      allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
+      chapter: options.chapter,
+    });
+    const verifyReveal = (prompt: string) => verifySceneReveal({ ...scene, visualPrompt: prompt }, revealNarration, reveals, options.chapter, revealAlignment);
+    const verifyCastPrompt = (prompt: string) => verifyRoleArtworkPrompt(roleCast, sceneBible.canonicalEntities, prompt);
+    return { resolved, roleCast, castDraft, sceneContinuity, verifyReveal, verifyCastPrompt, sceneBible, hidden };
+  };
 }
 
 export async function generateStoredArtwork(options: {
@@ -116,6 +192,8 @@ export async function generateStoredArtwork(options: {
   const manifest = sceneManifestSchema.parse(raw);
   const enabledScenes = enabledProductionScenes(manifest.scenes);
   if (!enabledScenes.length) throw new ArtworkError(`Chapter ${options.chapter} has no enabled scenes for artwork production`);
+  const narrationIssue = sceneNarrationIssues(enabledScenes)[0];
+  if (narrationIssue) throw new ArtworkError(`Chapter ${options.chapter} scene plan needs narration review. ${narrationIssue}`);
 
   if (options.provider.name !== options.story.artwork.provider) {
     throw new ArtworkError(
@@ -131,23 +209,6 @@ export async function generateStoredArtwork(options: {
   const warnings: string[] = [];
   if (stageFreshness(chapter, "scenePlanning") === "stale") warnings.push(stalePrerequisiteWarning("scenePlanning"));
   if (warnings.length) options.onProgress?.({ type: "artwork.prerequisites", chapter: options.chapter, warnings });
-
-  const bible = await loadStoryBibleWithCanonicalOverlay(options.root, options.story.slug);
-
-  const artDirectionConfig = await loadStoryArtDirection(options.root, options.story.slug);
-  const visualProfiles = await loadVisualProfiles(options.root, options.story.slug);
-
-  // Recompute-on-read visual continuity: manifest deltas + previous handoff +
-  // manual overlay. Textual continuity joins the prompt; approved prior artwork
-  // may join the reference images. Never blocks generation.
-  const continuity = await resolveChapterVisualContinuity({
-    root: options.root,
-    slug: options.story.slug,
-    chapter: options.chapter,
-    manifest,
-    contentFingerprints: Object.fromEntries(manifest.scenes.map((scene) => [scene.id, sceneContentFingerprint(scene)])),
-  });
-  const continuityByScene = new Map(continuity.resolved.perScene.map((entry) => [entry.sceneId, entry]));
 
   // Migrate any legacy scenes without versions array
   const legacyMigrations = new Set<string>();
@@ -189,18 +250,12 @@ export async function generateStoredArtwork(options: {
   if (requested && requestedScenes.length !== requested.size) throw new ArtworkError("One or more selected scenes were not found");
   const skippedDisabledSceneIds = requestedScenes.filter((scene) => scene.disabled).map((scene) => scene.id);
   const selected = enabledProductionScenes(requestedScenes);
-  const reveals = await loadIdentityReveals(options.root, options.story.slug);
-  const currentReveals = activeIdentityReveals(reveals, options.chapter);
-  const revealNarration = reveals.length ? await readFile(paths.narration, "utf8") : "";
-  verifyNarrationReveal(revealNarration, currentReveals, options.chapter);
-  const revealAlignment = currentReveals.some(link => link.revealChapter === options.chapter)
-    ? await readRevealAlignment(options.root, options.story.slug, options.chapter, revealNarration) : undefined;
+  const resolveFrame = await loadChapterArtworkFrames(options, manifest);
   if (skippedDisabledSceneIds.length) warnings.push(`Skipped disabled scene${skippedDisabledSceneIds.length === 1 ? "" : "s"}: ${skippedDisabledSceneIds.join(", ")}`);
 
   if (options.repair && (!options.sceneId || options.sceneIds)) throw new ArtworkError("Targeted repair requires exactly one scene");
   const candidates: Array<{
     scene: Scene;
-    prompt: string;
     resolved: ResolvedSceneVisualPrompt;
     refs: Awaited<ReturnType<typeof loadCharacterVisualReferences>>;
     continuityReference?: VisualContinuityReferenceDecision;
@@ -209,42 +264,21 @@ export async function generateStoredArtwork(options: {
     inputFingerprint: string;
     castFingerprint?: string;
     verifyCastPrompt: (prompt: string) => void;
+    verifyReveal: (prompt: string) => void;
   }> = [];
 
   const needsCastReview = new Map<string, readonly SceneCastRequest[]>();
-  const roleAssignments = await loadRoleAssignments(options.root, options.story.slug);
   for (const scene of selected) {
-    const hidden = verifySceneReveal(scene, revealNarration, reveals, options.chapter, revealAlignment);
-    const sceneBible = scopeIdentityBible(bible, hidden);
-    const sceneProfiles = hidden.length
-      ? Object.fromEntries(Object.entries(visualProfiles).filter(([id, profile]) => !showsHiddenIdentity({ id, profile }, hidden)))
-      : visualProfiles;
-    const castDraft = prepareRoleCastDraft(scene, sceneBible.canonicalEntities);
-    const roleCast = bindSceneRoles(scene, sceneBible.canonicalEntities, roleAssignments, options.chapter);
-    if (roleCast.unresolved.length) {
-      if (!options.dryRun) requireVerifiedSceneRoles(scene, roleCast.unresolved, options.chapter);
-      needsCastReview.set(scene.id, roleCast.requests);
+    const frame = resolveFrame(scene);
+    if (!frame.resolved) {
+      if (!options.dryRun) requireVerifiedSceneRoles(scene, frame.roleCast.unresolved, options.chapter);
+      needsCastReview.set(scene.id, frame.roleCast.requests);
       continue;
     }
-    const refs = await loadCharacterVisualReferences(options.root, options.story.slug, castDraft.characters);
-    const activePreset = resolveActiveArtDirection(artDirectionConfig, scene.overrides?.artDirectionPresetId);
-    const inherited = continuityByScene.get(scene.id);
-    const sceneContinuity = hidden.length ? undefined : hasRoleCast(castDraft)
-      ? scopeRoleContinuity(inherited, roleCast.scene, sceneBible.canonicalEntities) : inherited;
-    const continuityText = sceneContinuity ? renderSceneContinuity(sceneContinuity) : undefined;
+    const { resolved, roleCast, castDraft, sceneContinuity, verifyCastPrompt, verifyReveal } = frame;
     const continuityReference = sceneContinuity?.referenceDecision?.used ? sceneContinuity.referenceDecision : undefined;
-    const resolved = resolveVisualCanonPrompt({
-      scene: roleCast.scene,
-      story: options.story,
-      bible: sceneBible,
-      artDirection: activePreset,
-      visualProfiles: sceneProfiles,
-      visualContinuity: continuityText,
-      frameState: sceneContinuity?.endState,
-      allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
-      chapter: options.chapter,
-    });
-    verifySceneReveal({ ...scene, visualPrompt: resolved.prompt }, revealNarration, reveals, options.chapter, revealAlignment);
+    const refs = await loadCharacterVisualReferences(options.root, options.story.slug, castDraft.characters);
+    verifyReveal(resolved.prompt);
     const loadedReferences = await loadSceneReferenceImages(options.root, options.story, resolved, sceneContinuity?.referenceDecision, options.chapter);
 
     const inputFingerprint = artworkFingerprint(
@@ -275,10 +309,9 @@ export async function generateStoredArtwork(options: {
       ["needs-regeneration", "rejected"].includes(scene.artwork.review);
 
     if (needs) {
-      const verifyCastPrompt = (prompt: string) => verifyRoleArtworkPrompt(roleCast, sceneBible.canonicalEntities, prompt);
       verifyCastPrompt(resolved.prompt);
       if (options.repair) verifyCastPrompt(options.repair.instruction);
-      candidates.push({ scene, prompt: resolved.prompt, resolved, refs, continuityReference: sceneContinuity?.referenceDecision, continuitySnapshot: sceneContinuity && continuitySnapshot(sceneContinuity), loadedReferences, inputFingerprint, castFingerprint: roleCast.castFingerprint, verifyCastPrompt });
+      candidates.push({ scene, resolved, refs, continuityReference: sceneContinuity?.referenceDecision, continuitySnapshot: sceneContinuity && continuitySnapshot(sceneContinuity), loadedReferences, inputFingerprint, castFingerprint: roleCast.castFingerprint, verifyCastPrompt, verifyReveal });
     }
   }
 
@@ -408,9 +441,7 @@ export async function generateStoredArtwork(options: {
 
     try {
       const references = item.loadedReferences;
-      const composePrompt = (images: ImageReferenceImage[]) => [item.prompt, referenceAssignmentPrompt(item.resolved, images),
-        images.some(image => image.role !== "repair-source") ? REFERENCE_USAGE_INSTRUCTION : "",
-        mixedCastIdentityPrompt(item.resolved, images)].filter(Boolean).join("\n\n");
+      const composePrompt = (images: ImageReferenceImage[]) => composeReferencedScenePrompt(item.resolved, images);
       let referenceImages = references.images;
       let providerPrompt: string;
       if (options.repair) {
@@ -421,7 +452,7 @@ export async function generateStoredArtwork(options: {
         providerPrompt = repair.prompt; referenceImages = repair.references;
       } else providerPrompt = composePrompt(referenceImages);
       item.verifyCastPrompt(providerPrompt);
-      verifySceneReveal({ ...item.scene, visualPrompt: providerPrompt }, revealNarration, reveals, options.chapter, revealAlignment);
+      item.verifyReveal(providerPrompt);
       const result = await generateSceneImage(options.provider, options.story, providerPrompt, {
         negativePrompt: item.resolved.negativePrompt || undefined,
         referenceImages,
@@ -1086,7 +1117,7 @@ export async function ensureArtworkVersionProductionAssetForPaths(options: {
     sourceDimensions = (await exists(originalPath)) ? imageDimensions(await readFile(originalPath)) : undefined;
   }
   const estimate = estimateNativeDimensions(
-    imageNativeTiers(settings.provider, settings.aspectRatio, settings.model),
+    imageNativeTiers(settings.provider, settings.aspectRatio, settings.model, settings.size),
     qualityTierIndex(settings.quality)
   );
   const plan = planResolution({

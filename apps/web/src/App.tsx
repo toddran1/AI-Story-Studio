@@ -1,3 +1,4 @@
+import { SceneEntityPicker } from "./SceneEntityPicker.js";
 import { SharedRolesPanel } from "./SharedRolesPanel";
 import { IdentityRevealPanel } from "./IdentityRevealPanel";
 import { watchJob } from "./job-watch.js";
@@ -14,6 +15,7 @@ import { SceneCreatureGroups } from "./SceneCreatureGroups.js";
 import { useMusicExportPreferences } from "./useMusicExportPreferences.js";
 import { Component, ErrorInfo, FormEvent, ReactNode, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { StageName } from "../../../src/domain/chapter.js";
+import { openAIImageSizeOptions, supportsOpenAIImageSize } from "../../../src/artwork/provider.js";
 import { imageNativeTiers } from "../../../src/artwork/providers.js";
 import { estimateNativeDimensions, planResolution, qualityTierIndex } from "../../../src/artwork/resolution.js";
 import { api, ApiError, AudioDashboard, ChapterDetail, ChapterQaDetail, ChapterRow, CostAnalytics, Counts, del, ErrorDiagnostic, formatDiagnostic, Job, Model, OutputItem, post, put, ProductionManifest, ProductionPlan, QaException, QaExceptionMatchKind, QaFinding, QaRecheckSummary, QaResult, Scene, ScenesDashboard, StoryCard, StoryConfig, StoryDashboard, TtsQualityArtifact, TtsQualityIssueType, TtsSegmentQuality, VideoDashboard, acceptChapterTtsSegment, chapterTtsSegmentAudioUrl, getChapterTtsQuality, regenerateChapterTtsSegment, verifyChapterTtsQuality } from "./api.js";
@@ -2916,8 +2918,8 @@ export function SceneContinuityPanel({
 }
 
 function chapterSceneEditableValues(scene: Scene) {
-  const { summary, startSeconds, endSeconds, characters, location, visualPrompt, importance, disabled, direction, overrides, visualChanges, videoTreatment } = scene;
-  return { summary, startSeconds, endSeconds, characters, location, visualPrompt, importance, disabled, direction, overrides, visualChanges, videoTreatment };
+  const { summary, startSeconds, endSeconds, characters, location, locationEntityId, visualPrompt, importance, disabled, direction, overrides, visualChanges, videoTreatment } = scene;
+  return { summary, startSeconds, endSeconds, characters, location, locationEntityId, visualPrompt, importance, disabled, direction, overrides, visualChanges, videoTreatment };
 }
 
 function chapterSceneDirty(scene: Scene, saved: Scene[]) {
@@ -3773,19 +3775,17 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
 
                     <div className="scene-fields two">
                       <div>
-                        <Field label="Characters">
-                          <input
-                            value={(scene.characters ?? []).join(", ")}
-                            onChange={(event) =>
-                              edit(scene.id, {
-                                characters: event.target.value
-                                  .split(",")
-                                  .map((v) => v.trim())
-                                  .filter(Boolean),
-                              })
-                            }
-                          />
-                        </Field>
+                        <span className="scene-entity-label">Characters</span>
+                        <SceneEntityPicker slug={slug} type="character" disabled={scene.characters.length >= 20}
+                          onPick={(entity) => {
+                            const characters = scene.characters.filter(name => name !== entity.id &&
+                              !scene.resolvedCharacters?.some(resolved => resolved.name === name && resolved.entityId === entity.id));
+                            edit(scene.id, { characters: [...characters, entity.id], resolvedCharacters: [
+                              ...(scene.resolvedCharacters ?? []).filter(item => item.name !== entity.id),
+                              { name: entity.id, entityId: entity.id, canonicalName: entity.canonicalName, resolution: "exact_id" },
+                            ] });
+                          }}
+                          onCustom={(name) => { if (!scene.characters.includes(name)) edit(scene.id, { characters: [...scene.characters, name] }); }} />
                         {(scene.characters ?? []).length > 0 && (
                           <div className="entity-chip-list">
                             {(scene.characters ?? []).map((charName, charIdx) => {
@@ -3813,60 +3813,35 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                                 }
                               }
 
-                              if (resolved?.entityId) {
-                                const statusLabel =
-                                  resolved.profileStatus === "approved"
-                                    ? "(approved)"
-                                    : resolved.profileStatus === "draft"
-                                    ? "(draft)"
-                                    : "(no profile)";
-                                const displayName =
-                                  resolved.canonicalName && resolved.canonicalName !== charName
-                                    ? `${charName} (${resolved.canonicalName})`
-                                    : charName;
-                                return (
-                                  <button
-                                    key={`${charName}-${charIdx}`}
-                                    type="button"
-                                    className={`entity-chip ${resolved.profileStatus === "approved" ? "approved" : ""}`}
-                                    onClick={() => {
-                                      setActiveVisualProfile({
-                                        id: resolved!.entityId!,
-                                        name: resolved!.canonicalName || charName,
-                                      });
-                                    }}
-                                    title={`Visual Profile for ${resolved.canonicalName || charName} [${resolved.entityId}]`}
-                                  >
-                                    <span className="chip-canon-icon">✦</span>
-                                    <span>{displayName}</span>
-                                    <small>{statusLabel}</small>
-                                  </button>
-                                );
-                              }
-
-                              return (
-                                <span
-                                  key={`${charName}-${charIdx}`}
-                                  className="entity-chip unlinked"
-                                  title={`"${charName}" is not linked to a canonical Story Bible entity`}
-                                  style={{ opacity: 0.6, cursor: "not-allowed", borderStyle: "dashed" }}
-                                >
-                                  <span className="chip-canon-icon">?</span>
-                                  <span>{charName}</span>
-                                  <small>(unlinked)</small>
-                                </span>
-                              );
+                              const displayName = resolved?.canonicalName && resolved.canonicalName !== charName
+                                ? (resolved.resolution === "exact_id" ? resolved.canonicalName : `${charName} (${resolved.canonicalName})`)
+                                : charName;
+                              return <div className={`entity-chip scene-edit-chip ${resolved?.profileStatus === "approved" ? "approved" : ""} ${!resolved?.entityId ? "unlinked" : ""}`}
+                                key={`${charName}-${charIdx}`}>
+                                {resolved?.entityId ? <button type="button" title="Open Visual Profile" onClick={() => setActiveVisualProfile({
+                                  id: resolved.entityId!, name: resolved.canonicalName || charName,
+                                })}>{displayName}</button> : <span>{displayName}</span>}
+                                {resolved?.profileStatus && <small>({resolved.profileStatus === "missing" ? "no profile" : resolved.profileStatus})</small>}
+                                {!resolved?.entityId && <small>(unlinked)</small>}
+                                <button type="button" aria-label={`Remove ${displayName}`} onClick={() => edit(scene.id, {
+                                  characters: scene.characters.filter((_, index) => index !== charIdx),
+                                })}>×</button>
+                              </div>;
                             })}
                           </div>
                         )}
                       </div>
 
-                      <Field label="Location">
-                        <input
-                          value={scene.location ?? ""}
-                          onChange={(event) => edit(scene.id, { location: event.target.value || undefined })}
-                        />
-                      </Field>
+                      <div>
+                        <span className="scene-entity-label">Location</span>
+                        <SceneEntityPicker slug={slug} type="location"
+                          onPick={(entity) => edit(scene.id, { location: entity.canonicalName, locationEntityId: entity.id })}
+                          onCustom={(location) => edit(scene.id, { location, locationEntityId: undefined })} />
+                        {scene.location && <div className="entity-chip-list"><div className="entity-chip scene-edit-chip">
+                          <span>{scene.location}</span>
+                          <button type="button" aria-label={`Remove ${scene.location}`} onClick={() => edit(scene.id, { location: undefined, locationEntityId: undefined })}>×</button>
+                        </div></div>}
+                      </div>
                     </div>
 
                     <AdvancedVisualDirection source="chapter" direction={scene.direction} overrides={scene.overrides} artDirection={data.artDirection}
@@ -4251,10 +4226,15 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
   const { artwork } = story;
   const geminiArtwork = artwork.provider === "gemini";
   const generationTiers = geminiArtwork ? imageNativeTiers(artwork.provider, artwork.aspectRatio, artwork.model) : undefined;
-  const generationSize = estimateNativeDimensions(generationTiers, qualityTierIndex(artwork.quality));
+  const openAISizes = openAIImageSizeOptions(artwork.model, artwork.aspectRatio ?? "16:9");
+  const openAISize = artwork.size ?? openAISizes[0]!;
+  const generationSize = estimateNativeDimensions(
+    geminiArtwork ? generationTiers : imageNativeTiers(artwork.provider, artwork.aspectRatio, artwork.model, openAISize),
+    qualityTierIndex(artwork.quality),
+  );
   const outputPlan = generationSize && planResolution({
-    requested: artwork.outputResolution,
-    aspectRatio: artwork.aspectRatio,
+    requested: artwork.outputResolution ?? "native",
+    aspectRatio: artwork.aspectRatio ?? "16:9",
     upscaling: artwork.upscaling,
     nativeEstimate: generationSize,
   });
@@ -4367,7 +4347,9 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
               onChange={(event) => {
                 const provider = event.target.value as StoryConfig["artwork"]["provider"];
                 const entry = ARTWORK_PROVIDERS.find((item) => item.name === provider);
-                setStory({ ...story, artwork: { ...story.artwork, provider, model: entry?.defaultModel ?? story.artwork.model } });
+                const model = entry?.defaultModel ?? artwork.model;
+                const size = supportsOpenAIImageSize(provider, model, artwork.size) ? artwork.size : openAIImageSizeOptions(model, artwork.aspectRatio)[0]!;
+                setStory({ ...story, artwork: { ...artwork, provider, model, size } });
               }}
             >
               {ARTWORK_PROVIDERS.map((item) => <option key={item.name} value={item.name}>{item.name === "openai" ? "OpenAI" : "Gemini"}</option>)}
@@ -4376,7 +4358,11 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
           <Field label="Image model">
             <select
               value={story.artwork.model}
-              onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, model: event.target.value } })}
+              onChange={(event) => {
+                const model = event.target.value;
+                const size = supportsOpenAIImageSize(artwork.provider, model, artwork.size) ? artwork.size : openAIImageSizeOptions(model, artwork.aspectRatio)[0]!;
+                setStory({ ...story, artwork: { ...artwork, model, size } });
+              }}
             >
               {artworkModelOptions.map((value) => <option key={value} value={value}>{
                 value === "gemini-nano-banana-3" ? "Nano Banana 3"
@@ -4405,8 +4391,12 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
           </Field>
           <Field label="Aspect ratio">
             <select
-              value={story.artwork.aspectRatio}
-              onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, aspectRatio: event.target.value as ArtworkSettings["aspectRatio"] } })}
+              value={artwork.aspectRatio}
+              onChange={(event) => {
+                const aspectRatio = event.target.value as ArtworkSettings["aspectRatio"];
+                const size = geminiArtwork ? artwork.size : openAIImageSizeOptions(artwork.model, aspectRatio)[0]!;
+                setStory({ ...story, artwork: { ...artwork, aspectRatio, size } });
+              }}
             >
               <option value="16:9">16:9 · landscape</option>
               <option value="1:1">1:1 · square</option>
@@ -4414,6 +4404,13 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
             </select>
             {geminiArtwork && <small className="field-note">Gemini generates at the requested ratio. An individual scene can use a different ratio.</small>}
           </Field>
+          {!geminiArtwork && <Field label="Generation size">
+            <select value={openAISize} onChange={event => setStory({ ...story, artwork: { ...artwork, size: event.target.value as ArtworkSettings["size"] } })}>
+              {(openAISizes.includes(openAISize) ? openAISizes : [openAISize, ...openAISizes]).map(size =>
+                <option key={size} value={size}>{size.replace("x", " × ")}</option>)}
+            </select>
+            <small className="field-note">Dimensions sent to OpenAI. Set the local production size under Output Quality.</small>
+          </Field>}
           <label className={`narration-policy ${story.artwork.adultContent ? "active" : ""}`}>
             <div><span>IMAGE PROMPTS</span><b>Mature (21+) artwork style</b><small>Tasteful, more seductive styling for female characters. No explicit content.</small></div>
             <input type="checkbox" checked={story.artwork.adultContent} onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, adultContent: event.target.checked } })} />

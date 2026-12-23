@@ -1,5 +1,6 @@
 import type { Scene } from "../scenes/types.js";
 import { alignmentArtifactSchema, type AlignedWord } from "../alignment/types.js";
+import { alignmentAudioFingerprint } from "../alignment/chapter-alignment.js";
 import { fileFingerprint } from "../utils/file-fingerprint.js";
 import { fingerprint } from "../utils/hash.js";
 import { join } from "node:path";
@@ -164,8 +165,10 @@ export async function readRevealAlignment(root: string, slug: string, chapter: n
   const paths = storyPaths(root, slug, chapter);
   const parsed = alignmentArtifactSchema.safeParse(await readJsonIfExists(paths.alignment));
   if (!parsed.success || parsed.data.mode !== "aligned" || parsed.data.chapter !== chapter ||
-      parsed.data.narrationFingerprint !== fingerprint(narration) ||
-      parsed.data.audioFingerprint !== await fileFingerprint(paths.audio)) return undefined;
+      parsed.data.narrationFingerprint !== fingerprint(narration)) return undefined;
+  const legacyFingerprint = await fileFingerprint(paths.audio);
+  if (!legacyFingerprint || (parsed.data.audioFingerprint !== legacyFingerprint &&
+      parsed.data.audioFingerprint !== await alignmentAudioFingerprint(paths.audio))) return undefined;
   return parsed.data.words;
 }
 

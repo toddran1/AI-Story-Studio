@@ -1,5 +1,6 @@
 import { sceneSequenceSchema, sceneSequenceInputSchema } from "./sequence.js";
 import { z } from "zod";
+import { IMAGE_SIZES, supportsOpenAIImageSize } from "../artwork/provider.js";
 import { visualContinuityChangeInputSchema, visualContinuityChangeSchema } from "../visual-canon/continuity-state.js";
 import { artworkOutputResolutionSchema, artworkUpscalingModeSchema, upscalerEngineSchema } from "../artwork/resolution.js";
 import { videoMotionModeSchema, videoTransitionModeSchema } from "../video/config.js";
@@ -20,13 +21,13 @@ export const artworkSettingsSchema = z.object({
   aspectRatio: z.enum(["16:9", "1:1", "9:16"]).default("16:9"),
   // Generation effort only — final output resolution is controlled separately.
   quality: z.enum(["low", "medium", "high"]).default("medium"),
-  size: z.enum(["1536x1024", "1024x1024", "1024x1536"]).default("1536x1024"),
+  size: z.enum(IMAGE_SIZES).default("1536x1024"),
   outputFormat: z.literal("png").default("png"),
   outputResolution: artworkOutputResolutionSchema.default("native"),
   upscaling: artworkUpscalingModeSchema.default("automatic"),
   upscaler: upscalerEngineSchema.default("ffmpeg-lanczos"),
   adultContent: z.boolean().default(true),
-}).default({ provider: "openai", model: "gpt-image-2.6-flare", stylePrompt: "cinematic illustrated fiction, dramatic natural lighting, consistent character design, widescreen composition", aspectRatio: "16:9", quality: "medium", size: "1536x1024", outputFormat: "png", outputResolution: "native", upscaling: "automatic", upscaler: "ffmpeg-lanczos", adultContent: true });
+}).refine(({ provider, model, size }) => supportsOpenAIImageSize(provider, model, size), { path: ["size"], message: "Select a generation size supported by the artwork model" }).default({ provider: "openai", model: "gpt-image-2.6-flare", stylePrompt: "cinematic illustrated fiction, dramatic natural lighting, consistent character design, widescreen composition", aspectRatio: "16:9", quality: "medium", size: "1536x1024", outputFormat: "png", outputResolution: "native", upscaling: "automatic", upscaler: "ffmpeg-lanczos", adultContent: true });
 
 export const artworkReviewSchema = z.enum(["unreviewed", "approved", "rejected", "needs-regeneration"]);
 export const sceneImportanceSchema = z.enum(["transition", "standard", "major"]);
@@ -203,8 +204,10 @@ export const sceneSchema = z.object({
   id: z.string().regex(/^scene-\d{3}$/), summary: z.string().trim().max(1000),
   startSeconds: z.number().min(0), endSeconds: z.number().positive(),
   characters: z.array(z.string().trim().min(1)).max(20).default([]), location: z.string().trim().max(300).optional(),
+  locationEntityId: z.string().regex(/^ent_[a-f0-9]{24}$/).optional(),
   visualPrompt: z.string().trim().max(8000), importance: sceneImportanceSchema.default("standard"), artwork: sceneArtworkSchema,
   narrationText: z.string().max(1000000).optional(),
+  narrationAnchor: z.string().trim().min(1).max(300).nullish(),
   narrationStartWord: z.number().int().nonnegative().optional(), narrationEndWord: z.number().int().positive().optional(),
   entityIds: z.array(z.string().trim().min(1)).max(100).optional().default([]),
   creatureGroups: z.array(sceneCreatureGroupSchema).max(30).optional(),
@@ -233,6 +236,7 @@ export const productionSceneManifestSchema = z.object({
 // uses the same manifest fields without inventing a synthetic chapter number.
 export const sceneManifestSchema = productionSceneManifestSchema.omit({ sourceType: true, sourceId: true }).extend({
   chapter: z.number().int().positive(),
+  manualTiming: z.boolean().optional(),
   sourceType: z.literal("chapter").optional(), sourceId: z.string().trim().min(1).optional(),
 });
 
@@ -245,6 +249,7 @@ export const plannedSceneSchema = z.object({
   appearanceChapter: z.number().int().positive().nullish(),
   sequence: sceneSequenceInputSchema.nullish(),
   narrationStartWord: z.number().int().nonnegative().nullish(), narrationEndWord: z.number().int().positive().nullish(),
+  narrationAnchor: z.string().trim().min(1).max(300).nullish(),
 });
 export const plannedScenesSchema = z.object({ scenes: z.array(plannedSceneSchema).min(1).max(100) });
 export const summaryPlannedScenesSchema = z.object({ scenes: z.array(plannedSceneSchema.extend({

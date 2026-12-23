@@ -1,3 +1,4 @@
+import { artworkNarrationExcerpt } from "../scenes/narration-spans.js";
 import { hasRoleCast, safeSceneEntityIds, scopeRoleFrameState } from "../scenes/role-cast.js";
 import { isGenericCharacterLabel, isSharedCharacterTitle } from "../story-bible/entity-identity.js";
 import { resolveLastingVisualChanges } from "../story-bible/visual-evidence-resolution.js";
@@ -35,6 +36,8 @@ export type ResolvedEntityCanon = {
 };
 
 export type ResolvedSceneVisualPrompt = {
+  shotBrief: string;
+  renderingMedium?: string;
   prompt: string;
   negativePrompt: string;
   artDirectionFingerprint: string;
@@ -337,7 +340,10 @@ export function resolveVisuallyRelevantCanonicalEntities(scene: Scene, bible: St
   }
   if (scene.location) {
     const normalizedLocation = scene.location.trim().toLowerCase();
-    const location = bible.canonicalEntities.find((entity) => entity.type === "location" && (
+    const locations = bible.canonicalEntities.filter(entity => entity.type === "location");
+    const location = locations.find(entity => scene.locationEntityId && (
+      entity.id === scene.locationEntityId || entity.mergedFromIds?.includes(scene.locationEntityId)
+    )) ?? locations.find((entity) => (
       entity.canonicalName.toLowerCase() === normalizedLocation ||
       entity.aliases.some((alias) => alias.toLowerCase() === normalizedLocation) ||
       entity.originalName?.toLowerCase() === normalizedLocation
@@ -416,7 +422,8 @@ export function resolveVisualCanonPrompt(options: {
   allowUnprofiledEntityIds?: readonly string[];
   onCreatureFormIssue?: (issue: string) => void;
 }): ResolvedSceneVisualPrompt {
-  const { scene, story, bible, artDirection, visualProfiles } = options;
+  const { story, bible, artDirection, visualProfiles } = options;
+  const scene = { ...options.scene, narrationText: artworkNarrationExcerpt(options.scene) };
   const ambiguousTitle = hasRoleCast(scene);
   const visualContinuity = ambiguousTitle ? undefined : options.visualContinuity;
   if (ambiguousTitle) options = { ...options, frameState: scopeRoleFrameState(options.frameState, scene, bible.canonicalEntities), visualContinuity: undefined };
@@ -450,7 +457,7 @@ export function resolveVisualCanonPrompt(options: {
   const selectedWardrobe: Record<string, string> = {};
 
   const entityCanonLines: string[] = [];
-  const entityNegativePrompts: string[] = [];
+  const entityNegativePrompts: Array<{ entity: string; guidance: string }> = [];
 
   const bindings: Array<{ entity: CanonicalEntity; group?: SceneCreatureGroup }> = matchedEntities.flatMap(entity => {
     const groups = (scene.creatureGroups ?? []).filter(group => resolveVisualEntities([group.entity], [entity]).length > 0);
@@ -496,7 +503,7 @@ export function resolveVisualCanonPrompt(options: {
 
     if (isApproved && profile) {
       if (profile.negativePrompt?.trim()) {
-        entityNegativePrompts.push(profile.negativePrompt.trim());
+        entityNegativePrompts.push({ entity: entity.canonicalName, guidance: profile.negativePrompt.trim() });
       }
       // Calculate individual entity fingerprint (only for approved profiles)
       entityVisualFingerprints[visualKey] = fingerprint({
@@ -661,6 +668,27 @@ export function resolveVisualCanonPrompt(options: {
 
   // 3. Compose Layers:
   const promptParts: string[] = [];
+  const wardrobeOverrides = { ...selectedWardrobe, ...overrides.wardrobeOverrides };
+
+  // The current shot comes before every source of supporting context.
+  const shotBrief = [
+    `SCENE BEAT: ${scene.visualPrompt}`,
+    scene.location && `LOCATION SETTING: ${scene.location}`,
+    scene.sequence && sequencePrompt(scene),
+    direction.shotType && `Shot type: ${direction.shotType.replace("_", " ")}`,
+    direction.cameraAngle && `Camera angle: ${direction.cameraAngle.replace("_", " ")}`,
+    direction.composition && `Composition: ${direction.composition.replace("_", " ")}`,
+    direction.lighting && `Lighting: ${direction.lighting}`,
+    direction.timeEnvironment && `Atmosphere/Time: ${direction.timeEnvironment}`,
+    direction.characterExpressions && Object.entries(direction.characterExpressions).map(([name, expression]) => `${name}: ${expression}`).join("; "),
+    worn.length > 0 && `VISIBLE WORN ITEMS: ${worn.map(({ entity, wearer }) => `${wearer} wears ${entity.canonicalName}`).join("; ")}`,
+    held.some(({ entity }) => !wornIds.has(entity.id)) && `VISIBLE HELD PROPS: ${held.filter(({ entity }) => !wornIds.has(entity.id)).map(({ entity, holder }) => `${entity.canonicalName} with ${holder}`).join("; ")}`,
+    effects.length > 0 && `ACTIVE VISIBLE EFFECTS: ${effects.map(({ entity, actors }) => `${entity.canonicalName} for ${[...actors].join(", ")}`).join("; ")}`,
+    Object.keys(wardrobeOverrides).length > 0 && `Wardrobe: ${Object.entries(wardrobeOverrides).map(([name, attire]) => `${name}: ${attire}`).join("; ")}`,
+    overrides.customVisualPrompt && `SHOT OVERRIDE: ${overrides.customVisualPrompt}`,
+    crowdIdentityDirection(scene),
+  ].filter(Boolean).join("\n");
+  promptParts.push(`CURRENT SHOT REQUIREMENTS:\n${shotBrief}`);
 
   // Layer 1: Story Art Direction
   const styleHeader = direction.useStoryArtDirection === false ? "" : [
@@ -676,13 +704,19 @@ export function resolveVisualCanonPrompt(options: {
     artDirection.additionalVisualInstructions && `INSTRUCTIONS: ${artDirection.additionalVisualInstructions}`,
   ].filter(Boolean).join(" | ");
 
-  if (styleHeader) promptParts.push(`STORY ART DIRECTION: ${styleHeader}`);
+  if (styleHeader) {
+    promptParts.push(`STORY ART DIRECTION: ${styleHeader}`);
+    promptParts.push("STYLE PRIORITY: The selected Art Direction controls the final medium and visual treatment for the whole image. Apply it consistently to people, creatures, props and environments. Visual profiles and reference sheets describe designs. Translate those designs into the selected medium, including when the references use different media, stylization, lighting, or regional design conventions. Keep established identities and story-specific details. Apply any explicit setting or design adaptation in Art Direction where it does not contradict the current shot or explicit canon.");
+  }
   if (story.artwork.adultContent) promptParts.push(MATURE_ARTWORK_STYLING, MATURE_FALLBACK_FEMALE_GUIDANCE);
   promptParts.push(FALLBACK_CHARACTER_DESIGN_GUIDANCE);
 
   // Layer 2: Entity Visual Canon
   if (entityCanonLines.length > 0) {
     promptParts.push(`ENTITY VISUAL CANON:\n${entityCanonLines.join("\n")}`);
+  }
+  if (styleHeader && entityNegativePrompts.length) {
+    promptParts.push(`PROFILE DESIGN EXCLUSIONS: Use these only to exclude incorrect features of the named design. The selected Art Direction controls medium, rendering, and regional visual treatment.\n${entityNegativePrompts.map(({ entity, guidance }) => `${entity}: ${guidance}`).join("\n")}`);
   }
   const characters = resolvedEntities.filter((entity) => entity.type === "character");
   if (characters.length > 1) {
@@ -715,7 +749,6 @@ export function resolveVisualCanonPrompt(options: {
   }
 
   // Layer 3: Scene Content
-  if (scene.sequence) promptParts.push(sequencePrompt(scene));
   if (ambiguousTitle) promptParts.push("Treat any unresolved title as an unnamed participant. Apply only appearance details established in this scene.");
   promptParts.push(`NAMED ON-SCREEN CAST: ${scene.characters.length ? scene.characters.map(name => bible.canonicalEntities.find(entity => entity.id === name)?.canonicalName ?? name).join(", ") : "No named characters established"}. Do not add other named people solely because they appear in inherited continuity or reference images. Depict additional crowds or creature groups only when the scene establishes them. When the scene calls for an unoccupied frame, keep the foreground and background free of people. Styling and references apply only to subjects present in the selected frame.`);
   const visibleIdentityIds = new Set(characters.map(entity => entity.entityId));
@@ -725,61 +758,28 @@ export function resolveVisualCanonPrompt(options: {
     return [`“${label}” refers to ${match.canonicalName}. Use one character design for this person.`];
   });
   if (castNameBindings.length) promptParts.push(`CAST NAME BINDINGS: ${[...new Set(castNameBindings)].join(" ")}`);
-  promptParts.push(`SCENE BEAT: ${scene.visualPrompt}`);
-  if (scene.narrationText?.trim()) promptParts.push(`SUPPORTING NARRATION (use only details visible at the selected instant): ${scene.narrationText.slice(0, 8000)}`);
+  if (scene.narrationText?.trim()) promptParts.push(`NARRATION THROUGH THE SELECTED MOMENT (earlier action is setup; depict only what is visible at the selected instant): ${scene.narrationText}`);
   if (scene.summary) {
     promptParts.push(`NARRATIVE CONTEXT: ${scene.summary}`);
   }
-  if (scene.location) {
-    promptParts.push(`LOCATION SETTING: ${scene.location}`);
-  }
-
-  // Layer 4: Scene Direction
-  const directionLines: string[] = [];
-  if (direction.shotType) directionLines.push(`Shot type: ${direction.shotType.replace("_", " ")}`);
-  if (direction.cameraAngle) directionLines.push(`Camera angle: ${direction.cameraAngle.replace("_", " ")}`);
-  if (direction.composition) directionLines.push(`Composition: ${direction.composition.replace("_", " ")}`);
-  if (direction.lighting) directionLines.push(`Lighting: ${direction.lighting}`);
-  if (direction.timeEnvironment) directionLines.push(`Atmosphere/Time: ${direction.timeEnvironment}`);
-
-  // Character emotions
-  if (direction.characterExpressions && Object.keys(direction.characterExpressions).length > 0) {
-    const exprs = Object.entries(direction.characterExpressions)
-      .map(([nameOrId, expr]) => `${nameOrId}: ${expr}`)
-      .join("; ");
-    directionLines.push(`Character expressions: ${exprs}`);
-  }
-
-  if (directionLines.length > 0) {
-    promptParts.push(`SCENE DIRECTION: ${directionLines.join(" | ")}`);
-  }
-
-  // Layer 5: Scene-specific overrides
-  const overrideLines: string[] = [];
-  const wardrobeOverrides = { ...selectedWardrobe, ...overrides.wardrobeOverrides };
-  if (Object.keys(wardrobeOverrides).length) overrideLines.push(`Wardrobe: ${Object.entries(wardrobeOverrides).map(([name, attire]) => `${name}: ${attire}`).join("; ")}`);
-  if (overrides.customVisualPrompt) {
-    overrideLines.push(`Prompt: ${overrides.customVisualPrompt}`);
-  }
-  if (overrideLines.length > 0) {
-    promptParts.push(`SCENE OVERRIDES: ${overrideLines.join(" | ")}`);
-  }
-
   // Layer 6: Aspect-ratio-aware composition guidance & guard instructions
   const aspectRatio = resolveArtworkAspectRatio(story, direction.useStoryArtDirection === false ? undefined : artDirection);
-  const crowdDirection = crowdIdentityDirection(scene);
-  if (crowdDirection) promptParts.push(crowdDirection);
-  promptParts.push("FRAME FOR THIS SHOT: Match the stated crop and subject depth. Show the specified body orientation, head turn and gaze independently. Screen-left and screen-right are from the viewer’s perspective. For a rear view, keep the face out of view unless the shot calls for a visible head turn. Preserve exposed identifying marks in their established position, color and count. Keep each named subject’s distinctive marks on that subject only. Use the current staging and camera view with any reference image.");
+  promptParts.push("FRAME FOR THIS SHOT: Match the stated crop and subject depth. If the shot calls for full body or visible footwear, place the entire figure inside the image with clear space below both shoes. For an establishing shot, show open ground and the spatial relation among the figures and setting. Show the specified body orientation, head turn and gaze independently. Screen-left and screen-right are from the viewer’s perspective. For a rear view, keep the face out of view unless the shot calls for a visible head turn. Preserve exposed identifying marks in their established position, color and count. Keep each named subject’s distinctive marks and visible injuries on that subject only. Use a readable held pose to depict a moving gesture. A turn away should make the head and gaze clearly point away from the other subject. Use the current staging and camera view with any reference image. Leave earlier gestures and expressions in their original shot unless this beat still calls for them.");
   promptParts.push("VISIBLE STATE: Render the specified outfit with only the clothing details and equipment established for this frame. Render a plain outfit as uninterrupted garment surfaces with its established seams and trim. Keep gloves, watches, tactical straps, harnesses, holsters, armor and weapons out unless the current frame establishes them. Render visible wrists bare if the frame calls for no wrist accessories, even if an identity reference shows a watch. Keep explicitly visible props and effects inside the crop. Use location and previous-frame references for stable geography and design. Follow the current shot for sky, lighting and effect phase; show current lighting on visible surfaces when the sky is out of frame. Keep removed or concealed objects and effects outside the image.");
   promptParts.push(artworkCompositionGuidance(aspectRatio));
-  promptParts.push("Create one polished still illustration. No text, captions, speech bubbles, logos, or watermarks.");
+  if (direction.useStoryArtDirection !== false && artDirection.artStyle === "Photorealistic") {
+    promptParts.push("Render one believable live-action still. Let posture, gaze, and hand position follow the depicted task. Use natural skin texture, plausible fabric folds and scene-appropriate lighting. Ground depth and material wear in how this location is used. Avoid posed promotional framing, excessive smoothing, and identical reactions.");
+  } else {
+    promptParts.push("Create one finished still in the requested medium. Keep body language and staging grounded in the depicted moment.");
+  }
+  promptParts.push("No text, captions, speech bubbles, logos, or watermarks.");
 
   const prompt = promptParts.filter(Boolean).join("\n\n");
 
   // Negative Prompt
   const negParts = [
     direction.useStoryArtDirection === false ? undefined : artDirection.globalNegativePrompt,
-    ...entityNegativePrompts,
+    ...(styleHeader ? [] : entityNegativePrompts.map(({ guidance }) => guidance)),
     overrides.customNegativePrompt,
     "text, watermark, subtitles, borders, split frame, multiple panels, collage",
   ].filter(Boolean);
@@ -813,6 +813,8 @@ export function resolveVisualCanonPrompt(options: {
 
   return {
     prompt,
+    shotBrief,
+    renderingMedium: styleHeader ? artDirection.artStyle : undefined,
     negativePrompt,
     artDirectionFingerprint,
     entityVisualFingerprints,

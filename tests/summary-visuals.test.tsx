@@ -652,6 +652,17 @@ describe("summary visual production", () => {
     expect(images.generate).toHaveBeenCalledTimes(1); await produce(); expect(images.generate).toHaveBeenCalledTimes(2); expect(render).toHaveBeenCalledTimes(1);
   });
   it("persists durable production progress, pauses safely and resumes through the same operation", async () => {
+    const plan = vi.mocked(llm.generateStructured).getMockImplementation()!;
+    Object.assign(llm, { supportsImageInputs: true });
+    const qaSceneIds: string[] = [];
+    vi.mocked(llm.generateStructured).mockImplementation(async request => {
+      if (request.schemaName !== "artwork_visual_check") return plan(request);
+      qaSceneIds.push(JSON.parse(request.input).shotBrief);
+      return { value: request.schema.parse({
+        summary: "The selected shot matches",
+        ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [category, { status: "match", observation: "Visible requirements match" }])),
+      }) };
+    });
     const operations = new StudioOperations(root, loadEnvironment({}), undefined, { llm: new LLMRouter(new Map([["openai", llm]])), tts, image: images, video: { version: "fake-video", render },
       censor: { version: "fake-censor", synthesize: async (provider, request) => provider.synthesize(request) }, audio: { version: "fake-master", master: async (_inputs, path) => { await atomicWrite(path, "fake-mastered-audio"); return { durationSeconds: 12, codec: "mp3", container: "mp3" }; } } });
     try {
@@ -660,6 +671,8 @@ describe("summary visual production", () => {
       await vi.waitFor(() => expect(operations.jobs.get(job.id)?.status).toBe("paused")); unsubscribe?.(); expect(images.generate).toHaveBeenCalledTimes(1);
       await operations.jobs.flushDurable(); const restored = new JobManager(); await restored.restoreDurable(operations.summaryJobsDirectory()); expect(restored.get(job.id)?.status).toBe("paused");
       const resumed = await operations.startSummaryMedia("demo-story", id, "produce", { sceneCount: 2 }); await vi.waitFor(() => expect(operations.jobs.get(resumed.id)?.status).toBe("completed")); expect(images.generate).toHaveBeenCalledTimes(2); expect(render).toHaveBeenCalledTimes(1);
+      expect(qaSceneIds).toHaveLength(2);
+      expect((await visuals.get("demo-story", id)).scenePlan!.scenes.map(scene => scene.artwork.review)).toEqual(["approved", "approved"]);
     } finally { await operations.close(); }
   });
   it("supports individual scene regeneration, reordering, disabling and deleting without losing narration coverage", async () => {

@@ -8,7 +8,7 @@ import { alignStoredChapter } from "../alignment/chapter-alignment.js";
 import type { AlignmentConfig, AlignmentEngine } from "../alignment/types.js";
 import { generateStoredSubtitles } from "../subtitles/chapter-subtitles.js";
 import { planStoredScenes } from "../scenes/manifest.js";
-import { generateStoredArtwork } from "../artwork/generator.js";
+import { generateReviewedChapterArtwork } from "../artwork/chapter-review.js";
 import { renderStoredChapterVideo } from "../video/chapter-video.js";
 import type { LLMProvider } from "../llm/provider.js";
 import type { ImageProviderSource } from "../artwork/providers.js";
@@ -249,6 +249,7 @@ export type StageExecutionRuntime = {
   alignment: { config: AlignmentConfig; engine?: AlignmentEngine };
   scenePlanner?: LLMProvider;
   image?: ImageProviderSource;
+  artworkQa?: () => LLMProvider;
   video: VideoProcessor;
 };
 
@@ -285,8 +286,11 @@ export async function executeStagePlan(options: {
       await planStoredScenes({ root: options.root, story: options.story, chapter: options.chapter, provider: options.runtime.scenePlanner, force: true });
     }
     if (stage === "artwork") {
-      if (!options.runtime.image) throw new Error("Artwork provider is not configured");
-      await generateStoredArtwork({ root: options.root, story: options.story, chapter: options.chapter, provider: resolveImageProvider(options.runtime.image, options.story), force: true });
+      if (!options.runtime.image || !options.runtime.artworkQa) throw new Error("Artwork generation and visual QA providers are required");
+      const result = await generateReviewedChapterArtwork({ root: options.root, story: options.story, chapter: options.chapter,
+        provider: resolveImageProvider(options.runtime.image, options.story), qa: options.runtime.artworkQa, force: true });
+      const failed = result.artworkReview.filter(item => item.blocking);
+      if (failed.length) throw new Error(`Artwork needs review for ${failed.map(item => item.sceneId).join(", ")}`);
     }
     if (stage === "video") await renderStoredChapterVideo({ root: options.root, story: options.story, chapter: options.chapter, processor: options.runtime.video, force: true, allowMissingSubtitles: options.plan.executionPolicy === "chapter-stage" });
   }

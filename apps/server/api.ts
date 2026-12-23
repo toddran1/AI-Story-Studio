@@ -560,6 +560,10 @@ export function createApiHandler(operations: StudioOperations) {
       if (visualProfileInspectMatch && request.method === "GET") {
         return send(response, 200, await operations.inspectVisualProfile(visualProfileInspectMatch[1]!, visualProfileInspectMatch[2]!));
       }
+      const creatureFormProposalMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-profiles\/(ent_[a-f0-9]{24})\/form-proposal$/.exec(url.pathname);
+      if (creatureFormProposalMatch && request.method === "POST") {
+        return send(response, 200, await operations.proposeCreatureForm(creatureFormProposalMatch[1]!, creatureFormProposalMatch[2]!, await jsonBody(request)));
+      }
       const visualProfileProposalMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-profiles\/(ent_[a-f0-9]{24})\/proposal$/.exec(url.pathname);
       if (visualProfileProposalMatch && request.method === "POST") {
         return send(response, 200, await operations.proposeVisualProfile(visualProfileProposalMatch[1]!, visualProfileProposalMatch[2]!, await jsonBody(request)));

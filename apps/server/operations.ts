@@ -1,5 +1,6 @@
-import { identityNames, narrationNameKey } from "../../src/narration/name-scope.js";
-import { isGenericCharacterLabel } from "../../src/story-bible/entity-identity.js";
+import { generateReviewedChapterArtwork } from "../../src/artwork/chapter-review.js";
+import { artworkReviewIdentities, buildArtworkReviewInput } from "../../src/artwork/review-input.js";
+import { runArtworkReview } from "../../src/artwork/review.js";
 import { prepareRoleCastDraft, auditSceneRoles, auditSharedRoleLabels, bindSceneRoles, hasRoleCast, loadRoleAssignments, roleAssignmentsPath, roleVerificationInputSchema, roleSceneAnchor, replaceRoleVerification, scopeRoleContinuity, verifyRoleArtworkPrompt } from "../../src/scenes/role-cast.js";
 import { hasUnverifiedSharedTitle, isSharedCharacterTitle } from "../../src/story-bible/entity-identity.js";
 import { chapterRevealFrame, readRevealAlignment, type IdentityReveal, scopeIdentityBible, showsHiddenIdentity, verifySceneReveal, identityRevealCandidates, identityRevealPath, identityRevealSchema, loadIdentityReveals, verifyIdentitySource } from "../../src/story-bible/identity-reveals.js";
@@ -15,19 +16,19 @@ import type { MotionClipProvider } from "../../src/video/motion-assets.js";
 import { rankVisualReferences } from "../../src/visual-canon/reference-selection.js";
 import { imageStoryboardInputSchema, imageScopeSchema, imageAutomationSchema, ImageRunBudget, ImageBudgetExceeded, explainAppearance, storyboardFlags, continuityPreflight, type ImageDraftOutcome } from "../../src/scenes/image-workbench.js";
 import { artworkRepairSchema } from "../../src/artwork/repair.js";
-import { readCachedVisualCheck, visualCheckOutcome, visualCheckFindings, scoreArtworkReview, type VisualCheck } from "../../src/artwork/visual-check.js";
+import { readCachedVisualCheck, visualCheckOutcome, AUTOMATIC_ARTWORK_REPAIRS, AUTOMATIC_ARTWORK_SCORE } from "../../src/artwork/visual-check.js";
 import { loadVisualContinuityOverlay, resolvePreviousVisualContinuity, resolveChapterVisualContinuity, renderSceneContinuity } from "../../src/visual-canon/continuity.js";
 import { storyPronunciationPolicy } from "../../src/tts/pronunciation-dictionary.js";
 import { audioRegenerationInputSchema } from "../../src/tts/regeneration-selection.js";
 import { requireCurrentOriginal } from "../../src/source/current-original.js";
 import { artworkIsProtected, visualRegenerationInputSchema, visualSceneSelectionSchema, visualSceneKey } from "../../src/visual-canon/regeneration-selection.js";
 import { pricingFor, calculateCost } from "../../src/cost/pricing.js";
-import { analyzeArtworkVisuals, artworkVisualCheckTargetSchema, readVisualCheckImage, visualCheckTargetFingerprint, visualCheckSchema } from "../../src/artwork/visual-check.js";
+import { analyzeArtworkVisuals, artworkVisualCheckTargetSchema, visualCheckSchema } from "../../src/artwork/visual-check.js";
 import { summaryMediaPaths } from "../../src/summaries/media.js";
 import { sceneVersionImagePath, sceneVersionProductionImagePath, sceneImagePath } from "../../src/storage/paths.js";
 import { planReferenceBatch, runReferenceBatch, referenceBatchInputSchema } from "../../src/visual-canon/reference-batch.js";
 import { resolveSummarySceneArtDirection } from "../../src/summaries/art-direction.js";
-import { backingArtworkVersion, loadApprovedVisualProfileReferences, resolveBestProductionAssetForPaths } from "../../src/artwork/generator.js";
+import { backingArtworkVersion, loadApprovedVisualProfileReferences } from "../../src/artwork/generator.js";
 import { visualWorkflowCatalog, visualSceneImpact } from "../../src/visual-canon/workflow.js";
 import { resolveVisualCanonPrompt, resolveVisuallyRelevantCanonicalEntities, sceneFrameConflicts, shouldUseVisualProfileForEntity, wornSceneItems } from "../../src/visual-canon/resolver.js";
 import { artworkPreflightBlockMessage } from "../../src/visual-canon/preflight.js";
@@ -115,9 +116,9 @@ import {
   rollbackPreparedVisualCanonDemote,
 } from "../../src/visual-canon/profiles.js";
 import { profileEvidenceRangeSchema } from "../../src/visual-canon/profile-source-evidence.js";
-import { applyVisualProfileProposal, MAX_VISUAL_PROFILE_FIELD_COUNT, proposeMissingVisualDetails, resolveVisualProfileConflict, synchronizeVisualProfileConflicts, visualProfileProposalSchema } from "../../src/visual-canon/completion.js";
+import { applyVisualProfileProposal, MAX_VISUAL_PROFILE_FIELD_COUNT, proposeCreatureFormDetails, proposeMissingVisualDetails, resolveVisualProfileConflict, synchronizeVisualProfileConflicts, visualProfileProposalSchema } from "../../src/visual-canon/completion.js";
 import { loadStoryArtDirection, resolveActiveArtDirection, saveStoryArtDirection, createPreset, updatePreset, deletePreset, duplicatePreset, setDefaultPreset } from "../../src/visual-canon/art-direction.js";
-import { isSceneAppearanceLook, visualProfileSchema } from "../../src/domain/visual-profile.js";
+import { creatureFormSchema, isSceneAppearanceLook, visualProfileSchema } from "../../src/domain/visual-profile.js";
 import { storyArtDirectionSchema, artDirectionPresetEditSchema, createArtDirectionPresetSchema } from "../../src/domain/art-direction.js";
 import { artworkReviewSchema } from "../../src/scenes/types.js";
 import { loadLatestProduction } from "../../src/production/manifest.js";
@@ -411,7 +412,7 @@ export class StudioOperations {
         if (!plan.runStages.length) { results.push({ chapter, status: "reused", plan }); continue; }
         try {
           const execute = () => executeStagePlan({ root: this.root, story, chapter, inputPath: source.path, source: source.source, plan,
-            runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), image: this.image, video: this.video },
+            runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => this.llm.forStage(story.pipeline.qa), image: this.image, video: this.video },
             onStageEvent: (event) => control.update({ type: "stage", chapter, event, completed: results.length, index: results.length + 1, total: batchPlan.chapters.length }) });
           if (processingRunId) {
             await withQueuedOpenAi(mode, join(this.stageJobsDirectory(), processingRunId, String(chapter)), execute);
@@ -648,7 +649,7 @@ export class StudioOperations {
         // passes its own `force` flag unchanged and never inherits this legacy default.
         const plan = await planStageExecution({ root: this.root, story: slug, chapter: request.chapter, selectedStages: [input.stage!], mode: input.mode, force: true });
         await executeStagePlan({ root: this.root, story, chapter: request.chapter, inputPath: request.inputPath, source: request.source, plan,
-          runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), image: this.image, video: this.video }, onStageEvent: request.onStageEvent });
+          runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => this.llm.forStage(story.pipeline.qa), image: this.image, video: this.video }, onStageEvent: request.onStageEvent });
       } } : this.pipeline;
       return new BatchRunner(processor).run({ root: this.root, story, chapters: selected, state, shutdown, retry: retryConfigSchema.parse({}),
         onProgress: (event: ProgressEvent) => control.update(event) }).then(async (result) => { await invalidateChapterStatusDerivedReads(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug); return result; });
@@ -665,7 +666,7 @@ export class StudioOperations {
   summaryMedia() { return new SummaryMediaService(this.root, this.llm, this.tts, this.censor, this.audio, () => this.optionalSpeechTranscriber()); }
   stageJobsDirectory() { return join(this.root, ".data", "stage-jobs"); }
   summaryJobsDirectory() { return join(this.root, ".data", "summary-jobs"); }
-  summaryVisuals(images = this.summaryImages) { return new SummaryVisualService(this.root, this.summaryMedia(), images, this.video, this.alignConfig, this.aligner); }
+  summaryVisuals(images = this.summaryImages) { return new SummaryVisualService(this.root, this.summaryMedia(), images, this.video, this.alignConfig, this.aligner, undefined, model => this.llm.forStage(model)); }
   getSummary(slug: string, id: string) { slugSchema.parse(slug); return this.summaryVisuals().get(slug, id); }
   summarySpeech(slug: string, id: string) { slugSchema.parse(slug); return this.summaryMedia().speech(slug, id); }
   startSummaryMedia(slug: string, id: string, stage: "narration" | "audio" | "scenes" | "artwork" | "video" | "produce", raw: unknown) {
@@ -690,12 +691,10 @@ export class StudioOperations {
         detail: initialDetail,
       });
       const shutdown = new ShutdownController(); control.setPause(() => shutdown.request());
-      const generatedScenes = new Set<string>();
       const progress = (event: unknown) => {
         if (typeof event === "object" && event !== null) {
           const ev = event as Record<string, unknown>;
           const type = typeof ev.type === "string" ? ev.type : "";
-          if (type === "summary.artwork.completed" && typeof ev.scene === "string") generatedScenes.add(ev.scene);
           if (type.startsWith("summary.artwork.") || type.startsWith("summary.reupscale.")) {
             control.update({ summaryId: id, operation: stage, ...ev });
             return;
@@ -714,14 +713,7 @@ export class StudioOperations {
         }
         control.update(event);
       };
-      const result: unknown = await withUsageScope<unknown>({ story: slug, stage: stage === "audio" ? "tts" : stage === "scenes" ? "scenePlanning" : stage === "artwork" ? "artwork" : stage === "video" ? "video" : "narration" }, () => stage === "narration" ? this.summaryMedia().narration(slug, id, input) : stage === "audio" ? this.summaryMedia().audio(slug, id, input, progress) : stage === "produce" ? this.summaryVisuals().produce(slug, id, input, progress, () => shutdown.isRequested) : stage === "artwork" ? this.summaryVisuals().artwork(slug, id, input, progress, () => shutdown.isRequested) : this.summaryVisuals()[stage](slug, id, input, progress));
-      if (stage === "artwork" && generatedScenes.size) {
-        const options = summaryVisualInputSchema.parse(input);
-        const artworkReview = await this.reviewGeneratedArtwork(slug, { summaryId: id }, generatedScenes, control, options.allowUnprofiledEntityIds);
-        const summary = await this.summaryVisuals().get(slug, id);
-        const warnings = this.artworkReviewWarnings(artworkReview);
-        return shutdown.isRequested ? { status: "paused", summary, artworkReview, warnings } : { ...summary, artworkReview, warnings };
-      }
+      const result: unknown = await withUsageScope<unknown>({ story: slug, stage: stage === "audio" ? "tts" : stage === "scenes" ? "scenePlanning" : stage === "artwork" ? "artwork" : stage === "video" ? "video" : "narration" }, () => stage === "narration" ? this.summaryMedia().narration(slug, id, input) : stage === "audio" ? this.summaryMedia().audio(slug, id, input, progress) : stage === "produce" ? this.summaryVisuals().produce(slug, id, input, progress, () => shutdown.isRequested) : stage === "artwork" ? this.summaryVisuals().artworkWithReview(slug, id, input, progress, () => shutdown.isRequested) : this.summaryVisuals()[stage](slug, id, input, progress));
       return shutdown.isRequested ? { status: "paused", summary: result } : result;
     }), { summaryId: id, operation: stage });
   }
@@ -2135,7 +2127,7 @@ export class StudioOperations {
     }, input);
   }
 
-  startProduction(slug: string, raw: unknown, resumeManifestId?: string) { slugSchema.parse(slug); const input = productionInputSchema.parse(raw); return this.jobs.create("production", slug, async (control) => withStoryLock(this.root, slug, "end-to-end production", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); await recordActivity(this.root, slug, "production.started", `Started production for Chapters ${input.from}–${input.to}`); const manifest = (await runProduction({ root: this.root, story, ...input, resumeManifestId, pause: shutdown, recordedCost: this.usage ? () => this.usage!.recordedCost({ story: slug }) : undefined, onProgress: (event) => control.update(event) }, { pipeline: this.pipeline, loadChapters: async () => (await loadImportedChapters(this.root, slug)).chapters, refresh: (from, to) => refreshProductionRange({ root: this.root, story, from, to, registry: this.registry }), scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), image: this.image, video: this.video, videoExport: this.videoExport, audiobook: this.audiobook, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner })).manifest; await invalidateChapterStatusDerivedReads(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug); await recordActivity(this.root, slug, `production.${manifest.status}`, `${manifest.status === "completed" ? "Completed" : "Stopped"} production for Chapters ${input.from}–${input.to}`); return manifest; }), { ...input, resumeManifestId }); }
+  startProduction(slug: string, raw: unknown, resumeManifestId?: string) { slugSchema.parse(slug); const input = productionInputSchema.parse(raw); return this.jobs.create("production", slug, async (control) => withStoryLock(this.root, slug, "end-to-end production", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); await recordActivity(this.root, slug, "production.started", `Started production for Chapters ${input.from}–${input.to}`); const manifest = (await runProduction({ root: this.root, story, ...input, resumeManifestId, pause: shutdown, recordedCost: this.usage ? () => this.usage!.recordedCost({ story: slug }) : undefined, onProgress: (event) => control.update(event) }, { pipeline: this.pipeline, loadChapters: async () => (await loadImportedChapters(this.root, slug)).chapters, refresh: (from, to) => refreshProductionRange({ root: this.root, story, from, to, registry: this.registry }), scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => this.llm.forStage(story.pipeline.qa), image: this.image, video: this.video, videoExport: this.videoExport, audiobook: this.audiobook, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner })).manifest; await invalidateChapterStatusDerivedReads(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug); await recordActivity(this.root, slug, `production.${manifest.status}`, `${manifest.status === "completed" ? "Completed" : "Stopped"} production for Chapters ${input.from}–${input.to}`); return manifest; }), { ...input, resumeManifestId }); }
   async resumeProduction(slug: string, raw: unknown) {
     slugSchema.parse(slug);
     const { runId } = z.object({ runId: z.string() }).strict().parse(raw);
@@ -2283,7 +2275,7 @@ export class StudioOperations {
             if (segment !== undefined) await this.regenerateSingleAudioSegment(slug, row.chapter, segment, row.segments);
             else {
               const source = sources.get(row.chapter)!;
-              await executeStagePlan({ root: this.root, story, chapter: row.chapter, inputPath: source.path, source: source.source, plan: plans.get(row.chapter)!, runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), image: this.image, video: this.video } });
+              await executeStagePlan({ root: this.root, story, chapter: row.chapter, inputPath: source.path, source: source.source, plan: plans.get(row.chapter)!, runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => this.llm.forStage(story.pipeline.qa), image: this.image, video: this.video } });
             }
             changed = true; results.push({ chapter: row.chapter, segment, status: "completed" });
           } catch (error) {
@@ -2392,7 +2384,7 @@ export class StudioOperations {
     return exportChapterWithMusic({ root: this.root, story, ...input });
   }), input); }
 
-  startScenes(slug: string, raw: unknown) { slugSchema.parse(slug); const input = explicitRangeJobSchema.safeExtend({ targetSceneCount: z.number().int().min(1).max(100).optional() }).parse(raw); return this.jobs.create("scenes", slug, async (control) => withStoryLock(this.root, slug, "web scene planning", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let planned = 0; let reused = 0; const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, planned, reused, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; control.update({ type: "scenes.chapter.started", chapter, index: index + 1, total: selected.length }); const provider = this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner); const result = await withUsageScope({story:slug,chapter,stage:"scenePlanning"},()=>planStoredScenes({ root: this.root, story, chapter, provider, force: input.force, targetSceneCount: input.targetSceneCount, onPhase: phase => control.update({ type: `scenes.chapter.${phase}`, chapter, index: index + 1, total: selected.length }) })); result.reused ? reused++ : planned++; warnings.push(...(result.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "scenes.chapter.completed", chapter, index: index + 1, total: selected.length, scenes: result.manifest.scenes.length, reused: result.reused, warnings: result.warnings }); } await invalidateChapterStatusDerivedReads(this.root, slug); return { planned, reused, total: selected.length, warnings: [...new Set(warnings)] }; }), raw); }
+  startScenes(slug: string, raw: unknown) { slugSchema.parse(slug); const input = explicitRangeJobSchema.safeExtend({ targetSceneCount: z.number().int().min(1).max(100).optional() }).parse(raw); return this.jobs.create("scenes", slug, async (control) => withStoryLock(this.root, slug, "web scene planning", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let planned = 0; let reused = 0; const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, planned, reused, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; control.update({ type: "scenes.chapter.started", chapter, index: index + 1, total: selected.length }); const provider = this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner); const result = await withUsageScope({story:slug,chapter,stage:"scenePlanning"},()=>planStoredScenes({ root: this.root, story, chapter, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner, provider, force: input.force, targetSceneCount: input.targetSceneCount, onPhase: phase => control.update({ type: `scenes.chapter.${phase}`, chapter, index: index + 1, total: selected.length }) })); result.reused ? reused++ : planned++; warnings.push(...(result.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "scenes.chapter.completed", chapter, index: index + 1, total: selected.length, scenes: result.manifest.scenes.length, reused: result.reused, warnings: result.warnings }); } await invalidateChapterStatusDerivedReads(this.root, slug); return { planned, reused, total: selected.length, warnings: [...new Set(warnings)] }; }), raw); }
 
   async inspectArtworkVisualPreflight(slug: string, raw: unknown) {
     slugSchema.parse(slug);
@@ -2444,7 +2436,38 @@ export class StudioOperations {
     return { mode: entity.visualProfilePolicy?.mode ?? "prompt" };
   }
 
-  startArtwork(slug: string, raw: unknown) { slugSchema.parse(slug); const input = artworkJobSchema.parse(raw); return this.jobs.create("artwork", slug, async (control) => withStoryLock(this.root, slug, "web artwork generation", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let generated = 0; let estimate = 0; const warnings: string[] = []; const artworkReview: unknown[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, generated, estimate, artworkReview, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; const generatedScenes = new Set<string>(); const result = await withUsageScope({story:slug,chapter,stage:"artwork"},()=>generateStoredArtwork({ root: this.root, story, chapter, provider: resolveImageProvider(this.image, story), sceneId: input.scene, sceneIds: input.scenes, force: input.force, dryRun: input.dryRun, allowUnprofiledEntityIds: input.allowUnprofiledEntityIds, onProgress: (event) => { if (event.type === "artwork.scene.completed" && event.scene) generatedScenes.add(event.scene); control.update({ ...event, chapterIndex: index + 1, chapterTotal: selected.length }); } })); generated += "generated" in result ? result.generated ?? 0 : 0; if (!input.dryRun && "generated" in result && result.generated) await invalidateChapterStatusDerivedReads(this.root, slug); const reviewed = await this.reviewGeneratedArtwork(slug, { chapter }, generatedScenes, control, input.allowUnprofiledEntityIds); artworkReview.push(...reviewed.map(outcome => ({ chapter, ...outcome }))); warnings.push(...this.artworkReviewWarnings(reviewed).map(warning => `Chapter ${chapter} · ${warning}`)); estimate += result.imagesToGenerate; warnings.push(...(result.warnings ?? [])); } await invalidateChapterStatusDerivedReads(this.root, slug); return { dryRun: input.dryRun, generated, imageCountEstimate: estimate, chapters: selected.length, provider: story.artwork.provider, model: story.artwork.model, artworkReview, warnings: [...new Set(warnings)] }; }), raw); }
+  startArtwork(slug: string, raw: unknown, resumeReviewChapter?: number) {
+    slugSchema.parse(slug);
+    const input = artworkJobSchema.parse(raw);
+    return this.jobs.create("artwork", slug, async control => withStoryLock(this.root, slug, "web artwork generation", async () => {
+      const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+      const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to);
+      const shutdown = new ShutdownController();
+      control.setPause(() => shutdown.request());
+      let generated = 0;
+      let estimate = 0;
+      const warnings: string[] = [];
+      const artworkReview: unknown[] = [];
+      for (const [index, { chapter }] of selected.entries()) {
+        if (shutdown.isRequested) return { status: "paused", remainingRange: { from: chapter, to: selected.at(-1)!.chapter }, generated, estimate, artworkReview, warnings: [...new Set(warnings)] };
+        const result = await generateReviewedChapterArtwork({
+          root: this.root, story, chapter, provider: resolveImageProvider(this.image, story), qa: () => this.llm.forStage(story.pipeline.qa),
+          sceneId: input.scene, sceneIds: input.scenes, force: input.force && chapter !== resumeReviewChapter,
+          dryRun: input.dryRun, allowUnprofiledEntityIds: input.allowUnprofiledEntityIds,
+          stopped: () => shutdown.isRequested,
+          onProgress: event => control.update({ ...event, chapterIndex: index + 1, chapterTotal: selected.length }),
+          onReviewProgress: event => control.update({ ...event, chapterIndex: index + 1, chapterTotal: selected.length }),
+        });
+        generated += "generated" in result ? result.generated ?? 0 : 0;
+        artworkReview.push(...result.artworkReview.map(outcome => ({ chapter, ...outcome })));
+        warnings.push(...(result.warnings ?? []), ...this.artworkReviewWarnings(result.artworkReview).map(warning => `Chapter ${chapter} · ${warning}`));
+        estimate += result.imagesToGenerate;
+        if (!input.dryRun) await invalidateChapterStatusDerivedReads(this.root, slug);
+        if (shutdown.isRequested) return { status: "paused", remainingRange: { from: chapter, to: selected.at(-1)!.chapter }, resumeReviewChapter: chapter, generated, estimate, artworkReview, warnings: [...new Set(warnings)] };
+      }
+      return { dryRun: input.dryRun, generated, imageCountEstimate: estimate, chapters: selected.length, provider: story.artwork.provider, model: story.artwork.model, artworkReview, warnings: [...new Set(warnings)] };
+    }), raw);
+  }
 
   getActiveStoryJob(slug: string) {
     slugSchema.parse(slug);
@@ -2489,7 +2512,11 @@ export class StudioOperations {
         return this.startSourceNameScan(job.story, input, approvalId);
       }
       case "scenes": return this.startScenes(job.story, this.remainingRangeInput(job));
-      case "artwork": return this.startArtwork(job.story, this.remainingRangeInput(job));
+      case "artwork": {
+        const reviewCheckpoint = z.object({ resumeReviewChapter: z.number().int().positive().optional() }).safeParse(job.result);
+        return this.startArtwork(job.story, this.remainingRangeInput(job),
+          job.status === "paused" && reviewCheckpoint.success ? reviewCheckpoint.data.resumeReviewChapter : undefined);
+      }
       case "batch": {
         const input = batchInputSchema.parse(job.payload ?? {});
         if (job.status === "paused" && job.result && typeof job.result === "object") {
@@ -2816,7 +2843,7 @@ export class StudioOperations {
       } catch (error) { blocked.push({ label: source.label, reason: error instanceof Error ? error.message : String(error) }); }
     }
     if (!this.llm.forStage(story.pipeline.qa).supportsImageInputs) blocked.push({ label: "Image continuity review", reason: "Select an image-capable QA provider before running the automatic draft." });
-    const estimatedRequests = profileDrafts.size * 2 + missingPlans.length * 2 + minimumImages + scenes.length + scenes.filter(s => !artworkIsProtected(s)).length * input.maxRepairs * 2;
+    const estimatedRequests = profileDrafts.size * 2 + missingPlans.length * 2 + minimumImages + scenes.length * 2 + scenes.filter(s => !artworkIsProtected(s)).length * Math.min(input.maxRepairs, AUTOMATIC_ARTWORK_REPAIRS) * 3;
     return { input, blocked, missingPlans, profileDrafts: [...profileDrafts.values()], sceneCount: scenes.length, protectedCount, minimumImages, estimatedRequests, budgetUsd: input.budgetUsd, maxRequests: input.maxRequests, allowanceNote: "Reserved-cost budget, not a provider billing cap. Every actual provider attempt, including retries, consumes its configured allowance before it starts. Unknown scene counts and repairs make the final total variable. Review allowances against your provider pricing.", provider: story.artwork.provider, model: story.artwork.model, qaProvider: story.pipeline.qa.provider, qaModel: story.pipeline.qa.model, fingerprint: fingerprint({ input, blocked, generationInputs, sources: sources.map(s => s.fingerprint), profiles, bible, direction, artwork: story.artwork, providerVersion: provider.version, qa: story.pipeline.qa, planner: story.pipeline.scenePlanner }) };
   }
   private async imageAutomationCheckpoint(slug: string, updatedAt: string) {
@@ -2907,7 +2934,7 @@ export class StudioOperations {
           if (!source.manifest) {
             if (!config.planMissingScenes) { outcomes.push({ key: source.label, status: "missing_plan", repairs: 0 }); continue; }
             try {
-              if (source.chapter) await planStoredScenes({ root: this.root, story, chapter: source.chapter, provider: meteredPlanner });
+              if (source.chapter) await planStoredScenes({ root: this.root, story, chapter: source.chapter, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner, provider: meteredPlanner });
               else {
                 const media = new SummaryMediaService(this.root, meteredRouter, this.tts, this.censor, this.audio);
                 await media.scenes(slug, source.summaryId!, {});
@@ -2984,35 +3011,26 @@ export class StudioOperations {
                 }
                 await this.generateImageDraftScene(slug, target, image, summaryImages);
               }
-              for (;;) {
-                const checkContext = await this.artworkCheckInputs(slug, target);
-                if (stopped) throw new ImageBudgetExceeded("Image run paused");
-                const stored = await readCachedVisualCheck(checkContext.checkPath);
-                let check = stored?.imageFingerprint === checkContext.imageFingerprint && stored.targetFingerprint === checkContext.targetFingerprint ? stored : undefined;
-                if (!check) {
-                  const qa = this.llm.forStage(story.pipeline.qa);
-                  if (!qa.supportsImageInputs) throw new Error("The configured QA provider cannot inspect images");
+              const [latest] = await this.imageScopeSources(slug, source.chapter ? { chapters: [source.chapter] } : { summaryId: source.summaryId });
+              const current = latest?.scenes.find(item => item.id === scene.id);
+              const protectedArtwork = artworkIsProtected(scene);
+              const version = current && (protectedArtwork ? backingArtworkVersion(current) : current.artwork.versions.at(-1));
+              if (!version) throw new Error("The artwork version could not be found.");
+              const result = await this.reviewAndRepairArtwork(slug, {
+                target: { ...target, versionId: version.id }, passingScore: AUTOMATIC_ARTWORK_SCORE,
+                maxRepairs: Math.min(config.maxRepairs, AUTOMATIC_ARTWORK_REPAIRS),
+                automatic: true, canRepair: !protectedArtwork, approve: !protectedArtwork, image,
+                beforeCheck: async () => {
                   if (stopped) throw new ImageBudgetExceeded("Image run paused");
                   await budget.reserve("check");
-                  check = await withUsageScope({ story: slug, chapter: source.chapter, stage: "visual-check" }, () => analyzeArtworkVisuals({ provider: qa, model: story.pipeline.qa, expected: checkContext.expected, images: checkContext.images, imageFingerprint: checkContext.imageFingerprint, targetFingerprint: checkContext.targetFingerprint }));
-                  await atomicWriteJson(checkContext.checkPath, check);
-                }
-                outcome.status = visualCheckOutcome(check);
-                outcome.error = outcome.status === "ready" ? undefined : check.summary;
-                if (outcome.status !== "mismatch" || artworkIsProtected(scene) || outcome.repairs >= config.maxRepairs) break;
-                const latest = (await this.imageScopeSources(slug, source.chapter ? { chapters: [source.chapter] } : { summaryId: source.summaryId }))[0]!.scenes.find(s => s.id === scene.id)!;
-                const version = latest.artwork.versions.at(-1); if (!version) break;
-                const instruction = visualCheckFindings(check).filter(f => f.status === "mismatch").map(f => `${f.category}: correct ${f.observation}`).join("\n").slice(0,2000);
-                outcome.status = "running";
-                const requestsBeforeRepair = budget.requests;
-                outcome.repairs++;
-                try {
-                  await this.generateImageDraftScene(slug, target, image, summaryImages, { sourceVersionId: version.id, instruction });
-                } catch (error) {
-                  if (budget.requests === requestsBeforeRepair) outcome.repairs--;
-                  throw error;
-                }
-              }
+                  return true;
+                },
+              }, control, () => stopped);
+              outcome.repairs = result.repairs;
+              if (result.outcome === "paused") throw new ImageBudgetExceeded("Image run paused");
+              const check = result.attempts.at(-1)?.check;
+              outcome.status = result.outcome === "passed" ? "ready" : check && visualCheckOutcome(check) === "mismatch" ? "mismatch" : "uncertain";
+              outcome.error = result.outcome === "passed" ? undefined : check?.summary;
             } catch (error) {
               if (error instanceof ImageBudgetExceeded || (error instanceof Error && /Image run reached|Image run paused/.test(error.message))) throw error;
               outcome.status = "needs_attention"; outcome.error = error instanceof Error ? error.message : String(error);
@@ -3264,147 +3282,42 @@ export class StudioOperations {
   private async reviewAndRepairArtwork(slug: string, input: {
     target: { chapter?: number; summaryId?: string; sceneId: string; versionId: string };
     sourceFingerprint?: string; passingScore: number; maxRepairs: number; automatic?: boolean;
-    allowUnprofiledEntityIds?: string[];
+    allowUnprofiledEntityIds?: string[]; image?: ImageProvider; beforeCheck?: () => Promise<boolean>; canRepair?: boolean;
+    approve?: boolean;
   }, control: Pick<import("./job-manager.js").JobControl, "update">, isStopped: () => boolean) {
-    const { target, passingScore, maxRepairs } = input;
-    const attempts: Array<{ versionId: string; versionNumber: number; score: number; check: VisualCheck }> = [];
-    let versionId = target.versionId;
-    let repairs = 0;
-    let imageRequests = 0;
-    let context = await this.artworkCheckInputs(slug, target);
-    if (input.sourceFingerprint && context.imageFingerprint !== input.sourceFingerprint) throw new Error("This artwork changed after you opened the review. Refresh and try again.");
-    if (context.scene.disabled) throw new Error("Enable the scene before reviewing and repairing it.");
-    const result = (outcome: "passed" | "review_required" | "limit_reached" | "paused") => ({
-      status: outcome === "paused" ? "paused" : "completed",
-      outcome, passingScore, maxRepairs, repairs, imageRequests, versionId, attempts,
-    });
-
+    const { target } = input;
+    const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+    let attemptedRepair = false;
     try {
-      for (;;) {
-        if (isStopped()) return result("paused");
-        const version = context.scene.artwork.versions.find(item => item.id === versionId);
-        if (!version) throw new Error("The artwork version could not be found.");
-        control.update({ stage: "visual-check", chapter: target.chapter, label: `Reviewing ${target.sceneId} · v${version.versionNumber}`, repairs, attempts: [...attempts] });
-        const cached = await readCachedVisualCheck(context.checkPath);
-        let check = cached?.imageFingerprint === context.imageFingerprint && cached.targetFingerprint === context.targetFingerprint ? cached : undefined;
-        if (!check) {
-          if (isStopped()) return result("paused");
-          check = await withUsageScope({ story: slug, chapter: target.chapter, stage: "visual-check" }, () =>
-            analyzeArtworkVisuals({ provider: this.llm.forStage(context.story.pipeline.qa), model: context.story.pipeline.qa, expected: context.expected, images: context.images, imageFingerprint: context.imageFingerprint, targetFingerprint: context.targetFingerprint }));
-          await atomicWriteJson(context.checkPath, check);
-        }
-
-        const flagged = visualCheckFindings(check).filter(finding => finding.status === "uncertain" || finding.status === "mismatch");
-        if (!check.focusedReview && flagged.some(finding => finding.status === "uncertain")) {
-          if (isStopped()) return result("paused");
-          control.update({ stage: "visual-check", chapter: target.chapter, label: `Rechecking ${target.sceneId} · v${version.versionNumber}`, repairs, attempts: [...attempts] });
-          const focused = await withUsageScope({ story: slug, chapter: target.chapter, stage: "visual-check" }, () =>
-            analyzeArtworkVisuals({ provider: this.llm.forStage(context.story.pipeline.qa), model: context.story.pipeline.qa,
-              expected: context.expected, images: context.images, imageFingerprint: context.imageFingerprint,
-              targetFingerprint: context.targetFingerprint, focus: flagged }));
-          check = {
-            ...check,
-            ...Object.fromEntries(flagged.map(({ category }) => [category, focused[category]])),
-            summary: focused.summary, checkedAt: focused.checkedAt, requestId: focused.requestId, focusedReview: true,
-          };
-          await atomicWriteJson(context.checkPath, check);
-        }
-
-        const review = scoreArtworkReview(check, passingScore);
-        attempts.push({ versionId, versionNumber: version.versionNumber, score: review.score, check });
-        if (review.passed) {
-          if (input.automatic) {
-            if (target.chapter) {
-              await reviewStoredArtworkVersion({ root: this.root, story: context.story, chapter: target.chapter, sceneId: target.sceneId, versionId });
-              await invalidateChapterStatusDerivedReads(this.root, slug);
-            } else {
-              await this.summaryVisuals().reviewArtworkVersion(slug, target.summaryId!, target.sceneId, versionId);
-            }
+      return await runArtworkReview({
+        ...input, sceneId: target.sceneId, versionId: target.versionId,
+        scope: { story: slug, chapter: target.chapter },
+        model: story.pipeline.qa, qa: () => this.llm.forStage(story.pipeline.qa),
+        image: () => input.image ?? resolveImageProvider(this.image, story),
+        load: versionId => this.artworkCheckInputs(slug, { ...target, versionId }),
+        update: event => control.update(event), stopped: isStopped,
+        approve: input.automatic && input.approve !== false ? async versionId => {
+          if (target.chapter) {
+            await reviewStoredArtworkVersion({ root: this.root, story, chapter: target.chapter, sceneId: target.sceneId, versionId });
+            await invalidateChapterStatusDerivedReads(this.root, slug);
+          } else {
+            await this.summaryVisuals().reviewArtworkVersion(slug, target.summaryId!, target.sceneId, versionId);
           }
-          return result("passed");
-        }
-        if (isStopped()) return result("paused");
-        const findings = review.mismatches;
-        if (!findings.length) return result("review_required");
-        if (imageRequests >= maxRepairs) return result("limit_reached");
-
-        const latestNumber = Math.max(...context.scene.artwork.versions.map(item => item.versionNumber));
-        const provider = resolveImageProvider(this.image, context.story);
-        const image: ImageProvider = {
-          name: provider.name,
-          version: provider.version,
-          capabilities: provider.capabilities,
-          validateConfiguration: () => provider.validateConfiguration(),
-          generate: async request => {
-            if (isStopped() || imageRequests >= maxRepairs) throw new ImageBudgetExceeded("Artwork repair stopped or reached its image request limit.");
-            imageRequests++;
-            return provider.generate(request);
-          },
-        };
-        const previousCheck = attempts.at(-2)?.check;
-        const recompose = input.automatic && previousCheck && findings.some(({ category }) =>
-          (category === "composition" || category === "crowdDiversity" || category === "setting") &&
-          previousCheck[category].status === "mismatch");
-        const instruction = findings.map(finding => `${finding.category}: ${finding.observation}`).join("\n").slice(0, 2000);
-        control.update({ stage: "artwork-repair", chapter: target.chapter, label: `${recompose ? "Recomposing" : "Repairing"} ${target.sceneId} · ${review.score}/100`, repairs, attempts: [...attempts] });
-        try {
-          await this.generateImageDraftScene(slug, target, image, this.summaryVisuals(image), { sourceVersionId: versionId, instruction, ...(input.automatic ? { allowPromptOnly: true } : {}), ...(recompose ? { recompose: true } : {}) }, input.allowUnprofiledEntityIds);
-        } catch (error) {
-          if (isStopped()) return result("paused");
-          throw error;
-        }
-        repairs++;
-        const source = (await this.imageScopeSources(slug, target.chapter ? { chapters: [target.chapter] } : { summaryId: target.summaryId }))[0];
-        const latest = source?.scenes.find(scene => scene.id === target.sceneId)?.artwork.versions
-          .find(item => item.versionNumber > latestNumber);
-        if (!latest) throw new Error("The repair finished without saving a new artwork version.");
-        versionId = latest.id;
-        if (isStopped()) return result("paused");
-        context = await this.artworkCheckInputs(slug, { ...target, versionId });
-      }
+        } : undefined,
+        repair: async (repair, provider) => {
+          attemptedRepair = true;
+          await this.generateImageDraftScene(slug, target, provider, this.summaryVisuals(provider), repair, input.allowUnprofiledEntityIds);
+          const [source] = await this.imageScopeSources(slug, target.chapter ? { chapters: [target.chapter] } : { summaryId: target.summaryId });
+          const latest = source?.scenes.find(scene => scene.id === target.sceneId)?.artwork.versions.at(-1);
+          if (!latest || latest.id === repair.sourceVersionId) throw new Error("The repair finished without saving a new artwork version.");
+          return latest;
+        },
+      });
     } finally {
-      if (imageRequests > 0) await invalidateChapterStatusDerivedReads(this.root, slug);
+      if (attemptedRepair) await invalidateChapterStatusDerivedReads(this.root, slug);
     }
   }
 
-  private async reviewGeneratedArtwork(slug: string, scope: { chapter: number } | { summaryId: string },
-    sceneIds: Set<string>, control: Pick<import("./job-manager.js").JobControl, "update">,
-    allowUnprofiledEntityIds: string[]) {
-    const outcomes: Array<{ sceneId: string; outcome: string; score?: number; versionId?: string; error?: string }> = [];
-    if (!sceneIds.size) return outcomes;
-    const [source] = await this.imageScopeSources(slug, "chapter" in scope ? { chapters: [scope.chapter] } : scope);
-    for (const sceneId of sceneIds) {
-      const scene = source?.scenes.find(scene => scene.id === sceneId);
-      const version = scene?.artwork.versions.at(-1);
-      // A pause applies to generation of the next batch. Finish checking
-      // artwork already saved by this batch so reuse cannot bypass QA.
-      const flagForReview = async () => {
-        if (!scene || artworkIsProtected(scene)) return;
-        if ("chapter" in scope) {
-          const story = await loadStory(storyPaths(this.root, slug, scope.chapter).storyConfig);
-          await reviewStoredArtwork({ root: this.root, story, chapter: scope.chapter, sceneId, review: "needs-regeneration" });
-          await invalidateChapterStatusDerivedReads(this.root, slug);
-        } else {
-          await this.summaryVisuals().reviewArtwork(slug, scope.summaryId, sceneId, "needs-regeneration");
-        }
-      };
-      try {
-        if (!version) throw new Error("The newly generated artwork version could not be found.");
-        const result = await this.reviewAndRepairArtwork(slug, {
-          target: { ...scope, sceneId, versionId: version.id }, passingScore: 80, maxRepairs: 2,
-          automatic: true, allowUnprofiledEntityIds,
-        }, control, () => false);
-        if (result.outcome === "review_required" || result.outcome === "limit_reached") await flagForReview();
-        outcomes.push({ sceneId, outcome: result.outcome, score: result.attempts.at(-1)?.score, versionId: result.versionId });
-      } catch (error) {
-        let detail = error instanceof Error ? error.message : String(error);
-        try { await flagForReview(); }
-        catch (flagError) { detail += ` Could not flag the artwork for review: ${flagError instanceof Error ? flagError.message : String(flagError)}`; }
-        outcomes.push({ sceneId, versionId: version?.id, outcome: "review_failed", error: detail });
-      }
-    }
-    return outcomes;
-  }
   private artworkReviewWarnings(outcomes: Array<{ sceneId: string; outcome: string; score?: number; error?: string }>) {
     return outcomes.filter(item => item.outcome !== "passed").map(item =>
       `${item.sceneId} · ${item.error ?? (item.outcome === "paused" ? "Artwork review paused." : `Artwork needs review${item.score === undefined ? "" : ` (${item.score}/100)`}.`)}`);
@@ -3491,27 +3404,13 @@ export class StudioOperations {
     if (input.versionId && !version) throw new Error("Artwork version was not found.");
     const imagePath = input.chapter ? version ? sceneVersionImagePath(this.root, slug, input.chapter, input.sceneId, version.versionNumber) : sceneImagePath(this.root, slug, input.chapter, input.sceneId)
       : join(summaryMediaPaths(this.root, slug, input.summaryId!).directory, "artwork", `${input.sceneId}${version ? `-v${version.versionNumber}` : ""}.png`);
-    const target = await readVisualCheckImage(imagePath);
     const preview = resolvedPreview ?? await this.previewSceneVisuals(slug, { scene, chapter: input.chapter, summaryId: input.summaryId });
     const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
-    const productionAsset = version ? await resolveBestProductionAssetForPaths({
-      story, version, originalPath: imagePath,
-      productionPath: input.chapter
-        ? sceneVersionProductionImagePath(this.root, slug, input.chapter, input.sceneId, version.versionNumber)
-        : join(summaryMediaPaths(this.root, slug, input.summaryId!).directory, "artwork", `${input.sceneId}-v${version.versionNumber}-production.png`),
-    }) : undefined;
-    const productionAspectRatio = productionAsset?.upscaled && productionAsset.width && productionAsset.height
-      ? { width: productionAsset.width, height: productionAsset.height, expected: story.artwork.aspectRatio }
-      : null;
-    // Unlike generation, image analysis may consume identity references even
-    // when the artwork model itself generates from text only.
-    const references = await loadApprovedVisualProfileReferences(this.root, story, preview, { imageInputsSupported: true });
-    const selected = []; let bytes = target.image.data.length;
-    for (const image of references.images) { if (selected.length >= 3 || bytes + image.data.length > 24 * 1024 * 1024) continue; bytes += image.data.length; selected.push(image); }
-    const expected = JSON.stringify({ productionAspectRatio, ...(preview.withheldIdentityDetails?.length ? { withheldIdentityDetails: preview.withheldIdentityDetails } : {}), identityNamesByEntity: preview.identityNamesByEntity, expectedDesign: preview.resolvedEntities.map(entity => ({ entityId: entity.entityId, name: entity.name, description: entity.description, visualPrompt: entity.visualPrompt })), resolvedFrame: preview.prompt, scene: { narration: scene.narrationText, summary: scene.summary, prompt: scene.visualPrompt, creatureGroups: scene.creatureGroups, direction: scene.direction, overrides: scene.overrides }, referenceLabels: selected.map((image,index) => ({ image: index+2, entityId: image.entityId, entity: image.entityName, referenceId: image.referenceId })) }).slice(0,64_000);
-    const refFingerprints = selected.map(image => references.referenceFingerprints[references.images.indexOf(image)]!);
-    const targetFingerprint = visualCheckTargetFingerprint(expected, refFingerprints, story.pipeline.qa);
-    return { input, story, scene, imagePath, checkPath: `${imagePath}.visual-check.json`, imageFingerprint: target.fingerprint, targetFingerprint, expected, images: [target.image, ...selected.map(image => ({ data: image.data, mimeType: image.mimeType as "image/png" | "image/jpeg" | "image/webp" }))] };
+    const productionPath = version ? input.chapter
+      ? sceneVersionProductionImagePath(this.root, slug, input.chapter, input.sceneId, version.versionNumber)
+      : join(summaryMediaPaths(this.root, slug, input.summaryId!).directory, "artwork", `${input.sceneId}-v${version.versionNumber}-production.png`)
+      : undefined;
+    return { input, story, ...await buildArtworkReviewInput({ root: this.root, story, scene, version, imagePath, productionPath, preview }) };
   }
   async getArtworkVisualCheck(slug: string, raw: unknown, resolvedPreview?: Awaited<ReturnType<StudioOperations["previewSceneVisuals"]>>) {
     slugSchema.parse(slug); const context = await this.artworkCheckInputs(slug, raw, resolvedPreview);
@@ -3620,28 +3519,8 @@ export class StudioOperations {
     const sceneLooks = resolved.resolvedEntities.flatMap(entity => (profiles[entity.entityId]?.appearanceEras ?? [])
       .filter(isSceneAppearanceLook)
       .map(era => ({ entityId: entity.entityId, id: era.id, name: era.name, approved: era.status === "approved", aliases: era.sceneAliases ?? [] })));
-    const withheldIdentityDetails = hidden.filter(link => {
-      const personaNames = [link.personaName, ...link.sharedLabels].map(name => name.toLowerCase());
-      return scene.entityIds?.includes(link.personaId) || scene.characters.some(name => personaNames.includes(name.toLowerCase()));
-    }).map(link => ({ depictedPersona: link.personaName, details: link.hiddenVisualDetails })).filter(item => item.details.length);
     const frameConflicts = sceneFrameConflicts(roles.scene, scopedBible, scopedProfiles, scene.overrides?.appearanceChapter ?? (summary ? Math.min(...summary.chapters) : input.chapter), continuity?.endState);
-    // Use the same spoiler-scoped identities as the frame and omit ambiguous
-    // labels shared by distinct entities.
-    const resolvedIds = new Set(resolved.resolvedEntities.map(entity => entity.entityId));
-    const nameOwners = new Map<string, string | null>();
-    for (const entity of scopedBible.canonicalEntities) {
-      for (const name of identityNames(entity)) {
-        const key = narrationNameKey(name);
-        nameOwners.set(key, !nameOwners.has(key) || nameOwners.get(key) === entity.id ? entity.id : null);
-      }
-    }
-    const identityNamesByEntity = scopedBible.canonicalEntities.filter(entity => resolvedIds.has(entity.id)).map(entity => ({
-      entityId: entity.id,
-      canonicalName: entity.canonicalName,
-      equivalentNames: [...new Set(identityNames(entity).filter(name =>
-        !isGenericCharacterLabel(name) && nameOwners.get(narrationNameKey(name)) === entity.id,
-      ))],
-    }));
+    const { withheldIdentityDetails, identityNamesByEntity } = artworkReviewIdentities(scene, scopedBible, resolved, hidden);
     return { ...resolved, sceneLooks, continuityReview, withheldIdentityDetails, identityNamesByEntity, continuityIssues: [...continuityPreflight(roles.scene, continuity, scopedBible), ...frameConflicts.map(issue => issue.message), ...formIssues,
       ...roles.unresolved.map(label => `Verify who “${label}” refers to in Continuity Review → Shared titles before generating artwork.`)], references: { decisions, mode: references.mode, available: references.available, unavailableCount: unavailable.size, loadedReferenceIds: references.loadedReferenceIds, loadedReferences: references.images.map(image => ({ entityId: image.entityId, referenceId: image.referenceId })) } };
   }
@@ -3775,6 +3654,16 @@ export class StudioOperations {
       await invalidateStoryBibleDerivedReads(this.root, slug);
       return result;
     });
+  }
+
+  async proposeCreatureForm(slug: string, entityId: string, input: unknown) {
+    slugSchema.parse(slug);
+    canonicalEntitySchema.shape.id.parse(entityId);
+    const form = creatureFormSchema.parse(input);
+    const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+    return withUsageScope({ story: slug, stage: "visual-profile" }, async () =>
+      proposeCreatureFormDetails(this.root, slug, await getStoryBible(this.root, slug), entityId, form,
+        this.llm.forStage(story.pipeline.storyBible), story.pipeline.storyBible));
   }
 
   async proposeVisualProfile(slug: string, entityId: string, input: unknown) {

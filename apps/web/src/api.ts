@@ -109,7 +109,7 @@ export type SceneSettings = { targetDurationSeconds: number; minimumDurationSeco
 export type ArtworkOutputResolution = "native" | "720p" | "1080p" | "1440p" | "2160p";
 export type ArtworkUpscalingMode = "off" | "automatic" | "always";
 export type UpscalerEngine = "ffmpeg-lanczos" | "local-realesrgan";
-export type ArtworkSettings = { provider: "openai" | "gemini"; model: string; stylePrompt: string; aspectRatio: "16:9" | "1:1" | "9:16"; quality: "low" | "medium" | "high"; size: "1536x1024" | "1024x1024" | "1024x1536"; outputFormat: "png"; outputResolution: ArtworkOutputResolution; upscaling: ArtworkUpscalingMode; upscaler: UpscalerEngine; adultContent: boolean };
+export type ArtworkSettings = { provider: "openai" | "gemini"; model: string; stylePrompt: string; aspectRatio: "16:9" | "1:1" | "9:16"; quality: "low" | "medium" | "high"; size: import("../../../src/artwork/provider.js").ImageSize; outputFormat: "png"; outputResolution: ArtworkOutputResolution; upscaling: ArtworkUpscalingMode; upscaler: UpscalerEngine; adultContent: boolean };
 export type ArtworkRouting = { provider: string; model: string; availableProviders: Array<{ name: string; models: string[]; defaultModel: string }> };
 // Mirrors the server IMAGE_PROVIDER_CATALOG; used where artworkRouting is unavailable (e.g. the settings page).
 export const ARTWORK_PROVIDERS: ArtworkRouting["availableProviders"] = [
@@ -141,6 +141,8 @@ export type VisualReferenceImage = {
   prompt?: string;
   provenance?: Record<string, unknown>;
   replacesReferenceId?: string;
+  creatureFormId?: string;
+  appearanceEraId?: string;
   applicability?: { fromChapter?: number; toChapter?: number; wardrobe?: string; timeOfDay?: string; locationVariant?: string; activationTrigger?: string; state?: "baseline" | "activated" | "transformed" };
   imageUrl?: string;
 };
@@ -494,6 +496,7 @@ export type Scene = {
   endSeconds: number;
   characters: string[];
   location?: string;
+  locationEntityId?: string;
   visualPrompt: string;
   importance: "transition" | "standard" | "major";
   disabled?: boolean;
@@ -626,6 +629,10 @@ export async function generateStyleSheet(slug: string, entityId: string, appeara
 
 export async function inspectVisualProfile(slug: string, entityId: string): Promise<{ profile: VisualEntityProfile; eligibleFields: string[]; protectedFields: string[]; fields: VisualProfileFieldState[]; conflicts: VisualProfileConflict[]; coreComplete: number; coreTotal: number; context: { explicitVisualFacts: Record<string, string>; storyBibleVisualEvidence?: { values: Record<string, { value: string; chapter: number; confidence: number; source: string }>; conflicts: Record<string, Array<{ value: string; chapter: number }>> } } }> {
   return api(`/stories/${encodeURIComponent(slug)}/visual-profiles/${encodeURIComponent(entityId)}/inspect`);
+}
+export function proposeCreatureForm(slug: string, entityId: string, form: CreatureForm) {
+  return post<Pick<CreatureForm, "appearance" | "visualPrompt" | "negativePrompt">>(
+    `/stories/${encodeURIComponent(slug)}/visual-profiles/${encodeURIComponent(entityId)}/form-proposal`, form);
 }
 export async function proposeVisualProfile(slug: string, entityId: string, input: { fields?: string[]; regenerate?: boolean; evidenceRange?: VisualEvidenceRange; includeWardrobeLooks?: boolean } = {}): Promise<VisualProfileProposal> {
   return post(`/stories/${encodeURIComponent(slug)}/visual-profiles/${encodeURIComponent(entityId)}/proposal`, input);

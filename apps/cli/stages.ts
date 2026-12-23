@@ -59,7 +59,7 @@ async function main() {
       if (chapterPlan.blockedStages.length) { process.stdout.write(`blocked\t${chapterPlan.chapter}\t${chapterPlan.blockedStages.join(",")}\n`); continue; }
       if (!chapterPlan.runStages.length) { process.stdout.write(`reused\t${chapterPlan.chapter}\n`); continue; }
       const source = sources.get(chapterPlan.chapter)!;
-      await executeStagePlan({ root, story, chapter: chapterPlan.chapter, inputPath: source.path, source: source.source, plan: chapterPlan, runtime: { pipeline: runtime.pipeline, alignment: { config, engine: createAlignmentEngine(config) }, scenePlanner: runtime.router.forStage(story.pipeline.scenePlanner), image: runtime.images.forName(story.artwork.provider), video: new FfmpegVideoProcessor() }, onStageEvent: (event) => process.stdout.write(`${event.status}\t${chapterPlan.chapter}\t${event.stage}\n`) });
+      await executeStagePlan({ root, story, chapter: chapterPlan.chapter, inputPath: source.path, source: source.source, plan: chapterPlan, runtime: { pipeline: runtime.pipeline, alignment: { config, engine: createAlignmentEngine(config) }, scenePlanner: runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => runtime.router.forStage(story.pipeline.qa), image: runtime.images.forName(story.artwork.provider), video: new FfmpegVideoProcessor() }, onStageEvent: (event) => process.stdout.write(`${event.status}\t${chapterPlan.chapter}\t${event.stage}\n`) });
     }
   });
 }

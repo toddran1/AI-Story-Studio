@@ -33,6 +33,13 @@ const huRole = roleVerificationInputSchema.parse({
 });
 
 describe("role titles in Story Bible and artwork", () => {
+  it("keeps an explicitly selected cast identity without restoring its generic title", () => {
+    const selected = sceneSchema.parse({ ...scene, characters: [hu.id] });
+    const cast = bindSceneRoles(selected, bible.canonicalEntities, [], 255);
+    expect(cast.scene.characters).toEqual([hu.id]);
+    expect(cast.requests).toEqual([]);
+  });
+
   it("recognizes English, ordinal, hyphenated and Chinese roles without stripping a qualified identity", () => {
     for (const title of ["Captain", "Family Head", "Old Family Head", "Vice-Guild Master", "Second Young Master", "副會長", "二少爺"]) {
       expect(isSharedCharacterTitle(title)).toBe(true);

@@ -1,4 +1,5 @@
 import { generateStoredArtwork, backingArtworkVersion } from "../src/artwork/generator.js";
+import { generateReviewedChapterArtwork } from "../src/artwork/chapter-review.js";
 import { fingerprint } from "../src/utils/hash.js";
 import { VISUAL_CHECK_CATEGORIES } from "../src/artwork/visual-check.js";
 import { describe, expect, it, vi } from "vitest";
@@ -50,6 +51,38 @@ async function finish(operations: StudioOperations, jobId: string) {
 }
 
 describe("visual workflow generation", () => {
+  it("resumes review of a saved chapter frame without buying another initial image", async () => {
+    const f = await fixture();
+    try {
+      f.profile.creatureForms![0]!.status = "approved";
+      await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
+      f.scene.artwork = sceneSchema.parse({ ...f.scene, artwork: { status: "pending" } }).artwork;
+      f.manifest.scenes = [f.scene];
+      await atomicWriteJson(f.paths.scenesManifest, f.manifest);
+      const provider = new Images();
+      const request = { root: f.root, story: f.story, chapter: 1, provider };
+      await generateStoredArtwork(request);
+      const planner = {
+        name: "openai", supportsImageInputs: true, async validateConfiguration() {},
+        async generateText() { throw new Error("Unexpected text request"); },
+        generateStructured: vi.fn(async request => {
+          expect(JSON.parse(request.input).shotBrief).toContain("Two zombie goblins");
+          expect(provider.requests[0]?.prompt).toContain(JSON.parse(request.input).shotBrief);
+          return { value: request.schema.parse({
+            summary: "Correct still",
+            ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [category, { status: "match", observation: "Visible requirements match" }])),
+          }) };
+        }),
+      } satisfies LLMProvider;
+      const completed = await generateReviewedChapterArtwork({ ...request, qa: () => planner });
+      expect(completed.artworkReview).toMatchObject([{ sceneId: f.scene.id, outcome: "passed", versionId: "v1" }]);
+      expect(provider.requests).toHaveLength(1);
+      expect(planner.generateStructured).toHaveBeenCalledTimes(1);
+      const saved = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8")));
+      expect(saved.scenes[0]?.artwork.approvedVersionId).toBe("v1");
+      expect((await generateReviewedChapterArtwork({ ...request, qa: () => planner })).artworkReview).toEqual([]);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
   it("reviews the grounded chapter prompt without an image call and protects the proposal from context changes", async () => {
     const f = await fixture();
     try {
@@ -160,6 +193,46 @@ describe("visual workflow generation", () => {
       const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8")));
       expect(manifest.scenes[0]!.artwork).toMatchObject({ status: "complete", review: "approved", approvedVersionId: "v1" });
       expect(await readFile(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1))).toEqual(PNG);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+  it("rechecks a disputed signature feature from a crop before ordering a repair", async () => {
+    const f = await fixture();
+    const images = new Images();
+    try {
+      f.profile.creatureForms![0]!.status = "approved";
+      await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
+      const original = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAAAAADmVT4XAAAA80lEQVR4nO3O5yKCAQBA0S9FiRRSUpKIFDJSaWrIysrKlqyGVIjSePUew597nuAIgqhLLOnukcp65X39igGlanBoWD2i0Y7qxvSGceOEadI8NW2ZmbXO2ezzC4uOpeWVVeeay+1Z9/r8gWBoIxyJxjbjW9s7u3uJ/YPDo+PkyenZ+UXq8ur65vbu/iH9mHl6fnl9y+byhffiR6lc+fz6rv781up/jWarLRAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIE/jvQAd3A4OI6M1YOAAAAAElFTkSuQmCC", "base64");
+      await atomicWrite(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1), original);
+      let rechecked = false;
+      const llm: LLMProvider = {
+        name: "openai", supportsImageInputs: true,
+        async validateConfiguration() {},
+        async generateText() { throw new Error("Not used"); },
+        async generateStructured(request) {
+          const focused = request.schemaName === "artwork_focused_recheck";
+          if (focused) {
+            rechecked = true;
+            expect(request.images?.[0]?.data).toEqual(original);
+            expect(request.images?.at(-1)?.data).not.toEqual(original);
+            expect(request.instructions).toContain("magnified crop of IMAGE 1");
+          }
+          const findings = Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [
+            category, { status: "match", observation: "Visible." },
+          ]));
+          return { value: request.schema.parse({ summary: "Signature check", ...findings,
+            signatureFeatures: focused ? findings.signatureFeatures : { status: "mismatch", observation: "Streak looks absent.",
+              region: { x: .25, y: .25, width: .5, height: .5 } } }) };
+        },
+      };
+      const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, { image: images, llm: new LLMRouter(new Map([["openai", llm]])) });
+      const target = { chapter: 1, sceneId: f.scene.id, versionId: "v1" };
+      const { sourceFingerprint } = await operations.getArtworkVisualCheck(f.story.slug, target);
+      const job = await operations.startArtworkReviewAndRepair(f.story.slug, { target, sourceFingerprint });
+      const finished = await finish(operations, job.id);
+      expect(finished.status, finished.error).toBe("completed");
+      expect(finished.result).toMatchObject({ outcome: "passed", repairs: 0 });
+      expect(rechecked).toBe(true);
+      expect(images.requests).toHaveLength(0);
     } finally { await rm(f.root, { recursive: true, force: true }); }
   });
   it("runs an advisory image check, reuses it, flags changed artwork and never changes approval", async () => {

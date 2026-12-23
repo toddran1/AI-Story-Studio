@@ -17,12 +17,23 @@ import {
   applyVisualProfileProposal,
   inspectVisualProfile,
   proposeVisualProfile,
+  proposeCreatureForm,
+  type CreatureForm,
   resolveVisualProfileConflict,
   VisualProfileFieldState,
   VisualProfileProposal,
 } from "./api.js";
 
+const profileSectionTitles = {
+  appearance: "Appearance & prompts",
+  details: "Specific visual traits",
+  eras: "Appearance eras",
+  forms: "Creature forms",
+  references: "Reference images",
+};
+
 interface VisualProfileModalProps {
+  initialTab?: "forms";
   slug: string;
   entityId: string;
   entityName?: string;
@@ -140,11 +151,15 @@ export function VisualProfileModal({
   entityName,
   onClose,
   onUpdated,
+  initialTab,
 }: VisualProfileModalProps) {
   const [profile, setProfile] = useState<VisualEntityProfile | null>(null);
   const loadedProfile = useRef<VisualEntityProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [sheetFormId, setSheetFormId] = useState("");
+  const [generatingForm, setGeneratingForm] = useState<string>();
+  const dirty = profile !== null && JSON.stringify(profile) !== JSON.stringify(loadedProfile.current);
   const [generatingSheet, setGeneratingSheet] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [completeness, setCompleteness] = useState<Awaited<ReturnType<typeof inspectVisualProfile>> | null>(null);
@@ -161,7 +176,11 @@ export function VisualProfileModal({
   const [referenceZoom, setReferenceZoom] = useState(1);
   const [visualProfilePolicy, setVisualProfilePolicy] = useState<"prompt" | "skip">("prompt");
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"appearance" | "details" | "eras" | "forms" | "references">("appearance");
+  const [activeTab, setActiveTab] = useState<"appearance" | "details" | "eras" | "forms" | "references">(initialTab ?? "appearance");
+  const closeEditor = () => {
+    if (saving || generatingSheet || generatingForm || uploading) return;
+    if (!dirty || window.confirm("Close and discard unsaved Visual Profile changes?")) onClose();
+  };
   const [uploadRole, setUploadRole] = useState<VisualRole>("general_reference");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -176,7 +195,7 @@ export function VisualProfileModal({
         if (active) {
           loadedProfile.current = res;
           setProfile(res);
-          if (res.creatureForms?.some(form => form.status === "draft")) setActiveTab("forms");
+          if (initialTab === "forms" || res.creatureForms?.some(form => form.status === "draft")) setActiveTab("forms");
           else if (res.appearanceEras?.some(era => era.detectedChange && era.status === "draft")) setActiveTab("eras");
           inspectVisualProfile(slug, entityId).then(setCompleteness).catch(() => undefined);
           setLoading(false);
@@ -204,7 +223,7 @@ export function VisualProfileModal({
     return () => {
       active = false;
     };
-  }, [slug, entityId]);
+  }, [slug, entityId, initialTab]);
 
   useEffect(() => {
     let active = true;
@@ -286,6 +305,7 @@ export function VisualProfileModal({
     setError(null);
     try {
       const updated = await updateVisualProfile(slug, entityId, { ...profile, status: nextStatus });
+      loadedProfile.current = updated;
       setProfile(updated);
       onUpdated?.(updated);
       await inspectVisualProfile(slug, entityId).then(setCompleteness);
@@ -313,6 +333,7 @@ export function VisualProfileModal({
       reader.readAsDataURL(file);
       const dataBase64 = await base64Promise;
 
+      await savePendingProfile();
       const uploaded = await uploadVisualReference(slug, entityId, {
         filename: file.name,
         dataBase64,
@@ -320,6 +341,7 @@ export function VisualProfileModal({
         role: uploadRole,
       });
 
+      loadedProfile.current = uploaded.profile;
       setProfile(uploaded.profile);
       onUpdated?.(uploaded.profile);
     } catch (err) {
@@ -328,6 +350,30 @@ export function VisualProfileModal({
       if (fileInputRef.current) fileInputRef.current.value = "";
       setUploading(false);
     }
+  };
+
+  const handleGenerateFormDetails = async (form: CreatureForm) => {
+    setGeneratingForm(form.id);
+    setError(null);
+    try {
+      const details = await proposeCreatureForm(slug, entityId, form);
+      setProfile(current => current && ({
+        ...current,
+        creatureForms: current.creatureForms?.map(item => item.id === form.id ? { ...item, ...details, status: "draft" } : item),
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGeneratingForm(undefined);
+    }
+  };
+
+  const savePendingProfile = async () => {
+    if (!profile || !dirty) return;
+    const saved = await updateVisualProfile(slug, entityId, profile);
+    loadedProfile.current = saved;
+    setProfile(saved);
+    onUpdated?.(saved);
   };
 
   const handleGenerateFormSheet = async (formId: string) => {
@@ -342,7 +388,7 @@ export function VisualProfileModal({
     if (!profile) return;
     setSaving(true); setError(null);
     try {
-      await updateVisualProfile(slug, entityId, profile);
+      await savePendingProfile();
       const updated = await approveVisualReference(slug, entityId, refId, true, formId);
       loadedProfile.current = updated; setProfile(updated); onUpdated?.(updated);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setSaving(false); }
@@ -363,7 +409,7 @@ export function VisualProfileModal({
     if (!profile) return;
     setSaving(true); setError(null);
     try {
-      await updateVisualProfile(slug, entityId, profile);
+      await savePendingProfile();
       const updated = await approveVisualReference(slug, entityId, refId, true, undefined, eraId);
       loadedProfile.current = updated; setProfile(updated); onUpdated?.(updated);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
@@ -377,7 +423,7 @@ export function VisualProfileModal({
     try {
       const saved = await updateVisualProfile(slug, entityId, profile);
       loadedProfile.current = saved; setProfile(saved); onUpdated?.(saved);
-      const res = await generateStyleSheet(slug, entityId);
+      const res = await generateStyleSheet(slug, entityId, undefined, profile.creatureForms?.some(form => form.id === sheetFormId) ? sheetFormId : undefined);
       loadedProfile.current = res.profile; setProfile(res.profile);
       onUpdated?.(res.profile);
     } catch (err) {
@@ -416,8 +462,10 @@ export function VisualProfileModal({
     setSaving(true);
     setError(null);
     try {
+      await savePendingProfile();
       const result = await deleteVisualReference(slug, entityId, reference.id);
       if (!result.deleted) throw new Error("This reference image was already removed. Refresh the profile and try again.");
+      loadedProfile.current = result.profile;
       setProfile(result.profile);
       onUpdated?.(result.profile);
       if (viewingReference?.id === reference.id) setViewingReference(null);
@@ -458,6 +506,7 @@ export function VisualProfileModal({
     setSaving(true); setError(null);
     try {
       const updated = await resolveVisualProfileConflict(slug, entityId, conflictId, action);
+      loadedProfile.current = updated;
       setProfile(updated); onUpdated?.(updated); await refreshInspection();
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
     finally { setSaving(false); }
@@ -469,6 +518,7 @@ export function VisualProfileModal({
     setError(null);
     try {
       const updated = await applyVisualProfileProposal(slug, entityId, proposal, selectedProposalFields, saveWardrobeLooks);
+      loadedProfile.current = updated;
       setProfile(updated);
       setProposal(null);
       setRegenerationExpanded(false); setSelectedRegenerationFields([]);
@@ -486,7 +536,13 @@ export function VisualProfileModal({
     setSaving(true);
     setError(null);
     try {
-      const updated = await approveVisualReference(slug, entityId, refId, primary);
+      await savePendingProfile();
+      const reference = profile?.references.find(item => item.id === refId);
+      const formId = reference?.creatureFormId ?? reference?.provenance?.creatureFormId;
+      const eraId = reference?.appearanceEraId ?? reference?.provenance?.appearanceEraId;
+      const updated = await approveVisualReference(slug, entityId, refId, primary,
+        typeof formId === "string" ? formId : undefined, typeof eraId === "string" ? eraId : undefined);
+      loadedProfile.current = updated;
       setProfile(updated);
       onUpdated?.(updated);
     } catch (err) {
@@ -525,58 +581,60 @@ export function VisualProfileModal({
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={closeEditor}>
       <div className="modal-content visual-profile-modal" role="dialog" aria-modal={!viewingReference} aria-label={`Visual Profile: ${entityName || entityId}`} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="modal-title-row">
-            <h3>Visual Profile: {entityName || profile.entityId}</h3>
+            <span className="visual-profile-kicker">Visual Profile</span>
+            <h3>{entityName || profile.entityId}</h3>
             <span
               className={`badge status-${profile.status}`}
 
             >
-              {profile.status === "approved" ? "✓ Approved Canon" : "Draft (Not Enforced)"}
+              {profile.status === "approved" ? "Approved canon" : "Draft profile"}
             </span>
             {completeness && <small>{completeness.coreComplete} / {completeness.coreTotal} core details established</small>}
             {Boolean(Object.keys(completeness?.context?.storyBibleVisualEvidence?.values ?? {}).length) && <small>Story Bible visual evidence available</small>}
             {Boolean(Object.keys(completeness?.context?.storyBibleVisualEvidence?.conflicts ?? {}).length) && <small>Story Bible visual facts conflict; review source chapters</small>}
           </div>
           <VisualImpactPanel key={`${slug}:${entityId}`} slug={slug} entityId={entityId} />
-          <div className="visual-profile-header-actions"><button type="button" className="btn btn-outline" onClick={() => void reloadSavedProfile()}>Reload saved profile</button><button className="btn-close" aria-label="Close Visual Profile" onClick={onClose}>✕</button></div>
+          <div className="visual-profile-header-actions"><button type="button" className="btn btn-outline" onClick={() => void reloadSavedProfile()}>Reload saved profile</button><button className="btn-close" aria-label="Close Visual Profile" onClick={closeEditor}>✕</button></div>
         </div>
 
         {error && <div className="error-banner">{error}</div>}
         {profile.status === "draft" && Boolean(Object.keys(completeness?.context?.storyBibleVisualEvidence?.values ?? {}).length) && <button type="button" className="btn-secondary" onClick={useStoryBibleEvidence}>Use Story Bible visual facts in this draft</button>}
 
-        <div className="modal-tabs">
+        <nav className="modal-tabs" aria-label="Visual Profile sections">
           <button
-            className={`tab-btn ${activeTab === "appearance" ? "active" : ""}`}
+            type="button" aria-current={activeTab === "appearance" ? "true" : undefined} className={`tab-btn ${activeTab === "appearance" ? "active" : ""}`}
             onClick={() => setActiveTab("appearance")}
           >
             Appearance & Prompts
           </button>
           <button
-            className={`tab-btn ${activeTab === "details" ? "active" : ""}`}
+            type="button" aria-current={activeTab === "details" ? "true" : undefined} className={`tab-btn ${activeTab === "details" ? "active" : ""}`}
             onClick={() => setActiveTab("details")}
           >
             Specific Visual Traits{completeness ? ` · ${completeness.coreComplete}/${completeness.coreTotal}` : ""}
           </button>
           <button
-            className={`tab-btn ${activeTab === "eras" ? "active" : ""}`}
+            type="button" aria-current={activeTab === "eras" ? "true" : undefined} className={`tab-btn ${activeTab === "eras" ? "active" : ""}`}
             onClick={() => setActiveTab("eras")}
           >
             Appearance eras ({profile.appearanceEras?.length ?? 0})
           </button>
-          {profile.visualType === "creature" && <button className={`tab-btn ${activeTab === "forms" ? "active" : ""}`} onClick={() => setActiveTab("forms")}>Creature forms ({profile.creatureForms?.length ?? 0})</button>}
+          {profile.visualType === "creature" && <button type="button" aria-current={activeTab === "forms" ? "true" : undefined} className={`tab-btn ${activeTab === "forms" ? "active" : ""}`} onClick={() => setActiveTab("forms")}>Creature forms ({profile.creatureForms?.length ?? 0})</button>}
           <button
-            className={`tab-btn ${activeTab === "references" ? "active" : ""}`}
+            type="button" aria-current={activeTab === "references" ? "true" : undefined} className={`tab-btn ${activeTab === "references" ? "active" : ""}`}
             onClick={() => setActiveTab("references")}
           >
             Reference Images ({profile.references.length})
           </button>
-        </div>
+        </nav>
 
-        <div className="modal-body">
-          {activeTab === "forms" && <VisualCreatureForms profile={profile} busy={saving || generatingSheet} onChange={(next) => { if (!saving && !generatingSheet) setProfile(next); }} onGenerate={handleGenerateFormSheet} onApprove={handleApproveFormSheet} referenceUrl={referenceUrl} />}
+        <div key={activeTab} className={`modal-body profile-panel profile-panel-${activeTab}`}>
+          <h4 className="profile-panel-title">{profileSectionTitles[activeTab]}</h4>
+          {activeTab === "forms" && <VisualCreatureForms profile={profile} busy={saving || generatingSheet || Boolean(generatingForm)} onChange={(next) => { if (!saving && !generatingSheet) setProfile(next); }} generatingForm={generatingForm} onGenerateDetails={handleGenerateFormDetails} onGenerate={handleGenerateFormSheet} onApprove={handleApproveFormSheet} referenceUrl={referenceUrl} />}
           {activeTab === "eras" && <VisualAppearanceEras profile={profile} onChange={(next) => { if (!saving && !generatingSheet) setProfile(next); }} busy={saving || generatingSheet} onGenerate={handleGenerateEraSheet} onApprove={handleApproveEraSheet} referenceUrl={referenceUrl} />}
               {proposal && activeTab !== "references" && activeTab !== "eras" && activeTab !== "forms" && (
                 <details className="visual-proposal-panel" open={proposalExpanded} onToggle={(event) => setProposalExpanded(event.currentTarget.open)}>
@@ -1145,6 +1203,7 @@ export function VisualProfileModal({
               <div className="references-toolbar">
                 <div className="upload-controls">
                   <select
+                    aria-label="Upload reference type"
                     value={uploadRole}
                     onChange={(e) => setUploadRole(e.target.value as VisualRole)}
                   >
@@ -1164,7 +1223,7 @@ export function VisualProfileModal({
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    disabled={uploading}
+                    disabled={uploading || saving || generatingSheet}
                     onClick={() => fileInputRef.current?.click()}
                   >
                     {uploading ? "Uploading..." : "Upload Reference Image"}
@@ -1177,15 +1236,23 @@ export function VisualProfileModal({
                     <option value="skip">Generate without profile</option>
                   </select>
                 </label>
+                <div className="reference-sheet-controls">
+                {Boolean(profile.creatureForms?.length) && <label>Style sheet subject
+                  <select value={profile.creatureForms?.some(form => form.id === sheetFormId) ? sheetFormId : ""} disabled={saving || generatingSheet} onChange={event => setSheetFormId(event.target.value)}>
+                    <option value="">Base profile</option>
+                    {profile.creatureForms?.map(form => <option key={form.id} value={form.id}>{form.name}</option>)}
+                  </select>
+                </label>}
                 <button
                   type="button"
-                  className="btn btn-outline"
-                  disabled={generatingSheet}
+                  className="btn btn-primary"
+                  disabled={saving || generatingSheet || uploading}
                   onClick={handleGenerateStyleSheet}
                   title="Generate a multi-view visual reference sheet for this entity"
                 >
-                  {generatingSheet ? "Generating Style Sheet..." : "Create Style Sheet"}
+                  {generatingSheet ? "Generating…" : "Generate style sheet"}
                 </button>
+                </div>
               </div>
 
               {profile.references.length === 0 ? (
@@ -1194,7 +1261,10 @@ export function VisualProfileModal({
                 </div>
               ) : (
                 <div className="reference-grid">
-                  {profile.references.map((ref) => (
+                  {profile.references.map((ref) => {
+                    const form = profile.creatureForms?.find(item => item.id === (ref.creatureFormId ?? ref.provenance?.creatureFormId));
+                    const needsFormReview = Boolean(form?.detectedSource?.needsReview);
+                    return (
                     <div key={ref.id} className="reference-card">
                       <button type="button" className="reference-image-wrapper" onClick={() => openReference(ref)} title="View full-size reference image" aria-label={`View ${ref.role.replace(/_/g, " ")} reference`}>
                         <img
@@ -1205,7 +1275,7 @@ export function VisualProfileModal({
                         />
                       </button>
                       <div className="reference-meta">
-                        <span className="reference-role">{ref.role.replace(/_/g, " ")}</span>
+                        <span className="reference-role">{profile.creatureForms?.find(form => form.id === (ref.creatureFormId ?? ref.provenance?.creatureFormId))?.name ?? ref.role.replace(/_/g, " ")}</span>
                         <span className="reference-source">{ref.provenance?.rejectedAt ? "Rejected" : ref.approved ? "Approved" : "Review required"} · {ref.source}</span>
                         {ref.replacesReferenceId && <span className="reference-source">Revision of {ref.replacesReferenceId}</span>}
                       </div>
@@ -1213,23 +1283,40 @@ export function VisualProfileModal({
                         {([ ["fromChapter", "From chapter"], ["toChapter", "Through chapter"], ["wardrobe", "Matching outfit"], ["timeOfDay", "Time / lighting variant"], ["locationVariant", "Location / equipment cue"], ["activationTrigger", "Required ability / transformation"] ] as const).map(([key,label]) => <label key={key}>{label}<input type={key === "fromChapter" || key === "toChapter" ? "number" : "text"} min={1} maxLength={key === "activationTrigger" ? 300 : 500} value={ref.applicability?.[key] ?? ""} onChange={event => setProfile(current => current ? { ...current, references: current.references.map(reference => reference.id === ref.id ? { ...reference, applicability: { ...reference.applicability, [key]: event.target.value ? key === "fromChapter" || key === "toChapter" ? Number(event.target.value) : event.target.value : undefined } } : reference) } : current)} /></label>)}
                         <label>Appearance state<select value={ref.applicability?.state ?? "baseline"} onChange={event => setProfile(current => current ? { ...current, references: current.references.map(reference => reference.id === ref.id ? { ...reference, applicability: { ...reference.applicability, state: event.target.value as "baseline" | "activated" | "transformed" } } : reference) } : current)}><option value="baseline">Normal / inactive</option><option value="activated">Ability activated</option><option value="transformed">Transformed</option></select></label>
                       </details>
+                      {form?.detectedSource?.needsReview && <details className="reference-applicability form-source-review" open>
+                        <summary>Review updated source evidence</summary>
+                        {form.sourceExcerpts?.map((excerpt, index) => <blockquote key={index}>{excerpt}</blockquote>)}
+                        <p>{form.appearance}</p>
+                        <label className="appearance-era-reference">
+                          <input type="checkbox" disabled={saving || generatingSheet || uploading} onChange={event => {
+                            if (!event.target.checked) return;
+                            setProfile(current => current && ({
+                              ...current,
+                              creatureForms: current.creatureForms?.map(item => item.id === form.id && item.detectedSource
+                                ? { ...item, detectedSource: { ...item.detectedSource, needsReview: false } }
+                                : item),
+                            }));
+                          }} />
+                          I reviewed the evidence and want to keep this form design
+                        </label>
+                      </details>}
                       {!ref.approved && (
                         <div className="reference-actions">
                           <button type="button" className="btn btn-outline" onClick={() => openReference(ref)}>View</button>
                           <button type="button" className="btn btn-outline" onClick={() => handleDownloadReference(ref)}>Download</button>
                           {!ref.provenance?.rejectedAt && <>
-                            <button type="button" className="btn btn-secondary" disabled={saving} onClick={() => handleApproveReference(ref.id, false)}>Approve</button>
-                            <button type="button" className="btn btn-primary" disabled={saving} onClick={() => handleApproveReference(ref.id, true)}>Set primary</button>
+                            <button type="button" className="btn btn-secondary" disabled={needsFormReview || saving || generatingSheet || uploading} onClick={() => handleApproveReference(ref.id, false)}>Save & approve</button>
+                            <button type="button" className="btn btn-primary" disabled={needsFormReview || saving || generatingSheet || uploading} onClick={() => handleApproveReference(ref.id, true)}>Approve as primary</button>
                           </>}
-                          <button type="button" className="btn btn-danger" disabled={saving} onClick={() => void handleDeleteReference(ref)}>Delete</button>
+                          <button type="button" className="btn btn-danger" disabled={saving || generatingSheet || uploading} onClick={() => void handleDeleteReference(ref)}>Delete</button>
                         </div>
                       )}
                       {ref.approved && ref.role !== "primary_reference" && (
-                        <div className="reference-actions"><button type="button" className="btn btn-outline" onClick={() => openReference(ref)}>View</button><button type="button" className="btn btn-outline" onClick={() => handleDownloadReference(ref)}>Download</button><button type="button" className="btn btn-outline" disabled={saving} onClick={() => handleApproveReference(ref.id, true)}>Make primary</button><button type="button" className="btn btn-danger" disabled={saving} onClick={() => void handleDeleteReference(ref)}>Delete</button></div>
+                        <div className="reference-actions"><button type="button" className="btn btn-outline" onClick={() => openReference(ref)}>View</button><button type="button" className="btn btn-outline" onClick={() => handleDownloadReference(ref)}>Download</button><button type="button" className="btn btn-outline" disabled={needsFormReview || saving || generatingSheet || uploading} onClick={() => handleApproveReference(ref.id, true)}>Make primary</button><button type="button" className="btn btn-danger" disabled={saving || generatingSheet || uploading} onClick={() => void handleDeleteReference(ref)}>Delete</button></div>
                       )}
-                      {ref.approved && ref.role === "primary_reference" && <div className="reference-actions"><button type="button" className="btn btn-outline" onClick={() => openReference(ref)}>View</button><button type="button" className="btn btn-outline" onClick={() => handleDownloadReference(ref)}>Download</button><span className="reference-primary">Primary</span><button type="button" className="btn btn-danger" disabled={saving} onClick={() => void handleDeleteReference(ref)}>Delete</button></div>}
+                      {ref.approved && ref.role === "primary_reference" && <div className="reference-actions"><button type="button" className="btn btn-outline" onClick={() => openReference(ref)}>View</button><button type="button" className="btn btn-outline" onClick={() => handleDownloadReference(ref)}>Download</button><span className="reference-primary">Primary</span><button type="button" className="btn btn-danger" disabled={saving || generatingSheet || uploading} onClick={() => void handleDeleteReference(ref)}>Delete</button></div>}
                     </div>
-                  ))}
+                  ); })}
                 </div>
               )}
             </div>
@@ -1237,16 +1324,14 @@ export function VisualProfileModal({
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn btn-secondary" disabled={saving} onClick={() => void handleStatusToggle()}>
+          <span className="visual-profile-save-state" role="status">{dirty ? "Unsaved changes" : "Profile saved"}</span>
+          <button type="button" className="btn btn-outline" disabled={saving || generatingSheet || Boolean(generatingForm)} onClick={() => void handleStatusToggle()}>
             {profile.status === "approved" ? "Return to draft" : "Approve Visual Profile"}
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={onClose}>
-            Close
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={saving || generatingSheet}
+            disabled={!dirty || saving || generatingSheet || Boolean(generatingForm)}
             onClick={() => handleSave()}
           >
             {saving ? "Saving..." : "Save Visual Profile"}

@@ -91,7 +91,7 @@ async function main() {
   const command = parseSummaryArgs(process.argv.slice(2));
   const env = loadEnvironment(); const root = resolveStudioRoot(env); const runtime = createPipelineRuntime(env); const service = new SummaryService(root, runtime.router);
   const media = new SummaryMediaService(root, runtime.router, runtime.tts, runtime.censor, runtime.audio, runtime.transcriber);
-  const config = alignmentConfig(env, root); const visuals = new SummaryVisualService(root, media, runtime.images, new FfmpegVideoProcessor(), config, createAlignmentEngine(config));
+  const config = alignmentConfig(env, root); const visuals = new SummaryVisualService(root, media, runtime.images, new FfmpegVideoProcessor(), config, createAlignmentEngine(config), undefined, model => runtime.router.forStage(model));
   await runSummaryCommand(command, { root, service, media, visuals, stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 }
 
@@ -114,7 +114,7 @@ export async function runSummaryCommand(command: SummaryCommand, dependencies: {
   }
   if (command.action === "artwork" || command.action === "video" || command.action === "produce" || (command.action === "export" && command.type === "video")) {
     const visuals = dependencies.visuals; if (!visuals) throw new Error("Summary visual services are not configured");
-    const result = await withStoryLock<unknown>(root, command.story, `summary ${command.action}`, () => command.action === "export" ? visuals.export(command.story, command.id, "video") : visuals[command.action](command.story, command.id, command.input, (event) => { stderr(`${event.type}${event.scene ? ` ${event.scene}` : ""}\n`); }));
+    const result = await withStoryLock<unknown>(root, command.story, `summary ${command.action}`, () => command.action === "export" ? visuals.export(command.story, command.id, "video") : visuals[command.action === "artwork" ? "artworkWithReview" : command.action](command.story, command.id, command.input, (event) => { stderr(`${event.type}${event.scene ? ` ${event.scene}` : ""}\n`); }));
     stdout(`${JSON.stringify(result, null, 2)}\n`);
     if (command.action === "produce" && result && typeof result === "object" && "status" in result && result.status === "blocked") {
       const blocked = result as { preflight?: { requiresDecision?: Array<{ name: string; entityId: string }> }; beforeUpstream?: boolean };

@@ -1,3 +1,4 @@
+import { pendingArtworkReview } from "../artwork/review.js";
 import { stat } from "node:fs/promises";
 import { Chapter, StageName, chapterSchema } from "../domain/chapter.js";
 import { Story } from "../domain/story.js";
@@ -77,7 +78,7 @@ async function stageLooksReusable(chapter: Chapter, stage: StageName, paths: Ret
     const enabled = enabledProductionScenes(parsed.data.scenes);
     if (!enabled.length) return false;
     for (const scene of enabled) {
-      if (scene.artwork.status !== "complete" || !scene.artwork.imageFingerprint || !root || !slug || chapterNumber === undefined || await fileFingerprint(sceneImagePath(root, slug, chapterNumber, scene.id)) !== scene.artwork.imageFingerprint) return false;
+      if (pendingArtworkReview(scene) || ["needs-regeneration", "rejected"].includes(scene.artwork.review) || scene.artwork.status !== "complete" || !scene.artwork.imageFingerprint || !root || !slug || chapterNumber === undefined || await fileFingerprint(sceneImagePath(root, slug, chapterNumber, scene.id)) !== scene.artwork.imageFingerprint) return false;
     }
     return true;
   }

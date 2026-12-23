@@ -9,7 +9,7 @@ export const imageScopeSchema = z.object({ chapters: z.array(z.number().int().po
 export const imageStoryboardInputSchema = imageScopeSchema.safeExtend({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(100).default(40) });
 export const imageAutomationSchema = z.object({
   scope: imageScopeSchema, sceneKeys: z.array(z.string().min(1).max(300)).max(10000).optional(), planMissingScenes: z.boolean().default(true), draftMissingProfiles: z.boolean().default(true),
-  budgetUsd: z.number().positive().max(10000).default(10), maxRequests: z.number().int().min(1).max(1000).default(50), maxRepairs: z.number().int().min(0).max(3).default(1),
+  budgetUsd: z.number().positive().max(10000).default(10), maxRequests: z.number().int().min(1).max(1000).default(50), maxRepairs: z.number().int().min(0).max(3).default(2),
   imageAllowanceUsd: z.number().positive().max(100).default(1), checkAllowanceUsd: z.number().positive().max(100).default(.25), planningAllowanceUsd: z.number().positive().max(100).default(.5),
 }).strict();
 export type ImageAutomation = z.infer<typeof imageAutomationSchema>;

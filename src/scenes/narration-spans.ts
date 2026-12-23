@@ -3,6 +3,73 @@ import type { AlignedWord } from "../alignment/types.js";
 import { tokenizeNarration } from "../alignment/quality.js";
 import { boundedDurations, validateSceneCoverage } from "./timing.js";
 
+type NarrationSpan = {
+  id?: string; startSeconds: number; endSeconds: number;
+  narrationStartWord?: number | null; narrationEndWord?: number | null;
+  narrationText?: string; narrationAnchor?: string | null;
+};
+
+const comparisonWords = (text: string) => tokenizeNarration(text).map(word =>
+  word.toLowerCase().replace(/’/g, "'").replace(/[^\p{L}\p{N}]+$/u, ""));
+
+export function neighboringNarration(scenes: readonly (NarrationSpan & { disabled?: boolean })[], sceneId: string) {
+  const enabled = scenes.filter(scene => !scene.disabled || scene.id === sceneId);
+  const index = enabled.findIndex(scene => scene.id === sceneId);
+  if (index < 0) return undefined;
+  return {
+    before: enabled[index - 1]?.narrationText?.slice(-1200),
+    selectedAnchor: enabled[index]?.narrationAnchor,
+    after: enabled[index + 1]?.narrationText?.slice(0, 1200),
+  };
+}
+
+/** Use only the lead-in and the selected instant. Ambiguous or legacy anchors
+ * leave the saved shot direction as the sole description of the beat. */
+export function artworkNarrationExcerpt(scene: NarrationSpan): string | undefined {
+  if (!scene.narrationText || !scene.narrationAnchor) return undefined;
+  const words = tokenizeNarration(scene.narrationText);
+  const normalized = comparisonWords(scene.narrationText);
+  const anchor = comparisonWords(scene.narrationAnchor);
+  if (!anchor.length) return undefined;
+  const matches = normalized.flatMap((word, index) =>
+    word === anchor[0] && anchor.every((part, offset) => normalized[index + offset] === part) ? [index] : []);
+  if (matches.length !== 1) return undefined;
+
+  const anchorStart = matches[0]!;
+  const earliest = Math.max(0, anchorStart - 60);
+  let start = anchorStart;
+  let sentenceEnds = 0;
+  while (start > earliest) {
+    if (/[.!?…。！？]$/u.test(words[start - 1]!) && ++sentenceEnds === 3) break;
+    start--;
+  }
+  return words.slice(start, anchorStart + anchor.length).join(" ");
+}
+
+export function sceneNarrationIssues(scenes: readonly NarrationSpan[], narrationWords?: number, requireAnchors = false) {
+  const assigned = scenes.map(scene => (scene.narrationEndWord ?? 0) - (scene.narrationStartWord ?? 0));
+  const total = narrationWords ?? assigned.reduce((sum, count) => sum + Math.max(0, count), 0);
+  const typicalSpan = total / scenes.length;
+  const duration = scenes.at(-1)?.endSeconds ?? 0;
+  const expectedWordsPerSecond = duration ? total / duration : 0;
+  return scenes.flatMap((scene, index) => {
+    const label = scene.id ?? `Scene ${index + 1}`;
+    const count = assigned[index]!;
+    // Permit genuinely brief cues. Reject multiple seconds assigned to a
+    // couple of words when the narration and neighboring shots establish a
+    // much denser speech rate.
+    if (count > 0 && count <= Math.max(2, Math.floor(typicalSpan * 0.12)) &&
+        typicalSpan >= 12 && (scene.endSeconds - scene.startSeconds) * expectedWordsPerSecond >= count * 5) {
+      return [`${label} assigns ${count} narration words to ${(scene.endSeconds - scene.startSeconds).toFixed(1)} seconds. Reassign the surrounding beats before generating artwork.`];
+    }
+    if (!scene.narrationAnchor && (!requireAnchors || count < 6)) return [];
+    const excerpt = comparisonWords(scene.narrationAnchor ?? "").join(" ");
+    const assignedText = ` ${comparisonWords(scene.narrationText ?? "").join(" ")} `;
+    return excerpt && (!requireAnchors || excerpt.split(" ").length >= 3) && assignedText.includes(` ${excerpt} `)
+      ? [] : [`${label} needs an exact narration excerpt for the depicted action within its assigned words.`];
+  });
+}
+
 export function bindNarrationSpans(scenes: Scene[], narration: string) {
   const words = tokenizeNarration(narration);
   if (words.length < scenes.length) throw new Error("Scene count exceeds narration word count");
@@ -32,7 +99,9 @@ export function timeNarrationScenes(scenes: Scene[], duration: number, words?: A
   const active = scenes.filter((scene) => !scene.disabled);
   const lastWord = active.at(-1)?.narrationEndWord;
   if (!lastWord) throw new Error("Scene narration spans are missing");
-  const usable = words?.length === lastWord && words.every((word, index) => word.end > word.start && word.end <= duration && (!index || word.start >= words[index - 1]!.end));
+  // The aligner accepts up to 250 ms of tail overhang. Only interior cuts
+  // inside the mastered audio are used, and the last frame ends with the audio.
+  const usable = active.slice(1).every(scene => (words?.[scene.narrationStartWord!]?.start ?? Infinity) < duration) && words?.length === lastWord && words.every((word, index) => word.end > word.start && word.end <= duration + 0.25 && (!index || word.start >= words[index - 1]!.end));
   if (!active.length) throw new Error("Keep at least one scene enabled");
   // Estimated word timing can leave the final visual beat on screen for a
   // fraction of a second. Keep every scene visible for a useful minimum while
@@ -54,14 +123,11 @@ export function timeNarrationScenes(scenes: Scene[], duration: number, words?: A
 /** Chapter stills follow spoken beat boundaries when a current alignment is
  * available. Fall back to bounded word-weighted pacing, never stale timings. */
 export function timeChapterNarrationScenes(scenes: Scene[], duration: number, settings: import("./types.js").SceneSettings, words?: AlignedWord[], preferWordWeights = true) {
-  const lastWord = scenes.at(-1)?.narrationEndWord;
-  const usable = Boolean(lastWord && words?.length === lastWord && words.every((word,index) => word.end > word.start && word.end <= duration && (!index || word.start >= words[index-1]!.end)));
-  if (usable) {
-    const aligned = scenes.map((scene,index) => ({ ...scene, startSeconds: index ? words![scene.narrationStartWord!]!.start : 0, endSeconds: index === scenes.length-1 ? duration : words![scenes[index+1]!.narrationStartWord!]!.start }));
-    try { validateSceneCoverage(aligned,duration,settings); return aligned; } catch { /* The requested minimum/maximum still duration remains authoritative. */ }
-  }
-  if (!preferWordWeights) return scenes;
+  const timed = timeNarrationScenes(scenes, duration, words);
+  if (timed.timingMethod === "aligned") return timed;
+  if (!preferWordWeights) return { scenes, timingMethod: "estimated" as const };
   const durations = boundedDurations(scenes.map(s => Math.max(1,(s.narrationEndWord ?? 1)-(s.narrationStartWord ?? 0))),duration,Math.min(duration,settings.minimumDurationSeconds),settings.maximumDurationSeconds);
   let cursor=0;
-  return scenes.map((scene,index) => { const start=cursor; cursor=index===scenes.length-1?duration:cursor+durations[index]!; return { ...scene,startSeconds:Math.round(start * 1000) / 1000,endSeconds:Math.round(cursor * 1000) / 1000 }; });
+  const estimated = scenes.map((scene,index) => { const start=cursor; cursor=index===scenes.length-1?duration:cursor+durations[index]!; return { ...scene,startSeconds:Math.round(start * 1000) / 1000,endSeconds:Math.round(cursor * 1000) / 1000 }; });
+  return { scenes: estimated, timingMethod: "estimated" as const };
 }

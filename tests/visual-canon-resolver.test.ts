@@ -15,6 +15,23 @@ describe("Visual Canon Prompt Resolver", () => {
   let bible: StoryBible;
   const artDirection = createDefaultArtDirection("cinematic manhwa digital art").presets[0];
 
+  it("includes the setup through the selected shot and excludes the following reaction", () => {
+    const scene: Scene = {
+      startSeconds: 0, endSeconds: 10, importance: "standard", artwork: { status: "pending", review: "unreviewed", versions: [] },
+      id: "scene-007", characters: [], entityIds: [], summary: "The pair approaches.", visualPrompt: "A medium shot of the pair.",
+      narrationText: "The students arrived. Someone called from behind him. He turned around. She had her arm wrapped around his. He sneered and looked away.",
+      narrationAnchor: "her arm wrapped around his",
+    };
+    const resolve = (input: Scene) => resolveVisualCanonPrompt({ scene: input, story, bible: emptyStoryBible(), artDirection, visualProfiles: {} }).prompt;
+    const prompt = resolve(scene);
+    expect(prompt).toContain("Someone called from behind him. He turned around. She had her arm wrapped around his");
+    expect(prompt).not.toContain("sneered");
+    expect(prompt).not.toContain("The students arrived");
+    expect(resolve({ ...scene, narrationAnchor: undefined })).not.toContain("NARRATION THROUGH THE SELECTED MOMENT");
+    expect(resolve({ ...scene, narrationText: scene.narrationText + " She had her arm wrapped around his again." }))
+      .not.toContain("NARRATION THROUGH THE SELECTED MOMENT");
+  });
+
   it("resolves retained scene IDs through merged canonical identities", () => {
     const target = { id: entityId1, canonicalName: "Ye Lingfei", type: "character", mergedFromIds: [entityId2] } as StoryBible["canonicalEntities"][number];
     const scene = { id: "scene-001", entityIds: [entityId2], characters: [] } as unknown as Scene;
@@ -193,7 +210,8 @@ describe("Visual Canon Prompt Resolver", () => {
     expect(resolved.prompt).toContain("Charcoal battle robe with reinforced leather vambraces");
 
     // Negative prompt contains profile additions
-    expect(resolved.negativePrompt).toContain("blonde hair, short hair, modern clothes");
+    expect(resolved.prompt).toContain("blonde hair, short hair, modern clothes");
+    expect(resolved.negativePrompt).not.toContain("blonde hair, short hair, modern clothes");
 
     // Entity fingerprint is recorded
     expect(resolved.entityVisualFingerprints[entityId1]).toBeDefined();

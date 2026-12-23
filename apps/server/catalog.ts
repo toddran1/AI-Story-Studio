@@ -1545,7 +1545,7 @@ function resolvedArtworkBehavior(story: Story) {
   const settings = story.artwork;
   const target = resolveTargetDimensions(settings.outputResolution, settings.aspectRatio);
   const estimate = estimateNativeDimensions(
-    imageNativeTiers(settings.provider, settings.aspectRatio, settings.model),
+    imageNativeTiers(settings.provider, settings.aspectRatio, settings.model, settings.size),
     qualityTierIndex(settings.quality)
   );
   const nativeEstimate = estimate ? `${estimate.width}x${estimate.height} (${estimate.label})` : undefined;

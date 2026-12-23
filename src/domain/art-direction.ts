@@ -46,6 +46,28 @@ export const createArtDirectionPresetSchema = artDirectionPresetEditSchema.requi
 export type CreateArtDirectionPresetInput = z.infer<typeof createArtDirectionPresetSchema>;
 export type UpdateArtDirectionPresetInput = z.infer<typeof artDirectionPresetEditSchema>;
 
+export const CONTEMPORARY_US_URBAN_FANTASY: CreateArtDirectionPresetInput = {
+  name: "Contemporary U.S. Urban Fantasy",
+  artStyle: "Photorealistic",
+  customStylePrompt: "Observational live-action supernatural drama. Use believable people and locations, natural skin and fabric, and ordinary imperfections. Compose a specific story moment with the visual restraint of an American independent film.",
+  visualTone: "Contemporary U.S. urban fantasy, character-led and grounded. Ordinary life feels familiar before a supernatural detail interrupts it.",
+  colorDirection: "Natural daylight, neutral shadows and lived-in colors. Let the chosen location set the palette. Reserve saturated light for active supernatural effects.",
+  lightingDirection: "Use a motivated source for this shot, such as late morning through a window, overhead classroom fluorescents, or parking-lot lights. Preserve natural falloff and contact shadows.",
+  cameraStyle: "Eye-level and over-the-shoulder views for conversations. Use a wide shot to establish actual geography and reserve close-ups for meaningful reactions or objects. Vary the viewpoint with the beat.",
+  compositionTendencies: "People share space naturally. Favor readable eyelines, varied depth, slight asymmetry and incidental details that establish how a place is used.",
+  environmentStyle: "Where the story leaves design open, use contemporary U.S. locations. A school can use brick or concrete buildings, practical school clothes, sidewalks and parking; a home can use painted drywall, familiar fixtures and mismatched furnishings. Choose details suited to the particular place. Honor established landmarks and story-specific architecture.",
+  characterRenderingGuidance: "Preserve named characters' established identities, notable traits, and appearances. Where background casting is open, use the range of ages, builds, hairstyles, complexions and everyday clothing found in a contemporary U.S. community.",
+  globalNegativePrompt: "airbrushed skin, waxy faces, stiff fashion poses, synchronized extras, copied faces, forced symmetry, heavy bloom, decorative neon, fake legible lettering, logos, watermark",
+  additionalVisualInstructions: "Use approved references for the identity and details assigned to them. Follow the current scene for its camera placement, body language, lighting and activity. Use grounded local detail instead of flags, logos or stock national symbols.",
+};
+
+export function sceneArtDirectionContext(preset: ArtDirectionPreset) {
+  return JSON.stringify({
+    medium: preset.artStyle, tone: preset.visualTone, environment: preset.environmentStyle,
+    camera: preset.cameraStyle, composition: preset.compositionTendencies,
+  });
+}
+
 export const storyArtDirectionSchema = z.object({
   activePresetId: z.string().min(1).default("preset_main_style"),
   presets: z.array(artDirectionPresetSchema).min(1).default([
