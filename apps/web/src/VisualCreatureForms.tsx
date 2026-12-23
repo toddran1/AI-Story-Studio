@@ -28,7 +28,23 @@ export function VisualCreatureForms({ profile, onChange, busy, onGenerate, onApp
       <div className="creature-form-media">
       <button type="button" className="btn btn-secondary" onClick={() => onGenerate(form.id)}>{busy ? "Working…" : "Save and generate form reference sheet"}</button>
       {profile.references.filter(reference => form.referenceIds.includes(reference.id)).map(reference => <div className="creature-sheet-card" key={reference.id}><a href={referenceUrl(reference.id)} target="_blank" rel="noopener noreferrer"><img src={referenceUrl(reference.id)} alt={`${form.name} reference`} /></a><p>{reference.provenance?.identityMode === "image-conditioned" ? "Generated with an approved identity image" : reference.provenance?.identityReason as string}</p><p>{reference.approved ? "Approved reference" : "Candidate — review before approval"}</p>{(!reference.approved || form.status !== "approved") && <button type="button" className="btn btn-primary" onClick={() => onApprove(form.id,reference.id)}>Save & approve sheet and form</button>}</div>)}
-      <fieldset className="profile-reference-picker"><legend>Assign approved references</legend>{profile.references.filter(reference => reference.approved).map(reference => <label key={reference.id}><input type="checkbox" checked={form.referenceIds.includes(reference.id)} onChange={event => update(form.id,{ referenceIds:event.target.checked ? [...form.referenceIds,reference.id] : form.referenceIds.filter(id => id !== reference.id) })} />{reference.role.replaceAll("_", " ")} <small>{reference.id}</small></label>)}</fieldset>
+      <fieldset className="profile-reference-picker">
+        <legend>Assign approved references</legend>
+        {profile.references.filter(reference => reference.approved).map(reference => {
+          const scopeId = reference.creatureFormId ?? reference.provenance?.creatureFormId;
+          const scopedForm = forms.find(item => item.id === scopeId);
+          const linkedForms = forms.filter(item => item.referenceIds.includes(reference.id));
+          const name = scopedForm?.name ?? (linkedForms.length === 1 ? linkedForms[0]?.name : undefined) ?? "Base profile";
+          const kind = reference.source === "style_sheet" ? "Style sheet" : reference.role.replaceAll("_", " ");
+          return <label key={reference.id} title={reference.id}>
+            <input type="checkbox" checked={form.referenceIds.includes(reference.id)} onChange={event => update(form.id, {
+              referenceIds: event.target.checked ? [...form.referenceIds, reference.id] : form.referenceIds.filter(id => id !== reference.id),
+            })} />
+            <img className="profile-reference-thumbnail" src={referenceUrl(reference.id)} alt="" loading="lazy" />
+            <span><strong>{name}</strong><small>{kind} · {new Date(reference.createdAt).toLocaleString()}</small></span>
+          </label>;
+        })}
+      </fieldset>
       </div>
       <button type="button" className="btn btn-danger creature-form-remove" onClick={() => onChange({ ...profile, creatureForms: forms.filter(item => item.id !== form.id), dismissedAppearanceEraIds: [...(profile.dismissedAppearanceEraIds ?? []),form.id] })}>Remove / dismiss form</button>
     </fieldset>)}

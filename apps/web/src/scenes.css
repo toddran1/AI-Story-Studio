@@ -488,3 +488,11 @@
   .visual-profile-modal .reference-image-wrapper img { transition: none; }
   .visual-profile-modal .reference-image-wrapper:hover img { transform: none; }
 }
+
+.visual-profile-modal .profile-reference-picker label { flex-wrap: nowrap; }
+.profile-reference-picker .profile-reference-thumbnail {
+  flex: 0 0 42px; width: 42px; height: 42px; object-fit: contain;
+  border: 1px solid var(--profile-rule); border-radius: 5px;
+}
+.profile-reference-picker label > span { min-width: 0; overflow-wrap: anywhere; }
+.profile-reference-picker label small { display: block; }
