@@ -257,6 +257,7 @@ describe("Visual Entity Profiles", () => {
       name: "fake-image-provider",
       validateConfiguration: async () => {},
       generate: async (input: { prompt: string }) => {
+        expect(input).toMatchObject({ size: "1536x1024", quality: "medium" });
         prompt = input.prompt;
         return ({
         data: Buffer.from("fake-style-sheet-bytes"),
@@ -269,6 +270,7 @@ describe("Visual Entity Profiles", () => {
 
     const fakeStory: any = {
       slug,
+      referenceSheets: { openai: { size: "1536x1024", quality: "medium" }, gemini: { resolution: "2K" } },
       artwork: {
         provider: "openai",
         model: "dall-e-3",

@@ -1,3 +1,7 @@
+import { requiredCreatureVisibleCount } from "../visual-canon/creature-look.js";
+import { fingerprint } from "../utils/hash.js";
+import { checkedStateDetail } from "../scenes/checked-state-text.js";
+import { artworkNarrationExcerpt } from "../scenes/narration-spans.js";
 import type { Story } from "../domain/story.js";
 import type { Scene, ArtworkVersion } from "../scenes/types.js";
 import type { ResolvedSceneVisualPrompt } from "../visual-canon/resolver.js";
@@ -54,11 +58,11 @@ function boundedEntries<T>(entries: readonly T[], limit: number) {
 /** The shot and exact image labels take priority over expandable supporting context. */
 export function serializeArtworkReviewInput(input: {
   shotBrief: string; resolvedFrame: string;
-  scene: { narration?: string; summary: string; creatureGroups?: Scene["creatureGroups"] };
+  scene: { narration?: string; summary: string; creatureGroups?: Scene["creatureGroups"]; checkedState?: Scene["checkedState"] };
   productionAspectRatio: unknown; identityNamesByEntity?: ReviewIdentities["identityNamesByEntity"];
   withheldIdentityDetails?: ReviewIdentities["withheldIdentityDetails"];
   expectedDesign: Array<{ entityId: string; name: string; description: string; visualPrompt?: string }>;
-  referenceLabels: Array<{ image: number; entityId?: string; entity?: string; referenceId?: string }>;
+  referenceLabels: Array<{ image: number; entityId?: string; entity?: string; referenceId?: string; role?: string }>;
 }) {
   const relevantIds = new Set(input.referenceLabels.map(label => label.entityId));
   const identities = input.identityNamesByEntity ?? [];
@@ -74,7 +78,10 @@ export function serializeArtworkReviewInput(input: {
     scene: {
       summary: boundedText(input.scene.summary, 1000),
       narration: boundedText(input.scene.narration ?? "", 3500),
-      creatureGroups: boundedEntries(input.scene.creatureGroups ?? [], 4000),
+      creatureGroups: boundedEntries((input.scene.creatureGroups ?? []).map(({ count, visibleCount, ...group }) => ({
+        ...group, storyCount: count, requiredVisibleCount: requiredCreatureVisibleCount({ count, visibleCount }) ?? null,
+      })), 4000),
+      checkedState: (input.scene.checkedState ?? []).map(({ key, visibility, detail }) => ({ key, visibility, detail: checkedStateDetail(visibility, detail) })),
     },
   };
   const remaining = Math.max(0, 52_000 - Buffer.byteLength(JSON.stringify(required)) - 256);
@@ -93,6 +100,7 @@ export async function buildArtworkReviewInput(options: {
 }) {
   const { root, story, scene, version, imagePath, productionPath, preview } = options;
   const target = await readVisualCheckImage(imagePath);
+  const versionMatchesFile = !version?.imageFingerprint || fingerprint(target.image.data.toString("base64")) === version.imageFingerprint;
   const productionAsset = version && productionPath ? await resolveBestProductionAssetForPaths({
     story, version, originalPath: imagePath, productionPath,
   }) : undefined;
@@ -113,14 +121,14 @@ export async function buildArtworkReviewInput(options: {
       entityId: entity.entityId, name: entity.name, description: entity.description, visualPrompt: entity.visualPrompt,
     })),
     resolvedFrame: preview.prompt,
-    scene: { narration: scene.narrationText, summary: scene.summary, creatureGroups: scene.creatureGroups },
+    scene: { narration: artworkNarrationExcerpt(scene), summary: scene.summary, creatureGroups: scene.creatureGroups, checkedState: scene.checkedState },
     referenceLabels: selected.map((image, index) => ({
-      image: index + 2, entityId: image.entityId, entity: image.entityName, referenceId: image.referenceId,
+      image: index + 2, entityId: image.entityId, entity: image.entityName, referenceId: image.referenceId, role: image.role,
     })),
   });
   const referenceFingerprints = selected.map(image => references.referenceFingerprints[references.images.indexOf(image)]!);
   return {
-    scene, imagePath, checkPath: `${imagePath}.visual-check.json`, imageFingerprint: target.fingerprint, expected,
+    scene, versionMatchesFile, imagePath, checkPath: `${imagePath}.visual-check.json`, imageFingerprint: target.fingerprint, expected,
     targetFingerprint: visualCheckTargetFingerprint(expected, referenceFingerprints, story.pipeline.qa),
     images: [target.image, ...selected.map(image => ({ data: image.data, mimeType: image.mimeType as "image/png" | "image/jpeg" | "image/webp" }))],
   };

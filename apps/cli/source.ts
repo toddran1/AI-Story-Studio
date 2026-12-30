@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { newStoryWithDefaults } from "../../src/studio/projects.js";
 import { resolve } from "node:path";
 import { loadEnvironment, resolveStudioRoot } from "../../src/config/env.js";
-import { defaultStory, loadStory } from "../../src/config/load-config.js";
+import { loadStory } from "../../src/config/load-config.js";
 import { atomicWriteJson } from "../../src/storage/atomic-write.js";
 import { storyPaths } from "../../src/storage/paths.js";
 import { exists } from "../../src/storage/story-files.js";
@@ -36,7 +37,7 @@ async function main() {
     const paths = storyPaths(root, storySlug, inspection.chapters[0]?.ref.chapter ?? 1); const existed = await exists(paths.storyConfig);
     if (command === "update" && !existed) throw new Error(`Story '${storySlug}' does not exist. Use story:import to create its initial source.`);
     if (command === "update") inspection.additive = true;
-    let story = existed ? await loadStory(paths.storyConfig) : defaultStory(storySlug, loadEnvironment());
+    let story = existed ? await loadStory(paths.storyConfig) : await newStoryWithDefaults(root, storySlug, env);
     story = applySourceMetadata(story, inspection, !existed);
     const result = await importSource(root, storySlug, inspection, async () => {
       await atomicWriteJson(paths.pipelineConfig, story.pipeline); await atomicWriteJson(paths.storyConfig, story);

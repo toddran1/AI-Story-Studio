@@ -1,14 +1,31 @@
 import { SceneError } from "../pipeline/errors.js";
 import { Scene, SceneSettings } from "./types.js";
 
+export function pacingForSceneCount(settings: SceneSettings, durationSeconds: number, count?: number): SceneSettings {
+  if (count === undefined) return settings;
+  const average = durationSeconds / count;
+  return {
+    ...settings,
+    minimumDurationSeconds: Math.min(settings.minimumDurationSeconds, average),
+    maximumDurationSeconds: Math.max(settings.maximumDurationSeconds, Math.ceil(average)),
+    maximumScenesPerChapter: Math.max(settings.maximumScenesPerChapter, count),
+  };
+}
+
+export function sceneCountBounds(durationSeconds: number, settings: SceneSettings) {
+  return {
+    minimum: Math.max(1, Math.ceil(durationSeconds / settings.maximumDurationSeconds)),
+    maximum: Math.min(settings.maximumScenesPerChapter, Math.max(1, Math.floor(durationSeconds / settings.minimumDurationSeconds + 1e-9))),
+  };
+}
+
 export function normalizeSceneTiming(raw: Array<Pick<Scene, "summary" | "startSeconds" | "endSeconds" | "visualPrompt"> & Partial<Omit<Scene, "id" | "artwork">>>, durationSeconds: number, settings: SceneSettings): Scene[] {
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new SceneError("Scene timing requires a positive chapter duration");
   if (!raw.length) throw new SceneError("Scene planner returned no scenes");
-  const minimumRequired = Math.max(1, Math.ceil(durationSeconds / settings.maximumDurationSeconds));
-  const maximumUseful = Math.max(1, Math.floor(durationSeconds / settings.minimumDurationSeconds));
+  const { minimum: minimumRequired, maximum: maximumUseful } = sceneCountBounds(durationSeconds, settings);
   if (minimumRequired > settings.maximumScenesPerChapter) throw new SceneError(`Chapter duration requires at least ${minimumRequired} scenes, above the configured maximum of ${settings.maximumScenesPerChapter}`);
   if (raw.length < minimumRequired) throw new SceneError(`Scene planner returned ${raw.length} scene(s), but at least ${minimumRequired} are required to stay within the ${settings.maximumDurationSeconds}-second maximum`);
-  if (raw.length > Math.min(maximumUseful, settings.maximumScenesPerChapter)) throw new SceneError("Scene plan contains too many beats for the configured minimum duration; adjust pacing or combine beats explicitly instead of discarding the ending");
+  if (raw.length > maximumUseful) throw new SceneError("Scene plan contains too many beats for the configured minimum duration; adjust pacing or combine beats explicitly instead of discarding the ending");
   const selected = raw; const weights = selected.map((scene) => scene.narrationStartWord !== undefined && scene.narrationEndWord !== undefined ? Math.max(1, scene.narrationEndWord - scene.narrationStartWord) : Math.max(.1, scene.endSeconds - scene.startSeconds));
   const durations = boundedDurations(weights, durationSeconds, settings.minimumDurationSeconds, settings.maximumDurationSeconds); let cursor = 0;
   return selected.map((scene, index) => {

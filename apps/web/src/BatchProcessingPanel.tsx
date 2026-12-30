@@ -4,6 +4,8 @@ import { formatChapterSelection, parseChapterSelection } from "../../../src/batc
 import { BATCH_STAGES, STAGE_SELECTION_PRESETS, type BatchStage } from "../../../src/studio/stage-selection.js";
 import type { StageExecutionBatchPlan, StageExecutionMode } from "../../../src/studio/stage-execution.js";
 import { api, post, type Job } from "./api.js";
+import { useVideoArtworkReview } from "./VideoArtworkReview.js";
+import { VisualProfileCheckDialog, type VisualPreflightReport } from "./VisualProfileCheckDialog.js";
 import { pretty } from "./format.js";
 
 type WatchJob = (id: string, onUpdate: (job: Job) => void | Promise<void>, onError: (error: unknown) => void) => () => void;
@@ -31,6 +33,7 @@ export function toggleStageSelection(current: readonly BatchStage[], stage: Batc
 export function applyStagePreset(key: keyof typeof STAGE_SELECTION_PRESETS): BatchStage[] { return [...STAGE_SELECTION_PRESETS[key]]; }
 
 export function BatchProcessingPanel(props: Props) {
+  const { checkArtwork, artworkDialog } = useVideoArtworkReview(props.slug);
   const [expression, setExpression] = useState(() => formatChapterSelection(props.selectedChapters));
   const [editingExpression, setEditingExpression] = useState(false);
   // Dispatch is deliberately opt-in: no stage is selected until the operator chooses it.
@@ -43,6 +46,8 @@ export function BatchProcessingPanel(props: Props) {
   const [error, setError] = useState("");
   const [planning, setPlanning] = useState(false);
   const [running, setRunning] = useState(false);
+  const [profileReport, setProfileReport] = useState<VisualPreflightReport>();
+  const [oneTimeEntityIds, setOneTimeEntityIds] = useState<string[]>([]);
   const [activeJob, setActiveJob] = useState<Job>();
   const [activeOperationCount, setActiveOperationCount] = useState(0);
   const [result, setResult] = useState<any>();
@@ -54,7 +59,7 @@ export function BatchProcessingPanel(props: Props) {
 
   useEffect(() => () => { watcher.current?.(); previewRequest.current++; previewAbort.current?.abort(); }, []);
   useEffect(() => { if (!editingExpression) setExpression(formatChapterSelection(props.selectedChapters)); }, [props.selectedChapters, editingExpression]);
-  useEffect(() => { previewRequest.current++; previewAbort.current?.abort(); previewAbort.current = undefined; setPlanning(false); setPreview(undefined); setResult(undefined); }, [selectionKey]);
+  useEffect(() => { previewRequest.current++; previewAbort.current?.abort(); previewAbort.current = undefined; setPlanning(false); setPreview(undefined); setResult(undefined); setProfileReport(undefined); setOneTimeEntityIds([]); }, [selectionKey]);
 
   const updateExpression = (value: string) => {
     setExpression(value); setPreview(undefined); setResult(undefined);
@@ -69,6 +74,18 @@ export function BatchProcessingPanel(props: Props) {
     const key = selectionKey, ticket = ++previewRequest.current, controller = new AbortController();
     previewAbort.current = controller;
     const current = () => key === currentSelection.current && ticket === previewRequest.current;
+    setPlanning(true); setError(""); setResult(undefined);
+    try {
+      if (stages.includes("video") && !stages.includes("artwork") && mode === "selected") {
+        const review = await checkArtwork({ chapters: props.selectedChapters });
+        if (!current() || !review.proceed) return;
+      }
+    } catch (value) {
+      if (current()) setError(value instanceof Error ? value.message : String(value));
+      return;
+    } finally {
+      if (current()) setPlanning(false);
+    }
     const timeout = setTimeout(() => {
       if (!current()) return;
       previewRequest.current++; controller.abort(); previewAbort.current = undefined;
@@ -81,11 +98,42 @@ export function BatchProcessingPanel(props: Props) {
     } catch (value) { if (current()) { setPreview(undefined); setError(value instanceof Error ? value.message : String(value)); } }
     finally { clearTimeout(timeout); if (current()) { setPlanning(false); previewAbort.current = undefined; } }
   };
-  const run = async () => {
+  const artworkChapters = preview?.chapters.filter(chapter => chapter.runStages?.includes("artwork")) ?? [];
+  const hasArtworkCheckpoint = artworkChapters.length > 0 && Boolean(preview?.chapters.some(chapter => chapter.runStages.includes("scenePlanning")));
+  const fetchProfiles = () => post<VisualPreflightReport>(`/stories/${props.slug}/stages/artwork-preflight`, {
+    chapters: artworkChapters.map(chapter => chapter.chapter),
+  });
+  const refreshProfiles = async () => {
+    try {
+      const report = await fetchProfiles();
+      if (currentSelection.current === selectionKey) setProfileReport(current => current ? report : current);
+    } catch (value) {
+      if (currentSelection.current === selectionKey) setError(value instanceof Error ? value.message : String(value));
+    }
+  };
+  const run = async (acceptedEntityIds?: string[]) => {
     if (!preview) return;
     try {
       setRunning(true); setError(""); setResult(undefined);
-      const job = await post<Job>(`/stories/${props.slug}/stages/run`, { ...request(), expectedPlanFingerprint: preview.fingerprint });
+      if (artworkChapters.length && !hasArtworkCheckpoint && !acceptedEntityIds) {
+        const report = await fetchProfiles();
+        if (currentSelection.current === selectionKey) setProfileReport(report);
+        setRunning(false);
+        return;
+      }
+      setProfileReport(undefined);
+      if (stages.includes("video") && (stages.includes("artwork") || mode === "prerequisites")) {
+        const chapters = preview.chapters.filter(chapter => chapter.runStages?.includes("video") && !chapter.runStages.includes("artwork")).map(chapter => chapter.chapter);
+        if (chapters.length && !(await checkArtwork({ chapters })).proceed) {
+          setRunning(false);
+          return;
+        }
+      }
+      if (currentSelection.current !== selectionKey) { setRunning(false); return; }
+      const job = await post<Job>(`/stories/${props.slug}/stages/run`, {
+        ...request(), expectedPlanFingerprint: preview.fingerprint,
+        ...(acceptedEntityIds?.length ? { allowUnprofiledEntityIds: acceptedEntityIds } : {}),
+      });
       props.onJob(job); setRunning(false); setActiveJob(job); setActiveOperationCount(preview.summary.operationCount); latestRun.current = job.id; watcher.current?.();
       watcher.current = props.watchJob(job.id, (next) => {
         props.onJob(next); if (latestRun.current !== next.id) return; setActiveJob(next);
@@ -101,9 +149,10 @@ export function BatchProcessingPanel(props: Props) {
   };
   let expressionValid = true; try { parseChapterSelection(expression); } catch { expressionValid = false; }
   const canPreview = props.selectedChapters.length > 0 && stages.length > 0 && expressionValid && !planning && !running;
-  const canRun = Boolean(preview && preview.summary.operationCount > 0 && preview.summary.blockedOperations === 0 && !planning && !running);
+  const canRun = Boolean(preview && preview.summary.operationCount > 0 && preview.summary.blockedOperations === 0 && !planning && !running && !profileReport);
 
   return <section className="batch-workspace" aria-labelledby="batch-workspace-title">
+    {artworkDialog}
     <header className="batch-workspace-header">
       <div>
         <span className="eyebrow">Batch processing</span>
@@ -172,10 +221,18 @@ export function BatchProcessingPanel(props: Props) {
         </div>
       </section>
     </div>
+    {profileReport && <VisualProfileCheckDialog slug={props.slug} report={profileReport}
+      oneTimeEntityIds={oneTimeEntityIds} onOneTimeEntityIds={setOneTimeEntityIds}
+      onCancel={() => { setProfileReport(undefined); setOneTimeEntityIds([]); }}
+      onContinue={() => void run(oneTimeEntityIds.filter(id => profileReport.requiresDecision.some(entity => entity.entityId === id)))}
+      onRefresh={refreshProfiles} onError={value => setError(value instanceof Error ? value.message : String(value))}
+      continueLabel="Start batch"
+ />}
     {error && <div className="batch-inline-error" role="alert">{error}</div>}
+    {hasArtworkCheckpoint && <p role="status">The batch will save scene plans before opening one reference check for the artwork phase.</p>}
     {preview && <ExecutionPreview preview={preview} />}
     {activeJob && <ActiveRun job={activeJob} operationCount={activeOperationCount} />}
-    {result && <CompletionSummary result={result} />}
+    {result && !result.artworkApproval && !result.preparationCheckpoint && <CompletionSummary result={result} />}
   </section>;
 }
 

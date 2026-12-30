@@ -1,3 +1,4 @@
+import { referenceSheetSettingsSchema } from "../artwork/reference-sheet-settings.js";
 import { z } from "zod";
 import { stageModelConfigSchema, ttsStageConfigSchema } from "./provider.js";
 import { audioSettingsSchema } from "../audio/config.js";
@@ -67,6 +68,7 @@ const rawStorySchema = z.object({
   video: videoSettingsSchema,
   scenes: sceneSettingsSchema,
   artwork: artworkSettingsSchema,
+  referenceSheets: referenceSheetSettingsSchema.optional(),
   productionProfiles: productionProfilesSchema,
   pipeline: z.object({
     translation: stageModelConfigSchema,

@@ -6,13 +6,13 @@ import { artworkOutputResolutionSchema, artworkUpscalingModeSchema, upscalerEngi
 import { videoMotionModeSchema, videoTransitionModeSchema } from "../video/config.js";
 
 export const sceneSettingsSchema = z.object({
-  targetDurationSeconds: z.number().min(10).max(30).default(20),
-  minimumDurationSeconds: z.number().min(5).max(30).default(10),
-  maximumDurationSeconds: z.number().min(10).max(60).default(30),
+  targetDurationSeconds: z.number().positive().default(20),
+  minimumDurationSeconds: z.number().positive().default(15),
+  maximumDurationSeconds: z.number().positive().default(45),
   maximumScenesPerChapter: z.number().int().min(1).max(100).default(50),
 }).refine((value) => value.maximumDurationSeconds >= value.minimumDurationSeconds, { message: "Scene maximum duration must be at least the minimum duration" })
   .refine((value) => value.targetDurationSeconds >= value.minimumDurationSeconds && value.targetDurationSeconds <= value.maximumDurationSeconds, { message: "Scene target duration must be between the minimum and maximum duration" })
-  .default({ targetDurationSeconds: 20, minimumDurationSeconds: 10, maximumDurationSeconds: 30, maximumScenesPerChapter: 50 });
+  .default({ targetDurationSeconds: 20, minimumDurationSeconds: 15, maximumDurationSeconds: 45, maximumScenesPerChapter: 50 });
 
 export const artworkSettingsSchema = z.object({
   provider: z.enum(["openai", "gemini"]).default("openai"),
@@ -154,6 +154,8 @@ export const artworkVersionSchema = z.object({
     requests: z.number().optional(),
     estimatedCostUsd: z.number().optional(),
   }).optional(),
+  previouslyApproved: z.boolean().optional(),
+  automaticReviewPending: z.boolean().optional(),
   review: artworkReviewSchema.default("unreviewed"),
   provenance: z.record(z.string(), z.unknown()).optional(),
 });
@@ -195,10 +197,29 @@ export type ResolvedSceneCharacter = z.infer<typeof resolvedSceneCharacterSchema
 export const sceneCreatureGroupSchema = z.object({
   id: z.string().trim().min(1).max(100), entity: z.string().trim().min(1).max(300),
   label: z.string().trim().min(1).max(300), state: z.enum(["living", "dead", "zombie", "skeleton", "undead", "other"]),
-  count: z.number().int().min(1).max(10000).nullish(), formId: z.string().trim().min(1).max(200).nullish(),
+  count: z.number().int().min(1).max(10000).nullish(),
+  visibleCount: z.number().int().min(1).max(10000).nullish(), formId: z.string().trim().min(1).max(200).nullish(),
   appearance: z.string().trim().max(2000).default(""), excerpt: z.string().trim().max(500).default(""),
 });
 export type SceneCreatureGroup = z.infer<typeof sceneCreatureGroupSchema>;
+
+const checkedShotStateSchema = z.array(z.object({
+  key: z.string().trim().min(1).max(100),
+  visibility: z.enum(["required", "forbidden"]),
+  detail: z.string().trim().min(1).max(220),
+  evidence: z.string().trim().min(1).max(300),
+}).strict()).max(8).nullish();
+
+const requiredSceneTextSchema = z.object({
+  text: z.string().trim().min(1).max(80),
+  surface: z.string().trim().min(1).max(160),
+}).strict().nullish();
+
+const castPresenceSchema = z.array(z.object({
+  character: z.string().trim().min(1).max(200),
+  status: z.enum(["present", "off_screen", "past", "uncertain"]),
+  evidence: z.string().trim().min(1).max(300),
+}).strict()).max(24).nullish();
 
 export const sceneSchema = z.object({
   id: z.string().regex(/^scene-\d{3}$/), summary: z.string().trim().max(1000),
@@ -207,6 +228,11 @@ export const sceneSchema = z.object({
   locationEntityId: z.string().regex(/^ent_[a-f0-9]{24}$/).optional(),
   visualPrompt: z.string().trim().max(8000), importance: sceneImportanceSchema.default("standard"), artwork: sceneArtworkSchema,
   narrationText: z.string().max(1000000).optional(),
+  cutCue: z.string().trim().min(1).max(300).nullish(),
+  checkedState: checkedShotStateSchema,
+  castPresence: castPresenceSchema,
+  castPresenceReview: z.string().max(1000).optional(),
+  requiredText: requiredSceneTextSchema,
   narrationAnchor: z.string().trim().min(1).max(300).nullish(),
   narrationStartWord: z.number().int().nonnegative().optional(), narrationEndWord: z.number().int().positive().optional(),
   entityIds: z.array(z.string().trim().min(1)).max(100).optional().default([]),
@@ -226,6 +252,7 @@ export const productionSceneManifestSchema = z.object({
   sourceType: z.enum(["chapter", "summary"]), sourceId: z.string().trim().min(1),
   sourceChapters: z.array(z.number().int().positive()).optional(),
   timingMethod: z.enum(["estimated", "aligned"]).optional(),
+  planningWarnings: z.array(z.string()).optional(),
   planningFingerprint: z.string(), planner: z.object({ provider: z.string(), model: z.string(), promptVersion: z.string() }),
   manualRevision: z.number().int().nonnegative().default(0), manuallyEdited: z.boolean().default(false),
   nextSceneNumber: z.number().int().positive().max(1000).optional(),
@@ -249,6 +276,10 @@ export const plannedSceneSchema = z.object({
   appearanceChapter: z.number().int().positive().nullish(),
   sequence: sceneSequenceInputSchema.nullish(),
   narrationStartWord: z.number().int().nonnegative().nullish(), narrationEndWord: z.number().int().positive().nullish(),
+  cutCue: z.string().trim().min(1).max(300).nullish(),
+  checkedState: checkedShotStateSchema,
+  castPresence: castPresenceSchema,
+  requiredText: requiredSceneTextSchema,
   narrationAnchor: z.string().trim().min(1).max(300).nullish(),
 });
 export const plannedScenesSchema = z.object({ scenes: z.array(plannedSceneSchema).min(1).max(100) });

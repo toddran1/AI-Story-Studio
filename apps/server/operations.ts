@@ -16,7 +16,7 @@ import type { MotionClipProvider } from "../../src/video/motion-assets.js";
 import { rankVisualReferences } from "../../src/visual-canon/reference-selection.js";
 import { imageStoryboardInputSchema, imageScopeSchema, imageAutomationSchema, ImageRunBudget, ImageBudgetExceeded, explainAppearance, storyboardFlags, continuityPreflight, type ImageDraftOutcome } from "../../src/scenes/image-workbench.js";
 import { artworkRepairSchema } from "../../src/artwork/repair.js";
-import { readCachedVisualCheck, visualCheckOutcome, AUTOMATIC_ARTWORK_REPAIRS, AUTOMATIC_ARTWORK_SCORE } from "../../src/artwork/visual-check.js";
+import { assertArtworkReviewSource, readCachedVisualCheck, visualCheckOutcome, AUTOMATIC_ARTWORK_REPAIRS, AUTOMATIC_ARTWORK_SCORE } from "../../src/artwork/visual-check.js";
 import { loadVisualContinuityOverlay, resolvePreviousVisualContinuity, resolveChapterVisualContinuity, renderSceneContinuity } from "../../src/visual-canon/continuity.js";
 import { storyPronunciationPolicy } from "../../src/tts/pronunciation-dictionary.js";
 import { audioRegenerationInputSchema } from "../../src/tts/regeneration-selection.js";
@@ -28,10 +28,10 @@ import { summaryMediaPaths } from "../../src/summaries/media.js";
 import { sceneVersionImagePath, sceneVersionProductionImagePath, sceneImagePath } from "../../src/storage/paths.js";
 import { planReferenceBatch, runReferenceBatch, referenceBatchInputSchema } from "../../src/visual-canon/reference-batch.js";
 import { resolveSummarySceneArtDirection } from "../../src/summaries/art-direction.js";
-import { backingArtworkVersion, loadApprovedVisualProfileReferences } from "../../src/artwork/generator.js";
+import { backingArtworkVersion, loadApprovedStyleReference, loadApprovedVisualProfileReferences } from "../../src/artwork/generator.js";
 import { visualWorkflowCatalog, visualSceneImpact } from "../../src/visual-canon/workflow.js";
 import { resolveVisualCanonPrompt, resolveVisuallyRelevantCanonicalEntities, sceneFrameConflicts, shouldUseVisualProfileForEntity, wornSceneItems } from "../../src/visual-canon/resolver.js";
-import { artworkPreflightBlockMessage } from "../../src/visual-canon/preflight.js";
+import { artworkPreflightBlockMessage, inspectArtworkVisualPreflight, profileApprovalScopeSchema, uniqueProfileApprovalScopes, type ArtworkVisualPreflightEntity } from "../../src/visual-canon/preflight.js";
 import type { SceneImagePromptContext } from "../../src/scenes/regeneration.js";
 import { syncAppearanceChanges } from "../../src/visual-canon/appearance-changes.js";
 import { loadPronunciationEntities, enrichStoryPronunciations, clearPronunciationAttempt, dismissPronunciationSuggestion, inspectPronunciationImpact, invalidatePronunciationChange, loadPronunciationSuggestions } from "../../src/story-bible/pronunciation.js";
@@ -47,7 +47,7 @@ import { createBatchState } from "../../src/batch/batch-state.js";
 import { retryConfigSchema, batchStateSchema } from "../../src/batch/types.js";
 import { selectChapterNumbers, selectChapterRange } from "../../src/batch/range.js";
 import { Environment } from "../../src/config/env.js";
-import { defaultStory, loadStory } from "../../src/config/load-config.js";
+import { loadStory } from "../../src/config/load-config.js";
 import { Story, storySchema } from "../../src/domain/story.js";
 import { createPipelineRuntime } from "../../src/pipeline/create-pipeline.js";
 import { ConfigurationError, ReconciliationError, RollbackFailure } from "../../src/pipeline/errors.js";
@@ -97,6 +97,7 @@ import { ImageProvider } from "../../src/artwork/provider.js";
 import { ImageProviderSource, resolveImageProvider } from "../../src/artwork/providers.js";
 import {
   loadVisualProfiles,
+  canApproveVisualProfile,
   saveVisualProfiles,
   getVisualProfile as loadVisualProfileEntity,
   updateVisualProfile,
@@ -131,7 +132,7 @@ import { TTSProviderRouter } from "../../src/tts/router.js";
 import { CensorAudioService, FfmpegCensorAudioService } from "../../src/tts/censor-audio.js";
 import { addManualBibleEntry, bibleCategorySchema, chapterTextEditSchema, deleteBibleEntry, saveChapterTextEdit, saveVoicePreview, updateManualBibleEntry, voicePreviewSchema } from "../../src/studio/workflow.js";
 import { getContinuityReview, getStoryBible, invalidateCatalogCache, invalidateChapterStatusDerivedReads, invalidateStoryBibleDerivedReads, loadChapterSummaries, mapLimit } from "./catalog.js";
-import { buildStoryBackup, cleanupKindSchema, cleanupStory, createBlankStory, deleteStory, duplicateStory, getStorageUsage, invalidateStoryForConfigChange, loadGlobalSettings, readActivity, recordActivity, restoreStoryBackupFile, saveCover, saveGlobalSettings, systemStatus, updateStoryMetadata } from "../../src/studio/projects.js";
+import { buildStoryBackup, cleanupKindSchema, cleanupStory, createBlankStory, deleteStory, duplicateStory, getStorageUsage, invalidateStoryForConfigChange, loadGlobalSettings, newStoryWithDefaults, readActivity, recordActivity, restoreStoryBackupFile, saveCover, saveGlobalSettings, systemStatus, updateStoryMetadata } from "../../src/studio/projects.js";
 import { ProductionQueueService } from "../../src/queue/production-service.js";
 import { alignmentConfig, createAlignmentEngine } from "../../src/alignment/config.js";
 import { AlignmentEngine } from "../../src/alignment/types.js";
@@ -176,7 +177,7 @@ import { SummaryVisualService, summaryVisualInputSchema, summaryProduceInputSche
 import type { SummaryArtDirectionOverride } from "../../src/summaries/types.js";
 import { generateLocalizedNameSuggestions, localizationSuggestionRequestSchema } from "../../src/story-bible/localization.js";
 import { inspectStagesForCurrent, markCurrentInputSchema, markStagesCurrent } from "../../src/studio/stage-acceptance.js";
-import { executeStagePlan, planStageExecution, planStageExecutionBatch, stageExecutionInputSchema, stageExecutionModeSchema } from "../../src/studio/stage-execution.js";
+import { executeStagePlan, planStageExecution, planStageExecutionBatch, stageExecutionInputSchema, stageExecutionModeSchema, type StageExecutionBatchPlan } from "../../src/studio/stage-execution.js";
 import { batchStageSchema } from "../../src/studio/stage-selection.js";
 import { WhisperCppSpeechTranscriber } from "../../src/alignment/transcription.js";
 import { QualityGuardTTSProvider, SpeechTranscriber, type TtsQualityProgress } from "../../src/tts/quality-guard.js";
@@ -190,6 +191,15 @@ const slugSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 function summaryArtDirectionIdentity(value: SummaryArtDirectionOverride | undefined) {
   return value?.mode === "preset" ? { mode: value.mode, presetId: value.presetId } : value?.mode === "disabled" ? { mode: value.mode } : { mode: "story-default" };
 }
+type StageBatchResult = {
+  chapter: number;
+  status: "completed" | "reused" | "blocked" | "failed";
+  plan: StageExecutionBatchPlan["chapters"][number];
+  error?: string;
+  diagnostic?: ErrorDiagnostic;
+};
+type BatchArtworkCheckpoint = { plan: StageExecutionBatchPlan; results: StageBatchResult[]; preparation?: boolean };
+
 const batchInputSchema = z.object({ chapters: z.array(z.number().int().positive()).min(1).max(2000).optional(), from: z.number().int().positive().optional(), to: z.number().int().positive().optional(), force: z.enum(["translation", "narration", "qa", "story-bible", "continuity", "tts", "audio", "all"]).optional(), stage: batchStageSchema.optional(), mode: stageExecutionModeSchema.default("selected"), continueOnError: z.boolean().default(false) }).strict().refine((value) => !(value.stage && value.force), { message: "Choose either a manual stage or the legacy force stage, not both" });
 const qaRepairInputSchema = z.object({
   issueIndexes: z.array(z.number().int().nonnegative()).min(1).max(100).optional(),
@@ -362,7 +372,30 @@ export class StudioOperations {
     const { chapters: selected } = await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: story.title });
     return planStageExecutionBatch({ root: this.root, story: slug, chapters: selected.map((chapter) => chapter.chapter), selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
   }
-  startStageExecution(slug: string, raw: unknown, resumeProcessingRunId?: string) {
+  async inspectBatchArtworkPreflight(slug: string, raw: unknown) {
+    slugSchema.parse(slug);
+    const chapters = z.array(z.number().int().positive()).min(1).max(2_000);
+    const input = z.object({ chapters, replannedChapters: chapters.optional() }).strict().parse(raw);
+    return inspectArtworkVisualPreflight({
+      root: this.root, slug, chapters: [...new Set(input.chapters)],
+      replannedChapters: new Set(input.replannedChapters),
+    });
+  }
+
+  async resumeBatchArtwork(id: string, raw: unknown) {
+    const { allowUnprofiledEntityIds } = z.object({
+      allowUnprofiledEntityIds: z.array(canonicalEntitySchema.shape.id).max(10_000).default([]),
+    }).strict().parse(raw);
+    return this.jobs.retry(id, job => {
+      const checkpoint = (job.result as { artworkCheckpoint?: BatchArtworkCheckpoint } | undefined)?.artworkCheckpoint;
+      if (job.type !== "stageExecution" || job.status !== "paused" || !checkpoint) throw new ConfigurationError("This batch is not waiting for artwork approval.");
+      const { batchArtworkContinuation: _continuation, ...payload } = job.payload as Record<string, unknown>;
+      const input = stageExecutionInputSchema.parse(payload);
+      return this.startStageExecution(job.story, { ...input, expectedPlanFingerprint: undefined, allowUnprofiledEntityIds }, input.processingRunId, checkpoint) as Promise<Job>;
+    });
+  }
+
+  startStageExecution(slug: string, raw: unknown, resumeProcessingRunId?: string, continuation?: BatchArtworkCheckpoint) {
     slugSchema.parse(slug); const input = stageExecutionInputSchema.parse(raw);
     if (input.executionPolicy === "chapter-stage" && (input.chapters.length !== 1 || input.stages.length !== 1)) throw new ConfigurationError("Chapter-stage execution requires one chapter and one stage.");
     if (input.dryRun) return this.planStageExecution(slug, input);
@@ -376,16 +409,16 @@ export class StudioOperations {
       const makePlan = (story: Story) => planStageExecutionBatch({ root: this.root, story: slug, chapters: input.chapters, selectedStages: input.stages, mode: input.mode, force: input.force, executionPolicy: input.executionPolicy, storyConfig: story, openAiProcessing: input.openAiProcessing });
       const initialStory = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
       await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: initialStory.title });
-      const initialPlan = await makePlan(initialStory);
+      const initialPlan = continuation?.plan ?? await makePlan(initialStory);
       const reservedScope = jobOperationScope("stageExecution", { ...input, mode: "selected", stages: [...new Set(initialPlan.chapters.flatMap(chapter => chapter.runStages))] });
       await control.reserve?.(reservedScope);
-      if (shutdown.isRequested) return { status: "paused", results: [] };
+      if (shutdown.isRequested && !continuation) return { status: "paused", results: [] };
       return withStoryLock(this.root, slug, "manual stage processing", async () => {
       // Settings and source imports may change while a job waits in memory.
       // Re-read them only after the filesystem lease has been acquired.
       const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
       const { chapters: selected } = await loadImportedChapters(this.root, slug, { chapters: input.chapters, storyTitle: story.title });
-      const batchPlan = await makePlan(story);
+      const batchPlan = continuation?.plan ?? await makePlan(story);
       const currentScope = jobOperationScope("stageExecution", { ...input, mode: "selected", stages: [...new Set(batchPlan.chapters.flatMap(chapter => chapter.runStages))] });
       if (currentScope.resources?.some(resource => !reservedScope.resources?.includes(resource))) throw new ConfigurationError("The execution plan changed while waiting and needs additional shared resources. Preview and retry the current plan.");
       if (input.expectedPlanFingerprint && input.expectedPlanFingerprint !== batchPlan.fingerprint) throw new ConfigurationError("The execution plan changed after preview. Preview the current plan before running it.");
@@ -401,8 +434,39 @@ export class StudioOperations {
         }
         throw new ConfigurationError(`${batchPlan.summary.blockedOperations} stage operation${batchPlan.summary.blockedOperations === 1 ? " is" : "s are"} blocked by unavailable prerequisites. Select prerequisite mode and preview again.`);
       }
-      const sources = new Map(selected.map((item) => [item.chapter, item])); const results: Array<{ chapter: number; status: "completed" | "reused" | "blocked" | "failed"; plan: (typeof batchPlan.chapters)[number]; error?: string; diagnostic?: ErrorDiagnostic }> = [];
-      for (const plan of batchPlan.chapters) {
+      const artwork = batchPlan.chapters.filter(chapter => chapter.runStages.includes("artwork"));
+      const preparingArtwork = (!continuation || continuation.preparation) && artwork.length > 0 &&
+        batchPlan.chapters.some(chapter => chapter.runStages.includes("scenePlanning"));
+      const deferred = (stage: string) => stage === "artwork" || stage === "video";
+      const preparedChapters = new Set(continuation?.preparation ? continuation.results.map(item => item.chapter) : []);
+      const plans = preparingArtwork ? batchPlan.chapters.filter(plan => !preparedChapters.has(plan.chapter)).map(plan => ({
+        ...plan, runStages: plan.runStages.filter(stage => !deferred(stage)),
+      })) : batchPlan.chapters;
+      const checkArtwork = async (chapters: number[]) => inspectArtworkVisualPreflight({
+        root: this.root, slug, chapters,
+      });
+      if (input.executionPolicy === "standard" && artwork.length && !preparingArtwork) {
+        if (continuation) {
+          for (const { chapter } of artwork) {
+            const scenePlan = await inspectStageArtifact(this.root, slug, chapter, "scenePlanning");
+            if (scenePlan.availability !== "available") throw new ConfigurationError(`Chapter ${chapter} needs a saved scene plan before artwork can resume.`);
+          }
+        }
+        const report = await inspectArtworkVisualPreflight({
+          root: this.root, slug, chapters: artwork.map(plan => plan.chapter),
+          allowUnprofiledEntityIds: input.allowUnprofiledEntityIds,
+        });
+        if (!report.ready) {
+          if (continuation) {
+            const chapters = artwork.map(plan => plan.chapter);
+            return { status: "paused", artworkCheckpoint: continuation, artworkApproval: { chapters, report: await checkArtwork(chapters) } };
+          }
+          throw new ConfigurationError(artworkPreflightBlockMessage(report));
+        }
+      }
+      const sources = new Map(selected.map(item => [item.chapter, item]));
+      const results: StageBatchResult[] = preparingArtwork ? [...continuation?.results ?? []] : [];
+      for (const plan of plans) {
         // Pause only between chapters: executeStagePlan must finish all of
         // this chapter's selected stages before honoring a pause request.
         if (shutdown.isRequested) break;
@@ -411,11 +475,11 @@ export class StudioOperations {
         if (plan.blockedStages.length) { results.push({ chapter, status: "blocked", plan }); continue; }
         if (!plan.runStages.length) { results.push({ chapter, status: "reused", plan }); continue; }
         try {
-          const execute = () => executeStagePlan({ root: this.root, story, chapter, inputPath: source.path, source: source.source, plan,
+          const execute = () => executeStagePlan({ root: this.root, story, chapter, inputPath: source.path, source: source.source, plan, allowUnprofiledEntityIds: input.allowUnprofiledEntityIds,
             runtime: { pipeline: this.pipeline, alignment: { config: this.alignConfig, engine: this.aligner }, scenePlanner: this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner), artworkQa: () => this.llm.forStage(story.pipeline.qa), image: this.image, video: this.video },
             onStageEvent: (event) => control.update({ type: "stage", chapter, event, completed: results.length, index: results.length + 1, total: batchPlan.chapters.length }) });
           if (processingRunId) {
-            await withQueuedOpenAi(mode, join(this.stageJobsDirectory(), processingRunId, String(chapter)), execute);
+            await withQueuedOpenAi(mode, join(this.stageJobsDirectory(), processingRunId, String(chapter), ...(continuation && !preparingArtwork ? ["artwork-phase"] : [])), execute);
           } else {
             await execute();
           }
@@ -428,13 +492,49 @@ export class StudioOperations {
         }
       }
       invalidateCatalogCache(this.root, slug); await invalidateChapterStatusDerivedReads(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug);
+      if (preparingArtwork) {
+        if (shutdown.isRequested && results.length < batchPlan.chapters.length) {
+          return { status: "paused", preparationCheckpoint: { plan: batchPlan, results, preparation: true } };
+        }
+        const failed = new Set(results.filter(item => item.status === "failed").map(item => item.chapter));
+        const deferredPlans = batchPlan.chapters.flatMap(plan => {
+          if (failed.has(plan.chapter)) return [];
+          const prepared = results.some(item => item.chapter === plan.chapter);
+          const runStages = prepared ? plan.runStages.filter(deferred) : plan.runStages;
+          return runStages.length ? [{ ...plan, runStages }] : [];
+        });
+        const artworkChapters = deferredPlans.filter(plan => plan.runStages.includes("artwork")).map(plan => plan.chapter);
+        if (deferredPlans.length) {
+          const checkpoint = { plan: { ...batchPlan, chapters: deferredPlans }, results };
+          const report = await checkArtwork(artworkChapters);
+          return { status: "paused", artworkCheckpoint: checkpoint, artworkApproval: { chapters: artworkChapters, report } };
+        }
+      }
+      const phaseResults = results.slice();
+      if (continuation && !preparingArtwork) {
+        const completed = new Set(results.map(item => item.chapter));
+        results.push(...continuation.results.filter(item => !completed.has(item.chapter)));
+        for (const item of phaseResults) {
+          const prior = continuation.results.find(result => result.chapter === item.chapter);
+          if (prior?.status === "completed") item.plan = { ...item.plan, runStages: [...prior.plan.runStages, ...item.plan.runStages] };
+        }
+        if (shutdown.isRequested && phaseResults.length < plans.length) {
+          const remaining = plans.filter(plan => !completed.has(plan.chapter));
+          const artworkChapters = remaining.filter(plan => plan.runStages.includes("artwork")).map(plan => plan.chapter);
+          const report = await checkArtwork(artworkChapters);
+          return { status: "paused", artworkCheckpoint: { plan: { ...batchPlan, chapters: remaining }, results }, artworkApproval: { chapters: artworkChapters, report } };
+        }
+      }
       const failedChapters = results.filter((item) => item.status === "failed").length;
       const paused = shutdown.isRequested && results.length < batchPlan.chapters.length;
       return { status: paused ? "paused" : failedChapters ? "completed_with_errors" : "completed", stopReason: failedChapters ? `${failedChapters} of ${results.length} chapters failed. See the chapter errors below.` : undefined, fingerprint: batchPlan.fingerprint, results, summary: { ...batchPlan.summary, completedOperations: results.filter((item) => item.status === "completed").reduce((count, item) => count + item.plan.runStages.length, 0), completedChapters: results.filter((item) => item.status === "completed").length, reusedChapters: results.filter((item) => item.status === "reused").length, blockedChapters: results.filter((item) => item.status === "blocked").length, failedChapters } };
       });
     };
-    const payload = { ...input, processingRunId };
-    return processingRunId
+    const payload = { ...input, processingRunId, ...(continuation ? { batchArtworkContinuation: continuation } : {}) };
+    const durable = processingRunId || continuation || (input.executionPolicy === "standard" &&
+      (input.stages.includes("artwork") || input.stages.includes("video")) &&
+      (input.stages.includes("scenePlanning") || input.mode === "prerequisites"));
+    return durable
       ? this.jobs.createDurable(this.stageJobsDirectory(), slug, runner, payload, "stageExecution", scope)
       : this.jobs.create("stageExecution", slug, runner, payload, scope);
 
@@ -530,7 +630,7 @@ export class StudioOperations {
     catch (error) { if (error instanceof SourceOperationError) throw error; throw new SourceValidationError(error instanceof Error ? error.message : String(error), { cause: error }); }
     const result = await withStoryLock(this.root, slug, "web source import", async () => {
         const paths = storyPaths(this.root, slug, record.inspection.chapters[0]?.ref.chapter ?? 1); const existed = await exists(paths.storyConfig);
-        let story = existed ? await loadStory(paths.storyConfig) : defaultStory(slug, this.env); story = applySourceMetadata(story, record.inspection, !existed);
+        let story = existed ? await loadStory(paths.storyConfig) : await newStoryWithDefaults(this.root, slug, this.env); story = applySourceMetadata(story, record.inspection, !existed);
         const result = await importSource(this.root, slug, record.inspection, async () => { await atomicWriteJson(paths.storyConfig, story); await atomicWriteJson(paths.pipelineConfig, story.pipeline); }, { overwriteExisting });
         return { status: result.status, story, added: result.added, modified: result.modified, removed: result.removed, chapters: result.manifest.chapters.length };
       });
@@ -604,7 +704,8 @@ export class StudioOperations {
 
   startMetadataTranslation(slug: string) {
     slugSchema.parse(slug);
-    return this.jobs.create("metadataTranslation", slug, async () => withStoryLock(this.root, slug, "story metadata translation", async () => {
+    return this.jobs.create("metadataTranslation", slug, async (control) => withStoryLock(this.root, slug, "story metadata translation", async () => {
+      control.update({ type: "job.preparing", label: "Checking the original title, description, and language" });
       const paths = storyPaths(this.root, slug, 1); const current = await loadStory(paths.storyConfig);
       const source = current.metadataTranslationSource;
       if (sameLanguage(source?.language ?? current.sourceLanguage, current.outputLanguage)) {
@@ -620,6 +721,7 @@ export class StudioOperations {
         return { story, reused, restored: true };
       }
       const provider = this.runtime.router.forStage(current.pipeline.translation);
+      control.update({ type: "job.processing", label: "Translating the reader metadata" });
       const result = await withUsageScope({ story: slug, stage: "metadataTranslation" }, () => translateStoryMetadata(provider, current.pipeline.translation, current));
       const story = storySchema.parse({ ...current, title: result.translated.title, author: result.translated.author ?? result.source.author, description: result.translated.description, tags: result.translated.tags,
         originalTitle: current.originalTitle ?? result.source.title, metadataTranslationSource: result.source, metadataTranslatedAt: new Date().toISOString() });
@@ -667,6 +769,7 @@ export class StudioOperations {
   stageJobsDirectory() { return join(this.root, ".data", "stage-jobs"); }
   summaryJobsDirectory() { return join(this.root, ".data", "summary-jobs"); }
   summaryVisuals(images = this.summaryImages) { return new SummaryVisualService(this.root, this.summaryMedia(), images, this.video, this.alignConfig, this.aligner, undefined, model => this.llm.forStage(model)); }
+  getStoredSummary(slug: string, id: string) { slugSchema.parse(slug); return new SummaryService(this.root, this.llm).get(slug, id); }
   getSummary(slug: string, id: string) { slugSchema.parse(slug); return this.summaryVisuals().get(slug, id); }
   summarySpeech(slug: string, id: string) { slugSchema.parse(slug); return this.summaryMedia().speech(slug, id); }
   startSummaryMedia(slug: string, id: string, stage: "narration" | "audio" | "scenes" | "artwork" | "video" | "produce", raw: unknown) {
@@ -1489,10 +1592,12 @@ export class StudioOperations {
   startPronunciationEnrichment(slug: string, raw: unknown) {
     slugSchema.parse(slug);
     const input = z.object({ entityId: z.string().regex(/^ent_[a-f0-9]{24}$/).optional(), force: z.boolean().default(false), dryRun: z.boolean().default(false) }).strict().parse(raw);
-    return this.jobs.create("pronunciation", slug, async () => withStoryLock(this.root, slug, "pronunciation enrichment", async () => {
+    return this.jobs.create("pronunciation", slug, async (control) => withStoryLock(this.root, slug, "pronunciation enrichment", async () => {
+      control.update({ type: "job.preparing", label: "Loading canonical names and pronunciation settings" });
       const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
       const base = await getStoryBible(this.root, slug);
       if (input.entityId && !base.canonicalEntities.some(entity => entity.id === input.entityId)) throw new Error("Canonical entity was not found");
+      control.update({ type: "job.processing", label: "Checking names for pronunciation suggestions" });
       const result = await withUsageScope({ story: slug, stage: "pronunciation" }, () => enrichStoryPronunciations(this.root, slug, base, this.llm.forStage(story.pipeline.storyBible), story.pipeline.storyBible, story.sourceLanguage, input.entityId ? [input.entityId] : undefined, input.force || Boolean(input.entityId), input.dryRun));
       invalidateCatalogCache(this.root, slug); await invalidateChapterStatusDerivedReads(this.root, slug); await invalidateStoryBibleDerivedReads(this.root, slug);
       return result;
@@ -1500,7 +1605,8 @@ export class StudioOperations {
   }
   startPronunciationTest(slug: string, id: string) {
     slugSchema.parse(slug); z.string().regex(/^ent_[a-f0-9]{24}$/).parse(id);
-    return this.jobs.create("pronunciation", slug, async () => {
+    return this.jobs.create("pronunciation", slug, async (control) => {
+      control.update({ type: "job.preparing", label: "Loading pronunciation and voice settings" });
       const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
       const entities = await loadPronunciationEntities(this.root, slug);
       const entity = entities.find(item => item.id === id); if (!entity) throw new Error("Canonical entity was not found");
@@ -1513,6 +1619,7 @@ export class StudioOperations {
       const cacheResult = z.object({ id: z.string().uuid(), audioUrl: z.string(), bytes: z.number().positive() }).safeParse(cachedRaw);
       const cached = cacheResult.success ? cacheResult.data : undefined;
       if (cached && (await readFile(join(storyPaths(this.root, slug, 1).story, "voice-previews", `${cached.id}.mp3`)).catch(() => undefined))) return { ...cached, cached: true };
+      control.update({ type: "job.processing", label: "Synthesizing the pronunciation preview" });
       const result = await withUsageScope({ story: slug, stage: "pronunciationPreview" }, () => this.censor.synthesize(provider, { ...config, text: speech.normalized.text, bleepStrongProfanity: story.narrationSettings.bleepStrongProfanity }));
       const saved = await saveVoicePreview(this.root, slug, result.audio, { text });
       await atomicWriteJson(cachePath, saved); return saved;
@@ -1652,7 +1759,8 @@ export class StudioOperations {
 
   startLocalizationSuggestions(slug: string, id: string, raw: unknown) {
     slugSchema.parse(slug); const input = localizationSuggestionRequestSchema.parse(raw);
-    return this.jobs.create("entityLocalizationSuggestions", slug, async () => {
+    return this.jobs.create("entityLocalizationSuggestions", slug, async (control) => {
+      control.update({ type: "job.preparing", label: "Loading character names and relationships" });
       const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
       const bible = await getStoryBible(this.root, slug); const entity = bible.canonicalEntities.find((item) => item.id === id);
       if (!entity) throw new Error("Canonical entity was not found");
@@ -1662,6 +1770,7 @@ export class StudioOperations {
         otherEntity: names.get(item.sourceEntityId === id ? item.targetEntityId : item.sourceEntityId) ?? "Unknown entity",
       }));
       const config = story.pipeline.narration;
+      control.update({ type: "job.processing", label: "Generating localized name suggestions" });
       const result = await withUsageScope({ story: slug, stage: "entityLocalization" }, () => generateLocalizedNameSuggestions(this.llm.forStage(config), config, {
         entity, sourceLanguage: story.sourceLanguage, targetLanguage: story.outputLanguage, locale: input.locale ?? defaultLocale(story.outputLanguage), count: input.count, relationships,
       }));
@@ -1766,6 +1875,9 @@ export class StudioOperations {
       const base = await getStoryBible(this.root, slug, { includeCanonicalOverlay: false });
       const before = (await getStoryBible(this.root, slug)).canonicalEntities.find((item) => item.id === entityId);
       if (!before) throw new Error("Canonical entity was not found");
+      if ((await loadIdentityReveals(this.root, slug)).some(link => link.personaId === entityId || link.identityId === entityId)) {
+        throw new Error("Resolve the protected identity reveal before suppressing this character.");
+      }
       const overlayPath = storyPaths(this.root, slug, 1).bibleCanonicalManual;
       const priorOverlay = await readFile(overlayPath).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
       const result = await suppressCanonicalEntity(this.root, slug, base, entityId, reason);
@@ -1846,7 +1958,7 @@ export class StudioOperations {
     })).flat();
     return {
       assignments: assignments.map(assignment => ({ ...assignment, id: fingerprint(assignment) })),
-      characters: entities.filter(entity => entity.type === "character" && !isSharedCharacterTitle(entity.canonicalName)).map(entity => ({ id: entity.id, name: entity.canonicalName })),
+      characters: entities.filter(entity => entity.type === "character" && !isSharedCharacterTitle(entity.canonicalName)).map(entity => ({ id: entity.id, name: entity.canonicalName, originalName: entity.originalName })),
       labels: auditSharedRoleLabels(entities).map(row => ({ ...row, holders: row.holders.map(holder => ({
         ...holder, hasVisualProfile: Boolean(profiles[holder.id]),
       })) })),
@@ -1872,6 +1984,12 @@ export class StudioOperations {
       const scene = prepareRoleCastDraft(savedScene, entities);
       if (roleSceneAnchor(savedScene, scene.characters) !== verification.sceneAnchor || scene.characters[verification.slot] !== verification.title) {
         throw new Error("This scene changed. Refresh the cast review and verify the current passage.");
+      }
+      const request = bindSceneRoles(savedScene, entities, assignments, verification.chapter, verification.summaryId).requests
+        .find(item => item.slot === verification.slot);
+      if (!request || (request.candidateEntityIds && (!verification.entityId || !request.candidateEntityIds.includes(verification.entityId))) ||
+          (request.unavailableIdentity && !isSharedCharacterTitle(verification.title) && !verification.entityId)) {
+        throw new Error("Choose a matching identity for this cast entry.");
       }
       if (verification.entityId !== null && !entities.some(entity =>
         entity.id === verification.entityId && entity.type === "character" && !isSharedCharacterTitle(entity.canonicalName))) {
@@ -2146,9 +2264,11 @@ export class StudioOperations {
 
   startPreview(slug: string, raw: unknown) {
     slugSchema.parse(slug); const input = previewInputSchema.parse(raw);
-    return this.jobs.create("preview", slug, async () => withStoryLock(this.root, slug, "web preview", async () => {
+    return this.jobs.create("preview", slug, async (control) => withStoryLock(this.root, slug, "web preview", async () => {
+      control.update({ type: "job.preparing", label: "Loading chapter text and comparison presets", chapter: input.chapter });
       const story = await loadStory(storyPaths(this.root, slug, input.chapter).storyConfig); const imported = await loadImportedChapters(this.root, slug);
       const chapter = imported.chapters.find((item) => item.chapter === input.chapter); if (!chapter) throw new Error(`Imported source does not contain Chapter ${input.chapter}`);
+      control.update({ type: "job.processing", label: "Rendering the comparison previews", chapter: input.chapter });
       return withUsageScope({story:slug,chapter:input.chapter,stage:"preview"},()=>this.preview.run({ root: this.root, story, chapter: input.chapter, inputPath: chapter.path, presets: input.presets, audioPreview: input.audioPreview }));
     }), input);
   }
@@ -2201,8 +2321,10 @@ export class StudioOperations {
 
   startVerifyChapterTts(slug: string, raw: unknown) {
     slugSchema.parse(slug); const input = z.object({ chapter: z.number().int().positive() }).strict().parse(raw);
-    return this.jobs.create("ttsQualityVerify", slug, async () => withStoryLock(this.root, slug, "TTS quality re-verification", async () => {
+    return this.jobs.create("ttsQualityVerify", slug, async (control) => withStoryLock(this.root, slug, "TTS quality re-verification", async () => {
+      control.update({ type: "job.preparing", label: "Loading saved speech and the expected script", chapter: input.chapter });
       const story = await loadStory(storyPaths(this.root, slug, input.chapter).storyConfig);
+      control.update({ type: "job.processing", label: "Comparing the stored speech against the chapter script", chapter: input.chapter });
       const quality = await verifyStoredChapterTts({ root: this.root, story, chapter: input.chapter, transcriber: this.speechTranscriber() });
       await recordActivity(this.root, slug, "tts.quality.verified", `Re-verified TTS quality for Chapter ${input.chapter}`);
       return { quality };
@@ -2211,7 +2333,9 @@ export class StudioOperations {
 
   startRegenerateChapterTtsSegment(slug: string, chapter: number, segment: number) {
     slugSchema.parse(slug); chapterParamSchema.parse(chapter); segmentParamSchema.parse(segment);
-    return this.jobs.create("ttsSegmentRegenerate", slug, async () => withChapterLock(this.root, slug, chapter, "TTS segment regeneration", async () => {
+    return this.jobs.create("ttsSegmentRegenerate", slug, async (control) => withChapterLock(this.root, slug, chapter, "TTS segment regeneration", async () => {
+      control.update({ type: "job.preparing", label: "Preparing the selected speech segment", chapter });
+      control.update({ type: "job.processing", label: "Regenerating and verifying the selected segment", chapter });
       const quality = await this.regenerateSingleAudioSegment(slug, chapter, segment);
       await recordActivity(this.root, slug, "tts.quality.segment_regenerated", `Regenerated TTS segment ${segment} for Chapter ${chapter}`);
       return { quality };
@@ -2350,7 +2474,7 @@ export class StudioOperations {
 
   startVideo(slug: string, raw: unknown) { slugSchema.parse(slug); const input = videoJobSchema.parse(raw); return this.jobs.create("video", slug, async (control) => withStoryLock(this.root, slug, "web chapter video rendering", async () => { let story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); if (input.subtitleMode) story = { ...story, video: { ...story.video, subtitleMode: input.subtitleMode } }; const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let rendered = 0; let reused = 0; const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, rendered, reused, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; if (story.video.subtitleMode !== "none") { control.update({ type: "video.chapter.alignment", chapter, index: index + 1, total: selected.length }); const alignment = await alignStoredChapter({ root: this.root, storySlug: slug, chapter, language: story.outputLanguage, config: this.alignConfig, engine: this.aligner }); control.update({ type: "video.chapter.subtitles", chapter, index: index + 1, total: selected.length }); const subtitles = await generateStoredSubtitles({ root: this.root, story, chapter }); warnings.push(...(alignment.warnings ?? []), ...(subtitles.warnings ?? [])); } control.update({ type: "video.chapter.started", chapter, index: index + 1, total: selected.length }); const result = await renderStoredChapterVideo({ root: this.root, story, chapter, processor: this.video, force: input.force }); result.reused ? reused++ : rendered++; warnings.push(...(result.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "video.chapter.completed", chapter, index: index + 1, total: selected.length, reused: result.reused, warnings: result.warnings }); } await invalidateChapterStatusDerivedReads(this.root, slug); return { rendered, reused, total: selected.length, warnings: [...new Set(warnings)] }; }), input); }
 
-  startVideoExport(slug: string, raw: unknown) { slugSchema.parse(slug); const input = videoExportInputSchema.parse(raw); return this.jobs.create("videoExport", slug, async (control) => withStoryLock(this.root, slug, "web combined video export", async () => { let story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); if (input.subtitleMode) story = { ...story, video: { ...story.video, subtitleMode: input.subtitleMode } }; for (const id of [...(input.summaries?.beginning ?? []), ...(input.summaries?.ending ?? [])]) await selectSummaryVideo(this.root, slug, id); await resolveExportMusic(this.root, story, input.music, input.musicOverrides); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { const chapter = selected[index]!.chapter; if (input.music.mode !== "none" && !input.subtitleMode) { if (!await exists(storyPaths(this.root, slug, chapter).video)) throw new Error(`Chapter ${chapter} has no retained clean video to export`); control.update({ type: "video.chapter.completed", chapter, index: index + 1, total: selected.length, reused: true, retained: true }); continue; } if (story.video.subtitleMode !== "none") { const alignment = await alignStoredChapter({ root: this.root, storySlug: slug, chapter, language: story.outputLanguage, config: this.alignConfig, engine: this.aligner }); const subtitles = await generateStoredSubtitles({ root: this.root, story, chapter }); warnings.push(...(alignment.warnings ?? []), ...(subtitles.warnings ?? [])); } const rendered = await renderStoredChapterVideo({ root: this.root, story, chapter, processor: this.video }); warnings.push(...(rendered.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "video.chapter.completed", chapter, index: index + 1, total: selected.length, reused: rendered.reused, warnings: rendered.warnings }); } const assembled = await assembleVideoExport({ root: this.root, story, from: selected[0]!.chapter, to: selected.at(-1)!.chapter, processor: this.videoExport, summaries: input.summaries, force: input.force, music: input.music, musicOverrides: input.musicOverrides, onProgress: (event) => control.update(event) }); await invalidateChapterStatusDerivedReads(this.root, slug); return { ...assembled, warnings: [...new Set(warnings)] }; }), input); }
+  startVideoExport(slug: string, raw: unknown) { slugSchema.parse(slug); const input = videoExportInputSchema.parse(raw); return this.jobs.create("videoExport", slug, async (control) => withStoryLock(this.root, slug, "web combined video export", async () => { control.update({ type: "videoExport.preparing" }); let story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); if (input.subtitleMode) story = { ...story, video: { ...story.video, subtitleMode: input.subtitleMode } }; for (const id of [...(input.summaries?.beginning ?? []), ...(input.summaries?.ending ?? [])]) await selectSummaryVideo(this.root, slug, id); await resolveExportMusic(this.root, story, input.music, input.musicOverrides); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { const chapter = selected[index]!.chapter; if (input.music.mode !== "none" && !input.subtitleMode) { if (!await exists(storyPaths(this.root, slug, chapter).video)) throw new Error(`Chapter ${chapter} has no retained clean video to export`); control.update({ type: "video.chapter.completed", chapter, index: index + 1, total: selected.length, reused: true, retained: true }); continue; } if (story.video.subtitleMode !== "none") { control.update({ type: "video.chapter.alignment", chapter, index: index + 1, total: selected.length }); const alignment = await alignStoredChapter({ root: this.root, storySlug: slug, chapter, language: story.outputLanguage, config: this.alignConfig, engine: this.aligner }); control.update({ type: "video.chapter.subtitles", chapter, index: index + 1, total: selected.length }); const subtitles = await generateStoredSubtitles({ root: this.root, story, chapter }); warnings.push(...(alignment.warnings ?? []), ...(subtitles.warnings ?? [])); } control.update({ type: "video.chapter.started", chapter, index: index + 1, total: selected.length }); const rendered = await renderStoredChapterVideo({ root: this.root, story, chapter, processor: this.video }); warnings.push(...(rendered.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "video.chapter.completed", chapter, index: index + 1, total: selected.length, reused: rendered.reused, warnings: rendered.warnings }); } const assembled = await assembleVideoExport({ root: this.root, story, from: selected[0]!.chapter, to: selected.at(-1)!.chapter, processor: this.videoExport, summaries: input.summaries, force: input.force, music: input.music, musicOverrides: input.musicOverrides, onProgress: (event) => control.update(event) }); await invalidateChapterStatusDerivedReads(this.root, slug); return { ...assembled, warnings: [...new Set(warnings)] }; }), input); }
 
   startSummaryMusicExport(slug: string, id: string, raw: unknown) {
     slugSchema.parse(slug);
@@ -2379,12 +2503,118 @@ export class StudioOperations {
     }), { summaryId: id, operation: "music_export" });
   }
 
-  startChapterMusicExport(slug: string, raw: unknown) { slugSchema.parse(slug); const input = chapterMusicInputSchema.parse(raw); return this.jobs.create("chapterMusicExport", slug, async () => withStoryLock(this.root, slug, "web chapter music export", async () => {
+  startChapterMusicExport(slug: string, raw: unknown) { slugSchema.parse(slug); const input = chapterMusicInputSchema.parse(raw); return this.jobs.create("chapterMusicExport", slug, async (control) => withStoryLock(this.root, slug, "web chapter music export", async () => {
+    control.update({ type: "job.preparing", label: "Loading export and music settings", chapter: input.chapter });
     const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+    control.update({ type: "job.processing", label: "Preparing the chapter and mixing background music", chapter: input.chapter });
     return exportChapterWithMusic({ root: this.root, story, ...input });
   }), input); }
 
-  startScenes(slug: string, raw: unknown) { slugSchema.parse(slug); const input = explicitRangeJobSchema.safeExtend({ targetSceneCount: z.number().int().min(1).max(100).optional() }).parse(raw); return this.jobs.create("scenes", slug, async (control) => withStoryLock(this.root, slug, "web scene planning", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let planned = 0; let reused = 0; const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, planned, reused, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; control.update({ type: "scenes.chapter.started", chapter, index: index + 1, total: selected.length }); const provider = this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner); const result = await withUsageScope({story:slug,chapter,stage:"scenePlanning"},()=>planStoredScenes({ root: this.root, story, chapter, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner, provider, force: input.force, targetSceneCount: input.targetSceneCount, onPhase: phase => control.update({ type: `scenes.chapter.${phase}`, chapter, index: index + 1, total: selected.length }) })); result.reused ? reused++ : planned++; warnings.push(...(result.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "scenes.chapter.completed", chapter, index: index + 1, total: selected.length, scenes: result.manifest.scenes.length, reused: result.reused, warnings: result.warnings }); } await invalidateChapterStatusDerivedReads(this.root, slug); return { planned, reused, total: selected.length, warnings: [...new Set(warnings)] }; }), raw); }
+  startScenes(slug: string, raw: unknown) { slugSchema.parse(slug); const input = explicitRangeJobSchema.safeExtend({ targetSceneCount: z.number().int().min(1).max(100).optional(), automaticPacing: z.boolean().optional() }).parse(raw); return this.jobs.create("scenes", slug, async (control) => withStoryLock(this.root, slug, "web scene planning", async () => { const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig); const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, input.from, input.to); const shutdown = new ShutdownController(); control.setPause(() => shutdown.request()); let planned = 0; let reused = 0; const warnings: string[] = []; for (let index = 0; index < selected.length; index++) { if (shutdown.isRequested) return { status: "paused", remainingRange: { from: selected[index]!.chapter, to: selected.at(-1)!.chapter }, planned, reused, warnings: [...new Set(warnings)] }; const chapter = selected[index]!.chapter; control.update({ type: "scenes.chapter.started", chapter, index: index + 1, total: selected.length }); const provider = this.scenePlanner ?? this.runtime.router.forStage(story.pipeline.scenePlanner); const result = await withUsageScope({story:slug,chapter,stage:"scenePlanning"},()=>planStoredScenes({ root: this.root, story, chapter, alignmentConfig: this.alignConfig, alignmentEngine: this.aligner, provider, force: input.force, targetSceneCount: input.targetSceneCount, automaticPacing: input.automaticPacing, onPhase: phase => control.update({ type: `scenes.chapter.${phase}`, chapter, index: index + 1, total: selected.length }) })); result.reused ? reused++ : planned++; warnings.push(...(result.warnings ?? [])); await invalidateChapterStatusDerivedReads(this.root, slug); control.update({ type: "scenes.chapter.completed", chapter, index: index + 1, total: selected.length, scenes: result.manifest.scenes.length, reused: result.reused, warnings: result.warnings }); } await invalidateChapterStatusDerivedReads(this.root, slug); return { planned, reused, total: selected.length, warnings: [...new Set(warnings)] }; }), raw); }
+
+  startVisualProfileAutoApproval(slug: string, raw: unknown) {
+    slugSchema.parse(slug);
+    const selection = z.array(z.object({
+      entityId: canonicalEntitySchema.shape.id,
+      scopes: z.array(profileApprovalScopeSchema).min(1).max(150),
+    }).strict()).min(1).max(100).parse(raw);
+    return this.jobs.createDurable(this.visualJobsDirectory(), slug, control =>
+      withStoryLock(this.root, slug, "generate and approve visual profiles", async () => {
+        const story = await loadStory(storyPaths(this.root, slug, 1).storyConfig);
+        const bible = await getStoryBible(this.root, slug);
+        const image = resolveImageProvider(this.image, story);
+        const config = story.pipeline.storyBible;
+        const outcomes: Array<{ label: string; error?: string }> = [];
+        let paused = false;
+        control.setPause(() => { paused = true; });
+        const requested = new Map(selection.flatMap(item => item.scopes.map(scope => [
+          JSON.stringify([item.entityId, scope.kind, scope.kind === "form" ? scope.id ?? scope.state : scope.kind === "era" ? scope.id : null]),
+          { entityId: item.entityId, scope },
+        ] as const)));
+        // Item sheets must be available before generating linked wardrobe looks.
+        const ordered = [...requested.values()].sort((a, b) => Number(a.scope.kind === "era") - Number(b.scope.kind === "era"));
+        for (const { entityId, scope } of ordered) {
+          if (paused) break;
+          const entity = bible.canonicalEntities.find(item => item.id === entityId);
+          const label = [entity?.canonicalName ?? entityId, scope.kind === "form" ? scope.state : scope.kind === "era" ? "appearance era" : ""].filter(Boolean).join(" · ");
+          control.update({ stage: "visual-reference", index: outcomes.length + 1, total: requested.size, label });
+          try {
+            if (!entity || entity.visualProfilePolicy?.mode === "skip") throw new Error("This entity is unavailable for automatic approval.");
+            let profile = await loadVisualProfileEntity(this.root, slug, entityId);
+            if (profile?.conflicts?.some(conflict => conflict.status === "needs_review")) throw new Error("Resolve Visual Profile conflicts first.");
+            if (!profile || !canApproveVisualProfile(profile)) {
+              const proposal = await withUsageScope({ story: slug, stage: "visual-profile" }, () =>
+                proposeMissingVisualDetails(this.root, slug, bible, entityId, this.llm.forStage(config), config));
+              const fields = Object.keys(proposal.values);
+              if (!fields.length) throw new Error("No source-grounded profile details could be drafted.");
+              profile = await applyVisualProfileProposal(this.root, slug, bible, proposal, fields);
+            }
+            let formId: string | undefined;
+            let eraId: string | undefined;
+            let referenceIds: readonly string[];
+            if (scope.kind === "form") {
+              if (profile.visualType !== "creature") throw new Error("This profile needs a creature identity before forms can be created.");
+              const matches = (profile.creatureForms ?? []).filter(form => form.state === scope.state && (!scope.id || form.id === scope.id));
+              const approved = matches.filter(form => form.status === "approved");
+              if (matches.length > 1 && approved.length !== 1) throw new Error("Several forms match. Select the correct form in the scene editor.");
+              if (scope.id && !matches.length && profile.creatureForms?.some(form => form.id === scope.id)) throw new Error("The scene’s selected form has a different state.");
+              let form = approved[0] ?? matches[0] ?? creatureFormSchema.parse({
+                id: scope.id ?? randomUUID(), name: `${entity.canonicalName} · ${scope.state}`, state: scope.state,
+                sourceExcerpts: scope.excerpt ? [scope.excerpt] : [], status: "draft",
+              });
+              if (form.detectedSource?.needsReview) throw new Error("Review the changed source evidence before approving this form.");
+              if (!form.appearance && !form.visualPrompt) {
+                const details = await withUsageScope({ story: slug, stage: "visual-profile" }, () =>
+                  proposeCreatureFormDetails(this.root, slug, bible, entityId, form, this.llm.forStage(config), config));
+                form = { ...form, ...details };
+                profile = await updateVisualProfile(this.root, slug, entityId, {
+                  creatureForms: [...(profile.creatureForms ?? []).filter(item => item.id !== form.id), form],
+                });
+              }
+              formId = form.id;
+              referenceIds = form.referenceIds;
+            } else if (scope.kind === "era") {
+              const era = profile.appearanceEras?.find(item => item.id === scope.id);
+              if (!era || era.detectedChange?.needsReview) throw new Error("Review the appearance era and its source evidence first.");
+              eraId = era.id;
+              referenceIds = era.referenceIds;
+            } else {
+              referenceIds = profile.references.filter(ref => !ref.provenance?.creatureFormId && !ref.provenance?.appearanceEraId).map(ref => ref.id);
+            }
+            let reference;
+            for (const candidate of [...profile.references].sort((a, b) => Number(b.approved) - Number(a.approved))) {
+              if (referenceIds.includes(candidate.id) && !candidate.provenance?.rejectedAt && await loadReferenceSheetImage(this.root, slug, entityId, candidate)) {
+                reference = candidate;
+                break;
+              }
+            }
+            if (!reference) {
+              const generated = await withUsageScope({ story: slug, stage: "visual-reference" }, () =>
+                generateStyleSheet(this.root, slug, entityId, image, story, { creatureFormId: formId, appearanceEraId: eraId }));
+              reference = generated.reference;
+            }
+            await approveVisualReference(this.root, slug, entityId, reference.id, true, formId, eraId);
+            if (!formId && !eraId && profile.status !== "approved") await updateVisualProfile(this.root, slug, entityId, { status: "approved" });
+            outcomes.push({ label });
+          } catch (error) {
+            outcomes.push({ label, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+        await invalidateStoryBibleDerivedReads(this.root, slug);
+        await invalidateChapterStatusDerivedReads(this.root, slug);
+        return { status: paused ? "paused" : "completed", outcomes };
+      }), { operation: "profile-auto-approval" }, "visualWorkflow");
+  }
+
+  async inspectSceneReferenceTasks(slug: string, raw: unknown) {
+    slugSchema.parse(slug);
+    const { from, to } = explicitRangeJobSchema.parse(raw);
+    const selected = selectChapterRange((await loadImportedChapters(this.root, slug)).chapters, from, to);
+    const report = await inspectArtworkVisualPreflight({
+      root: this.root, slug, chapters: selected.map(item => item.chapter), includeReferenceTasks: true,
+    });
+    return { tasks: report.referenceTasks ?? [], castReviews: report.castReviews, sceneIssues: report.sceneIssues, requiresDecision: report.requiresDecision, ready: report.ready };
+  }
 
   async inspectArtworkVisualPreflight(slug: string, raw: unknown) {
     slugSchema.parse(slug);
@@ -2408,10 +2638,16 @@ export class StudioOperations {
       if (!report.preflight) throw new Error("Artwork dry-run did not return a Visual Profile preflight");
       return report.preflight;
     });
-    const entities = new Map<string, any>();
+    const entities = new Map<string, ArtworkVisualPreflightEntity>();
     for (const preflight of preflights) for (const entity of preflight.entities) {
       const current = entities.get(entity.entityId);
-      if (current) current.affectedSceneIds = [...new Set([...current.affectedSceneIds, ...entity.affectedSceneIds])];
+      if (current) {
+        current.affectedSceneIds = [...new Set([...current.affectedSceneIds, ...entity.affectedSceneIds])];
+        current.approvalSceneIds = [...new Set([...(current.approvalSceneIds ?? []), ...(entity.approvalSceneIds ?? [])])];
+        if (entity.state === "draft_profile") current.state = entity.state;
+        current.missingCreatureForms = [...new Set([...(current.missingCreatureForms ?? []), ...(entity.missingCreatureForms ?? [])])];
+        current.approvalScopes = uniqueProfileApprovalScopes([...(current.approvalScopes ?? []), ...(entity.approvalScopes ?? [])]);
+      }
       else entities.set(entity.entityId, { ...entity, affectedSceneIds: [...entity.affectedSceneIds] });
     }
     const all = [...entities.values()];
@@ -2490,8 +2726,15 @@ export class StudioOperations {
   private restartJob(job: Job) {
     switch (job.type) {
       case "stageExecution": {
-        const input = stageExecutionInputSchema.parse(job.payload);
+        const { batchArtworkContinuation, ...payload } = (job.payload ?? {}) as Record<string, unknown>;
+        const checkpointResult = job.result as { artworkCheckpoint?: BatchArtworkCheckpoint; preparationCheckpoint?: BatchArtworkCheckpoint } | undefined;
+        if (checkpointResult?.artworkCheckpoint) {
+          throw new ConfigurationError("Open Review artwork references in Activity to continue this batch.");
+        }
+        const input = stageExecutionInputSchema.parse(payload);
         const { expectedPlanFingerprint: _previousFingerprint, processingRunId, ...retryInput } = input;
+        const checkpoint = checkpointResult?.preparationCheckpoint ?? batchArtworkContinuation as BatchArtworkCheckpoint | undefined;
+        if (checkpoint) return this.startStageExecution(job.story, retryInput, processingRunId, checkpoint) as Promise<Job>;
         const restart = (options: typeof retryInput) => processingRunId
           ? this.startStageExecution(job.story, options, processingRunId) as Promise<Job>
           : this.startStageExecution(job.story, options) as Job;
@@ -2621,6 +2864,34 @@ export class StudioOperations {
     const manifest = rawManifest ? sceneManifestSchema.safeParse(rawManifest) : undefined;
     if (manifest?.success) await persistChapterVisualContinuity({ root: this.root, slug, chapter, manifest: manifest.data, origin: "manual" });
   }
+  async approveVideoArtwork(slug: string, raw: unknown) {
+    slugSchema.parse(slug);
+    const { scenes } = z.object({
+      scenes: z.array(z.object({
+        chapter: z.number().int().positive().safe(),
+        id: z.string().regex(/^scene-\d{3}$/),
+        versionId: z.string().regex(/^v\d+$/).optional(),
+      }).strict()).min(1),
+    }).strict().parse(raw);
+    const chapters = [...new Set(scenes.map(scene => scene.chapter))];
+    return withScopedStoryLock(this.root, slug, { chapters }, "video artwork approval", async () => {
+      const story = await loadStory(storyPaths(this.root, slug, chapters[0]!).storyConfig);
+      const approved: typeof scenes = [];
+      const failures: string[] = [];
+      for (const scene of scenes) {
+        const options = { root: this.root, story, chapter: scene.chapter, sceneId: scene.id, review: "approved" as const };
+        try {
+          if (scene.versionId) await reviewStoredArtworkVersion({ ...options, versionId: scene.versionId });
+          else await reviewStoredArtwork(options);
+          approved.push(scene);
+        } catch (error) {
+          failures.push(`Chapter ${scene.chapter}, ${scene.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return { approved, failures };
+    });
+  }
+
   async reviewArtwork(slug: string, chapter: number, sceneId: string, review: unknown) { slugSchema.parse(slug); return withChapterLock(this.root, slug, chapter, "artwork review", async () => { const story = await loadStory(storyPaths(this.root, slug, chapter).storyConfig); return reviewStoredArtwork({ root: this.root, story, chapter, sceneId, review }); }); }
   async reviewArtworkVersion(slug: string, chapter: number, sceneId: string, versionId: string, review?: unknown) {
     slugSchema.parse(slug);
@@ -3268,7 +3539,7 @@ export class StudioOperations {
     const input = z.object({
       target: artworkVisualCheckTargetSchema.safeExtend({ versionId: z.string().min(1).max(200) }),
       sourceFingerprint: z.string().min(1),
-      passingScore: z.number().int().min(1).max(100).default(80),
+      passingScore: z.number().int().min(1).max(100).default(AUTOMATIC_ARTWORK_SCORE),
       maxRepairs: z.number().int().min(1).max(3).default(2),
     }).strict().parse(raw);
 
@@ -3426,6 +3697,7 @@ export class StudioOperations {
       let stopped = false; control.setPause(() => { stopped = true; });
       control.update({ stage: "visual-check", index: 1, total: 1, label: "Comparing artwork against scene and approved designs" });
       const context = await this.artworkCheckInputs(slug, input.target);
+      assertArtworkReviewSource(context);
       const previous = await readCachedVisualCheck(context.checkPath);
       if (!input.force && previous?.imageFingerprint === context.imageFingerprint && previous.targetFingerprint === context.targetFingerprint) return { check: previous, reused: true };
       if (stopped) return { status: "paused" };
@@ -3460,17 +3732,25 @@ export class StudioOperations {
 
   async previewSceneVisuals(slug: string, raw: unknown, continuityOverride?: import("../../src/visual-canon/continuity-state.js").ResolvedSceneContinuity | null, forPromptReview = false) {
     slugSchema.parse(slug);
-    const input = z.object({ scene: sceneSchema, chapter: z.number().int().positive().optional(), summaryId: summaryIdSchema.optional() }).strict().parse(raw);
+    const previewSceneSchema = z.preprocess(value => {
+      if (!value || typeof value !== "object" || Array.isArray(value) || !("artwork" in value)) return value;
+      // The browser receives a reduced artwork record for display.
+      return sceneSchema.shape.artwork.safeParse(value.artwork).success ? value : { ...value, artwork: undefined };
+    }, sceneSchema);
+    const input = z.object({ scene: previewSceneSchema, chapter: z.number().int().positive().optional(), summaryId: summaryIdSchema.optional() }).strict().parse(raw);
     const [bible, profiles, story, direction] = await Promise.all([getStoryBible(this.root, slug), loadVisualProfiles(this.root, slug), loadStory(storyPaths(this.root, slug, 1).storyConfig), loadStoryArtDirection(this.root, slug)]);
     const summary = input.summaryId ? await new SummaryService(this.root, this.llm).get(slug, input.summaryId) : undefined;
-    const summaryDirection = summary ? resolveSummarySceneArtDirection(direction, summary.artDirectionOverride, input.scene) : undefined;
-    const scene = summaryDirection?.source === "disabled" ? sceneSchema.parse({ ...input.scene, direction: { ...input.scene.direction, useStoryArtDirection: false } }) : input.scene;
+    const chapterManifest = input.chapter && !input.summaryId && continuityOverride === undefined
+      ? await readJsonIfExists(storyPaths(this.root, slug, input.chapter).scenesManifest) : undefined;
+    const stored = chapterManifest ? sceneManifestSchema.parse(chapterManifest).scenes : [];
+    const storedScene = (summary?.scenePlan?.scenes ?? stored).find(candidate => candidate.id === input.scene.id);
+    const draft = { ...input.scene, artwork: storedScene?.artwork ?? input.scene.artwork };
+    const summaryDirection = summary ? resolveSummarySceneArtDirection(direction, summary.artDirectionOverride, draft) : undefined;
+    const scene = summaryDirection?.source === "disabled" ? sceneSchema.parse({ ...draft, direction: { ...draft.direction, useStoryArtDirection: false } }) : draft;
     let continuity = continuityOverride ?? undefined;
     if (continuityOverride === undefined && input.summaryId) {
       continuity = (await this.summaryVisuals().sceneContinuityDetail(slug, input.summaryId, scene)).find(row => row.sceneId === scene.id)?.continuity;
     } else if (continuityOverride === undefined && input.chapter) {
-      const raw = await readJsonIfExists(storyPaths(this.root, slug, input.chapter).scenesManifest);
-      const stored = raw ? sceneManifestSchema.parse(raw).scenes : [];
       const scenes = [...stored.filter(candidate => candidate.id !== scene.id), scene].sort((a, b) => a.startSeconds - b.startSeconds);
       const { resolved } = await resolveChapterVisualContinuity({ root: this.root, slug, chapter: input.chapter, manifest: { scenes } });
       continuity = resolved.perScene.find(row => row.sceneId === scene.id);
@@ -3733,15 +4013,29 @@ export class StudioOperations {
     return withStoryLock(this.root, slug, "update art direction", async () => {
       const rawArtDirection = (typeof input === "object" && input !== null && "artDirection" in input) ? (input as any).artDirection : input;
       const parsed = storyArtDirectionSchema.parse(rawArtDirection);
+      const current = await loadStoryArtDirection(this.root, slug);
+      for (const preset of parsed.presets) {
+        const previous = current.presets.find(item => item.id === preset.id);
+        if (preset.styleReference && JSON.stringify(preset.styleReference) !== JSON.stringify(previous?.styleReference)) {
+          await this.validateArtDirectionReference(slug, preset.styleReference);
+        }
+      }
       await saveStoryArtDirection(this.root, slug, parsed);
       return parsed;
     });
+  }
+
+  private async validateArtDirectionReference(slug: string, reference: import("../../src/domain/art-direction.js").StyleReference | null | undefined) {
+    if (reference && !await loadApprovedStyleReference(this.root, slug, reference)) {
+      throw new ConfigurationError("Choose an approved artwork version with an intact image that fits the reference size limit.");
+    }
   }
 
   async createArtDirectionPreset(slug: string, input: unknown) {
     slugSchema.parse(slug);
     return withStoryLock(this.root, slug, "create art direction preset", async () => {
       const parsed = createArtDirectionPresetSchema.parse(input);
+      await this.validateArtDirectionReference(slug, parsed.styleReference);
       const preset = await createPreset(this.root, slug, parsed);
       return { preset, artDirection: await loadStoryArtDirection(this.root, slug) };
     });
@@ -3751,6 +4045,7 @@ export class StudioOperations {
     slugSchema.parse(slug);
     return withStoryLock(this.root, slug, "update art direction preset", async () => {
       const parsed = artDirectionPresetEditSchema.parse(input);
+      await this.validateArtDirectionReference(slug, parsed.styleReference);
       await updatePreset(this.root, slug, presetId, parsed);
       return loadStoryArtDirection(this.root, slug);
     });

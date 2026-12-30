@@ -64,6 +64,19 @@ describe("image continuity desk", () => {
     expect(sequencePrompt(scenes[1]!)).toContain("interaction frame");
     expect(storyboardFlags(scenes[1]!,scenes[0]!)).toEqual(expect.arrayContaining([expect.objectContaining({kind:"repetition"})]));
   });
+  it("carries the room layout across a continuous reverse angle and drops it at a new location", () => {
+    const geography = "Front door opposite the sofa";
+    const scenes = groupVisualSequences([
+      scene("scene-001", { sequence: { id: "home", beat: "establishing", geography, positions: [] } }),
+      scene("scene-002", { sequence: { id: "home", beat: "reaction", positions: [
+        { name: "Barrett", position: "left", facing: "right", landmarkPosition: "beside the sofa" },
+      ] } }),
+      scene("scene-003", { location: "Street", sequence: { id: "home", beat: "transition", positions: [] } }),
+    ]);
+    expect(sequencePrompt(scenes[1]!)).toContain(geography);
+    expect(sequencePrompt(scenes[1]!)).toContain("physically beside the sofa");
+    expect(scenes[2]!.sequence?.geography).toBeUndefined();
+  });
   it("keeps repeated time facts in one sequence and starts a new sequence for an actual time change", () => {
     const result=groupVisualSequences([
       scene("scene-001",{visualChanges:{environment:{set:{timeOfDay:"night"}}}}),

@@ -35,9 +35,11 @@ const resolve = (s:Scene,p=profile()) => resolveVisualCanonPrompt({ scene:s,stor
 
 describe("scene-scoped creature forms",()=>{
   it("uses different counts, features and references for simultaneous groups of one template",()=>{
-    const result=resolve(scene());
+    const countable = { ...scene(), creatureGroups: groups.map(group => ({ ...group, visibleCount: group.count })) };
+    const result=resolve(countable);
     expect(result.resolvedEntities).toHaveLength(2);
-    expect(result.prompt).toContain("3 living goblins");expect(result.prompt).toContain("2 zombie goblins");
+    expect(result.prompt).toContain("Show exactly 3 with individually readable positions");
+    expect(result.prompt).toContain("Show exactly 2 with individually readable positions");
     expect(result.resolvedEntities[0]?.references?.map(ref=>ref.id)).toEqual(["living-ref"]);
     expect(result.resolvedEntities[1]?.references?.map(ref=>ref.id)).toEqual(["zombie-ref"]);
     expect(result.resolvedEntities[1]?.description).not.toContain("Living green-skinned");
@@ -57,8 +59,11 @@ describe("scene-scoped creature forms",()=>{
     expect(() => resolve(s)).not.toThrow();
   });
   it("does not infer exact counts and rejects duplicate group IDs and unknown creatures",()=>{
-    const unspecified={ ...scene(),creatureGroups:[{ ...groups[0]!,count:undefined }] };
-    expect(resolve(unspecified).prompt).toContain("Unspecified number of");
+    const unspecified = { ...scene(), visualPrompt: "Overlapping rows of goblins in darkness", creatureGroups: [{ ...groups[0]!, count: 24 }] };
+    expect(unspecified.creatureGroups[0]?.count).toBe(24);
+    const prompt = resolve(unspecified).prompt;
+    expect(prompt).toContain("visible count unspecified");
+    expect(prompt).not.toContain("Show exactly 24");
     expect(()=>sceneSchema.parse({ ...scene(),creatureGroups:[groups[0],groups[0]] })).toThrow("unique");
     expect(()=>resolve({ ...scene(),creatureGroups:[{ ...groups[0]!,entity:"Unknown species" }] })).toThrow("canonical creature");
   });

@@ -1,3 +1,9 @@
+import { ArtworkSettingsFields, ReferenceSheetFields } from "./ArtworkSettingsFields.js";
+import { jobProgressDetail } from "./job-progress.js";
+import { jobOperationScope, scopesConflict } from "../../../src/storage/operation-scope.js";
+import { SceneReferencePreparation, type SceneReferenceReport } from "./SceneReferencePreparation.js";
+import { SceneChapterPicker } from "./SceneChapterPicker.js";
+import { SceneImageDownload, SceneTheater, type SceneTheaterFrame } from "./SceneTheater.js";
 import { SceneEntityPicker } from "./SceneEntityPicker.js";
 import { SharedRolesPanel } from "./SharedRolesPanel";
 import { IdentityRevealPanel } from "./IdentityRevealPanel";
@@ -15,9 +21,6 @@ import { SceneCreatureGroups } from "./SceneCreatureGroups.js";
 import { useMusicExportPreferences } from "./useMusicExportPreferences.js";
 import { Component, ErrorInfo, FormEvent, ReactNode, useDeferredValue, useEffect, useId, useRef, useState } from "react";
 import type { StageName } from "../../../src/domain/chapter.js";
-import { openAIImageSizeOptions, supportsOpenAIImageSize } from "../../../src/artwork/provider.js";
-import { imageNativeTiers } from "../../../src/artwork/providers.js";
-import { estimateNativeDimensions, planResolution, qualityTierIndex } from "../../../src/artwork/resolution.js";
 import { api, ApiError, AudioDashboard, ChapterDetail, ChapterQaDetail, ChapterRow, CostAnalytics, Counts, del, ErrorDiagnostic, formatDiagnostic, Job, Model, OutputItem, post, put, ProductionManifest, ProductionPlan, QaException, QaExceptionMatchKind, QaFinding, QaRecheckSummary, QaResult, Scene, ScenesDashboard, StoryCard, StoryConfig, StoryDashboard, TtsQualityArtifact, TtsQualityIssueType, TtsSegmentQuality, VideoDashboard, acceptChapterTtsSegment, chapterTtsSegmentAudioUrl, getChapterTtsQuality, regenerateChapterTtsSegment, verifyChapterTtsQuality } from "./api.js";
 import { summaryJobProgressView, isSummaryRelatedJob, type SummaryJobProgressView, SUMMARY_OPERATION_TITLES, SUMMARY_PHASE_LABELS } from "./summary-job-progress.js";
 export { summaryJobProgressView, type SummaryJobProgressView, isSummaryRelatedJob, SUMMARY_OPERATION_TITLES, SUMMARY_PHASE_LABELS };
@@ -39,11 +42,12 @@ import { VocalizationList } from "./VocalizationList.js";
 import { getEntityStatusOptions, isStandardEntityStatus, statusKey } from "../../../src/story-bible/entity-status.js";
 import { VisualProfileModal } from "./VisualProfileModal.js";
 import { VisualEvidencePanel } from "./VisualEvidencePanel.js";
-import { VisualProfileCheckDialog } from "./VisualProfileCheckDialog.js";
+import { VisualProfileCheckDialog, type VisualPreflightReport } from "./VisualProfileCheckDialog.js";
 import { ArtDirectionModal } from "./ArtDirectionModal.js";
 import { reviewArtworkVersion, reupscaleArtwork, updateSceneContinuity, resetSceneContinuity, ShotType, CameraAngle, CompositionTendency, ARTWORK_PROVIDERS } from "./api.js";
 import type { ArtworkSettings, ArtworkVersion, BulkEntityUpdateResult, EntityAuditEntry, EntityAuditPage, EntityHistoryView, EntityImpact, EntityUsagePage, PreviousVisualHandoff, ResolvedArtworkBehavior, SceneContinuity, VideoResolution, VideoSettings, VisualCharacterState, VisualContinuityChange, VisualContinuityOverrideEntryInput, VisualContinuityReferenceDecision, VisualContinuityState, VisualEnvironmentState, VisualObjectState } from "./api.js";
 import { Pagination } from "./Pagination.js";
+import { useVideoArtworkReview } from "./VideoArtworkReview.js";
 import { BatchProcessingPanel } from "./BatchProcessingPanel.js";
 import { OPENAI_TEXT_MODELS } from "../../../src/llm/openai/models.js";
 import type { SceneRegenerationProposal } from "../../../src/scenes/regeneration.js";
@@ -188,7 +192,7 @@ export function App({ initialJob, initialRoute }: { initialJob?: Job; initialRou
         {route.page === "continuity" && route.story && <ContinuityPage slug={route.story} navigate={navigate} />}
         {route.page === "summaries" && route.story && <SummariesPage slug={route.story} onJob={updateJob} activeJob={activity.jobs.filter(current => current.story === route.story && isSummaryRelatedJob(current)).at(-1)} />}
         {route.page === "audio" && route.story && <AudioPage slug={route.story} onJob={updateJob} />}
-        {route.page === "video" && route.story && <VideoPage slug={route.story} onJob={updateJob} />}
+        {route.page === "video" && route.story && <VideoPage slug={route.story} onJob={updateJob} jobs={activity.jobs} />}
         {route.page === "scenes" && route.story && <ScenesPage slug={route.story} onJob={updateJob} navigate={navigate} />}
         {route.page === "production" && route.story && <ProductionPage slug={route.story} activeJob={activity.jobs.filter(current => current.story === route.story && current.type === "production").at(-1)} onJob={updateJob} navigate={navigate} />}
         {route.page === "costs" && route.story && <CostsPage slug={route.story} />}
@@ -271,11 +275,32 @@ export function StoryPage({ slug, navigate, onJob }: { slug: string; navigate: (
   const [debouncedQuery, setDebouncedQuery] = useState(query); const chapterRequest = useRef(0);
   useEffect(() => { const timer = window.setTimeout(() => setDebouncedQuery(query), 300); return () => window.clearTimeout(timer); }, [query]);
   const [chapters, setChapters] = useState<{ items: ChapterRow[]; page: number; pages: number; total: number }>(); const [error, setError] = useState(""); const [refreshResult, setRefreshResult] = useState<any>();
-  useEffect(() => { api<StoryDashboard>(`/stories/${slug}/dashboard`).then(setOverview).catch((e) => setError(message(e))); }, [slug, externalRevision]);
-  useEffect(() => { if (debouncedQuery !== query) return; const request = ++chapterRequest.current; api<any>(`/stories/${slug}/chapters?page=${page}&pageSize=${pageSize}&filter=${filter}&q=${encodeURIComponent(debouncedQuery)}`).then((value) => { if (request === chapterRequest.current) setChapters(value); }).catch((e) => { if (request === chapterRequest.current) setError(message(e)); }); return () => { chapterRequest.current++; }; }, [slug, page, pageSize, filter, query, debouncedQuery, externalRevision]);
+  const [overviewError, setOverviewError] = useState("");
+  const [chapterError, setChapterError] = useState("");
+  const [reloadVersion, setReloadVersion] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    api<StoryDashboard>(`/stories/${slug}/dashboard`).then((value) => {
+      if (!cancelled) { setOverview(value); setOverviewError(""); }
+    }).catch((value) => { if (!cancelled) setOverviewError(message(value)); });
+    return () => { cancelled = true; };
+  }, [slug, externalRevision, reloadVersion]);
+  useEffect(() => {
+    if (debouncedQuery !== query) return;
+    const request = ++chapterRequest.current;
+    api<NonNullable<typeof chapters>>(`/stories/${slug}/chapters?page=${page}&pageSize=${pageSize}&filter=${filter}&q=${encodeURIComponent(debouncedQuery)}`).then((value) => {
+      if (request === chapterRequest.current) { setChapters(value); setChapterError(""); }
+    }).catch((value) => { if (request === chapterRequest.current) setChapterError(message(value)); });
+    return () => { chapterRequest.current++; };
+  }, [slug, page, pageSize, filter, query, debouncedQuery, externalRevision, reloadVersion]);
   const selectMatchingChapters = async (all = false) => { try { setError(""); const selected: number[] = []; let nextPage = 1; let pages = 1; do { const result = await api<{ items: ChapterRow[]; pages: number }>(`/stories/${slug}/chapters?page=${nextPage}&pageSize=100&filter=${all ? "all" : filter}&q=${all ? "" : encodeURIComponent(query)}`); selected.push(...result.items.map((item) => item.chapter)); pages = result.pages; nextPage++; } while (nextPage <= pages); setSelectedChapters([...new Set(selected)].sort((left, right) => left - right)); } catch (value) { setError(message(value)); } };
   const refresh = async (importNew = false) => { try { const value = await post<any>(`/stories/${slug}/source/refresh`, { importNew }); setRefreshResult(value); if (importNew) alert(`Imported ${value.imported.length} new chapters.`); } catch (e) { setError(message(e)); } };
-  if (!overview) return <section className="page dashboard-page"><div className="section-heading"><h2>Chapters</h2></div>{error && <ErrorBox text={error} />}{chapters ? <div className="chapter-table">{chapters.items.map((chapter) => <button key={chapter.chapter} className="tr" onClick={() => navigate(`/stories/${slug}/chapters/${chapter.chapter}`)}>Chapter {chapter.chapter} · {chapter.originalTitle ?? "Untitled chapter"}</button>)}</div> : !error && <Loading />}</section>;
+  const pageError = error || overviewError || chapterError;
+  const errorNotice = pageError && <>
+    <ErrorBox text={pageError} />
+    {(overviewError || chapterError) && <button className="button" onClick={() => setReloadVersion((value) => value + 1)}>Retry loading</button>}
+  </>;
+  if (!overview) return <section className="page dashboard-page"><div className="section-heading"><h2>Chapters</h2></div>{errorNotice}{chapters ? <div className="chapter-table">{chapters.items.map((chapter) => <button key={chapter.chapter} className="tr" onClick={() => navigate(`/stories/${slug}/chapters/${chapter.chapter}`)}>Chapter {chapter.chapter} · {chapter.originalTitle ?? "Untitled chapter"}</button>)}</div> : !pageError && <Loading />}</section>;
   return <section className="page dashboard-page"><div className="dashboard-hero"><div><span className="eyebrow">Production dashboard</span><h2>{overview.story.title}</h2><p>{overview.story.author ?? "Author not listed"} · {overview.story.sourceLanguage} → {overview.story.outputLanguage} · {pretty(overview.story.source.type)} source</p><small>{overview.source ? `${overview.source.chapterCount} chapters imported ${new Date(overview.source.importedAt).toLocaleDateString()}` : "Source manifest unavailable"}</small></div><div className="quality-orbit"><strong>{overview.progress.processed}</strong><span>processed / {overview.counts.chapters}</span></div></div>
     <div className="dashboard-meter" aria-label="Story production progress">{Array.from({ length: Math.min(overview.counts.chapters, 60) }, (_, index) => { const ratio = overview.counts.chapters / Math.min(overview.counts.chapters, 60); const chapter = Math.floor(index * ratio) + 1; const level = chapter <= overview.progress.video ? "video" : chapter <= overview.progress.artwork ? "artwork" : chapter <= overview.progress.audio ? "audio" : chapter <= overview.progress.processed ? "text" : "imported"; return <i className={level} key={index} title={`Chapter ${chapter}: ${level}`} />; })}</div>
     <div className="dashboard-stats"><span><b>{overview.counts.chapters}</b>Imported</span><span><b>{overview.progress.processed}</b>Processed</span><span><b>{overview.counts.pass}/{overview.counts.warn}/{overview.counts.fail}</b>QA pass / warn / fail</span><span><b>{overview.progress.audio}</b>Audio</span><span><b>{overview.progress.artwork}</b>Artwork</span><span><b>{overview.progress.video}</b>Video</span><span><b>{overview.currentProfile ? pretty(overview.currentProfile) : "Not set"}</b>Current profile</span><span><b>{overview.estimatedRemainingStages}</b>Stage operations left</span></div>
@@ -283,13 +308,13 @@ export function StoryPage({ slug, navigate, onJob }: { slug: string; navigate: (
     {overview.latestProduction && <div className="last-run"><span><b>Last production run</b></span><Status status={overview.latestProduction.status === "completed" ? "pass" : overview.latestProduction.status === "failed" ? "fail" : "warn"} label={pretty(overview.latestProduction.status)} /><span>{overview.latestProduction.summary.completed} complete · {formatDuration(overview.latestProduction.summary.elapsedMs / 1000)}</span></div>}
     {refreshResult && <div className="refresh-banner"><div><span className="eyebrow">Remote source</span><b>{refreshResult.previousImportedCount} imported · {refreshResult.currentCount} available</b><p>{refreshResult.added.length ? `New chapters: ${refreshResult.added.map((item: any) => item.chapter).join(", ")}` : "No new chapters found."}</p></div>{refreshResult.added.length > 0 && !refreshResult.imported.length && <button className="button primary" onClick={() => refresh(true)}>Import new chapters</button>}</div>}
     <BatchProcessingPanel slug={slug} selectedChapters={selectedChapters} onSelectionChange={setSelectedChapters} onSelectVisible={() => setSelectedChapters([...(chapters?.items.map((item) => item.chapter) ?? [])].sort((left, right) => left - right))} onSelectMatching={() => void selectMatchingChapters()} onSelectAll={() => void selectMatchingChapters(true)} onJob={onJob} watchJob={watchJob} />
-    {error && <ErrorBox text={error} />}
+    {errorNotice}
     <div className="table-tools"><div className="segmented">{[["all", "All"], ["unprocessed", "Unprocessed"], ["warn", "QA warn"], ["fail", "QA fail"], ["complete", "Complete"]].map(([value, label]) => <button className={filter === value ? "active" : ""} onClick={() => { setFilter(value); setPage(1); }} key={value}>{label}</button>)}</div><div className="chapter-table-controls"><label className="chapter-page-size"><span>Chapters per page</span><select value={pageSize} onChange={(event) => { const next = Number(event.target.value); setPageSize(next); setPage(1); const url = new URL(location.href); url.searchParams.set("pageSize", String(next)); history.replaceState({}, "", `${url.pathname}${url.search}`); }}><option value="10">10</option><option value="25">25</option><option value="50">50</option><option value="100">100</option></select></label><input className="search" placeholder="Find chapter or title" value={query} onChange={(e) => { setQuery(e.target.value); setPage(1); }} /></div></div>
     {selectedChapters.length > 0 && <div className="stage-selection-rail"><span><b>Artifact acceptance</b></span><small>Keep selected existing artifacts without running providers. This is separate from batch processing.</small><button className="button" onClick={() => setMarkCurrentOpen(true)}>Mark selected stages current</button></div>}
-    {chapters && <Pagination position="top" page={chapters.page} pages={chapters.pages} total={chapters.total} itemLabel="chapters" onPrevious={() => setPage(page - 1)} onNext={() => setPage(page + 1)} />}
+    {chapters && <Pagination position="top" page={chapters.page} pages={chapters.pages} total={chapters.total} itemLabel="chapters" onPrevious={() => setPage(chapters.page - 1)} onNext={() => setPage(chapters.page + 1)} />}
     <div className="chapter-table"><div className="tr th selectable"><span>Select</span><span>Chapter</span><span>Translation</span><span>Narration</span><span>Quality</span><span>Story Bible</span><span>Mastered</span></div>{chapters?.items.map((chapter) => { const qaView = chapterQaStatusView(chapter); return <div className="tr selectable" key={chapter.chapter}><label className="row-check"><input type="checkbox" checked={selectedChapters.includes(chapter.chapter)} onChange={(event) => setSelectedChapters((current) => (event.target.checked ? [...new Set([...current, chapter.chapter])] : current.filter((value) => value !== chapter.chapter)).sort((left, right) => left - right))} aria-label={`Select chapter ${chapter.chapter}`} /></label><button className="chapter-row-link" onClick={() => navigate(`/stories/${slug}/chapters/${chapter.chapter}`)}><span><b>{String(chapter.chapter).padStart(4, "0")}</b><small>{chapter.originalTitle ?? "Untitled chapter"}</small></span><Stage value={chapter.translation} /><Stage value={chapter.narration} /><span>{qaView.empty ? <em title="Not evaluated">—</em> : <Status status={qaView.status} label={qaView.label} title={qaView.title} />}</span><Stage value={chapter.storyBible ?? "pending"} /><span><Stage value={chapter.audioStale ? "stale" : chapter.audioAvailable ? (chapter.audioMastering === "pending" ? "complete" : chapter.audioMastering) : chapter.audioMastering} />{chapter.durationSeconds && <small className="duration">{formatDuration(chapter.durationSeconds)}</small>}</span></button></div>; })}</div>
-    {chapters && <Pagination position="bottom" page={chapters.page} pages={chapters.pages} total={chapters.total} itemLabel="chapters" onPrevious={() => setPage(page - 1)} onNext={() => setPage(page + 1)} />}
-    {markCurrentOpen && <MarkCurrentDialog slug={slug} chapters={selectedChapters} onClose={() => setMarkCurrentOpen(false)} onDone={() => { setMarkCurrentOpen(false); setSelectedChapters([]); api<any>(`/stories/${slug}/chapters?page=${page}&pageSize=${pageSize}&filter=${filter}&q=${encodeURIComponent(query)}`).then(setChapters); }} />}
+    {chapters && <Pagination position="bottom" page={chapters.page} pages={chapters.pages} total={chapters.total} itemLabel="chapters" onPrevious={() => setPage(chapters.page - 1)} onNext={() => setPage(chapters.page + 1)} />}
+    {markCurrentOpen && <MarkCurrentDialog slug={slug} chapters={selectedChapters} onClose={() => setMarkCurrentOpen(false)} onDone={() => { setMarkCurrentOpen(false); setSelectedChapters([]); setReloadVersion((value) => value + 1); }} />}
   </section>;
 }
 
@@ -622,11 +647,17 @@ export function ChapterPage({
     } catch (value) { setWorking(""); setError(message(value)); }
   };
 
+  const { checkArtwork: checkChapterArtwork, artworkDialog: chapterArtworkDialog } = useVideoArtworkReview(slug);
   const runStage = async (stage: StageName) => {
     if (working) return;
     try {
       setError("");
       setWorking(stage);
+      if (stage === "video") {
+        const review = await checkChapterArtwork({ chapters: [chapter] });
+        if (review.approved) await load();
+        if (!review.proceed) { setWorking(""); return; }
+      }
       const next = await post<Job>(`/stories/${slug}/stages/run`, {
         chapters: [chapter],
         stage,
@@ -794,6 +825,7 @@ export function ChapterPage({
               </button>
             ))}
           </div>
+          {chapterArtworkDialog}
           {stageAction && (
             <div className="chapter-stage-action">
               <Status status={stageAction.statusClass} label={stageAction.statusText} />
@@ -1502,7 +1534,13 @@ export function BiblePage({ slug, navigate, locationSearch }: { slug: string; na
   const loadSuppressions = async () => { try { setSuppressedEntities(await api<any[]>(`/stories/${slug}/story-bible/suppressions`)); } catch { /* non-critical: the suppression audit strip simply stays absent/stale */ } };
   const loadHealth = async () => { try { setHealth(await api<any>(`/stories/${slug}/story-bible/health`)); setHealthError(""); } catch (value) { setHealthError(message(value)); } };
   const loadReviewSummary = async () => { try { const summary = await api<any>(`/stories/${slug}/story-bible/review/summary`); setOpenReviewTotal(summary.openTotal); } catch { /* non-critical: the review count badge stays unset */ } };
-  useEffect(() => { void loadSuppressions(); void loadHealth(); void loadReviewSummary(); }, [slug]);
+  const entityListSettled = Boolean(view || listError);
+  useEffect(() => {
+    if (!entityListSettled) return;
+    void loadSuppressions();
+    void loadHealth();
+    void loadReviewSummary();
+  }, [slug, entityListSettled]);
   // Post-mutation refresh: the entity list is awaited (it drives what is on
   // screen); health/review/suppressions recompute in the background.
   const load = async () => { await loadEntities(); void loadHealth(); void loadReviewSummary(); void loadSuppressions(); };
@@ -2566,11 +2604,7 @@ export function ArtworkEstimateSummary({ estimate }: { estimate: ArtworkEstimate
   );
 }
 
-export function artworkModelOptionsFor(provider: string, currentModel: string): string[] {
-  const entry = ARTWORK_PROVIDERS.find((item) => item.name === provider);
-  if (!entry) return currentModel ? [currentModel] : [];
-  return entry.models.includes(currentModel) ? entry.models : [...entry.models, currentModel];
-}
+export { artworkModelOptionsFor } from "./ArtworkSettingsFields.js";
 
 // Mirrors src/artwork/resolution.ts TARGET_DIMENSIONS for the 16:9 video canvas.
 export const VIDEO_RESOLUTION_PRESETS: Record<VideoResolution, { width: number; height: number; label: string }> = {
@@ -2854,7 +2888,7 @@ export function SceneContinuityPanel({
   return (
     <details className="scene-direction-panel scene-continuity-panel">
       <summary>
-        🧭 Visual Continuity
+        Visual Continuity
         {override && (
           <span className="manual-badge">Manual override{override.stale ? " · stale" : ""}</span>
         )}
@@ -2973,7 +3007,7 @@ export function deleteChapterSceneDraft(scenes: Scene[], sceneId: string, confir
   return remaining.map((scene) => byId.get(scene.id) ?? scene);
 }
 
-export function chapterVideoReadinessChecks(chapter: ScenesDashboard["chapters"][number] | undefined, manifest: Array<Scene & { imageUrl?: string }> | undefined, manifestStale: boolean | undefined, subtitleMode: VideoSettings["subtitleMode"]): ReadinessCheck[] {
+export function chapterVideoReadinessChecks(chapter: ScenesDashboard["chapters"][number] | undefined, manifest: Array<Scene & { imageUrl?: string }> | undefined, manifestStale: boolean | undefined, subtitleMode: VideoSettings["subtitleMode"], referenceReport?: SceneReferenceReport | null): ReadinessCheck[] {
   if (!chapter) return [{ label: "Chapter", state: "blocker", detail: "Select a chapter to inspect its production inputs." }];
   const checks: ReadinessCheck[] = [];
   checks.push(chapter.audioAvailable
@@ -2991,13 +3025,18 @@ export function chapterVideoReadinessChecks(chapter: ScenesDashboard["chapters"]
   const unresolved = active.flatMap((scene) => scene.resolvedCharacters ?? []).filter((item) => !item.entityId || item.profileStatus !== "approved").length;
   checks.push(!active.length
     ? { label: "Visual Profiles", state: "warning", detail: "No enabled scene identities are available for artwork." }
+    : referenceReport === null
+      ? { label: "Visual Profiles", state: "warning", detail: "Run Check references for the current saved scenes." }
+    : referenceReport
+      ? { label: "Visual Profiles", state: referenceReport.ready ? "ready" : "warning",
+          detail: referenceReport.ready ? "Saved scenes pass the artwork reference gate." : "See Reference preparation for the artwork approvals or scene edits required." }
     : unresolved
       ? { label: "Visual Profiles", state: "warning", detail: `${unresolved} scene identity/profile${unresolved === 1 ? " needs" : "s need"} review before artwork generation.` }
       : { label: "Visual Profiles", state: "ready", detail: "Enabled scene identities resolve to approved profiles." });
   const allArtworkPresent = active.length > 0 && active.every((scene) => Boolean(scene.artwork.imageFingerprint) && Boolean(scene.imageUrl));
-  const rejected = active.some((scene) => scene.artwork.review === "rejected" || scene.artwork.review === "needs-regeneration");
-  checks.push(rejected
-    ? { label: "Artwork", state: "blocker", detail: "Some artwork is rejected or marked for regeneration; select usable artwork before rendering." }
+  const rejected = active.filter((scene) => scene.artwork.review === "rejected" || scene.artwork.review === "needs-regeneration");
+  checks.push(rejected.length
+    ? { label: "Artwork", state: "blocker", detail: `Review artwork for ${rejected.map((scene) => scene.id).join(", ")} in Scenes / Artwork before rendering.` }
     : allArtworkPresent
       ? { label: "Artwork", state: chapter.artworkStatus === "complete" && !manifestStale ? "ready" : "warning", detail: chapter.artworkStatus === "complete" && !manifestStale ? "Every enabled scene has artwork." : "Retained scene artwork will be used despite stale generation inputs." }
       : { label: "Artwork", state: "warning", detail: "Artwork is missing; the chapter renderer can use its configured background fallback." });
@@ -3017,6 +3056,26 @@ function reconcileChapterSceneDrafts(draft: Scene[], oldSaved: Scene[], incoming
   return incoming.map((scene) => edited.get(scene.id) ?? scene);
 }
 
+function ScenesBackToTop() {
+  const top = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!top.current || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      setVisible(Boolean(entry && !entry.isIntersecting && entry.boundingClientRect.top < 0));
+    });
+    observer.observe(top.current);
+    return () => observer.disconnect();
+  }, []);
+  return <>
+    <span ref={top} className="scenes-top-marker" aria-hidden="true" />
+    {visible && <button type="button" className="button scenes-back-top" aria-label="Scroll to top of Scenes / Artwork"
+      title="Back to top" onClick={() => top.current?.scrollIntoView({
+        block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+      })}>↑</button>}
+  </>;
+}
+
 export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: string; onJob: (job: Job) => void; navigate?: (path: string) => void; initialData?: ScenesDashboard }) {
   const [data, setData] = useState<ScenesDashboard | undefined>(initialData);
   const [draft, setDraft] = useState<Scene[]>(() => (initialData?.manifest?.scenes ? structuredClone(initialData.manifest.scenes) : []));
@@ -3032,19 +3091,24 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   const selectedChapterRef = useRef<number | undefined>(undefined);
   const [rangeMode, setRangeMode] = useState<"single" | "range">("single");
   const [range, setRange] = useState({ from: "", to: "" });
-  const [targetSceneCount, setTargetSceneCount] = useState("");
+  const sceneCountScope = JSON.stringify([slug, rangeMode, rangeMode === "single" ? data?.selectedChapter : range]);
+  const [sceneCountOverride, setSceneCountOverride] = useState({ scope: "", value: "" });
+  const targetSceneCount = sceneCountOverride.scope === sceneCountScope ? sceneCountOverride.value : "";
   const sceneCountInvalid = targetSceneCount !== "" && (!/^\d+$/.test(targetSceneCount) || Number(targetSceneCount) < 1 || Number(targetSceneCount) > 100);
   const [rangeError, setRangeError] = useState("");
   const [error, setError] = useState("");
   const [estimate, setEstimate] = useState<ArtworkEstimate>();
-  const [chapterProductionPlan, setChapterProductionPlan] = useState<ProductionPlan>();
-  const [planningProduction, setPlanningProduction] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sceneFilter, setSceneFilter] = useState<"all" | "needs-review" | "approved" | "video-ready">("all");
   const [selectedSceneIds, setSelectedSceneIds] = useState<string[]>([]);
+  const [approvingSelection, setApprovingSelection] = useState(false);
+  const [selectionApproval, setSelectionApproval] = useState<{ chapter: number; message: string }>();
   const [selectedVersionByScene, setSelectedVersionByScene] = useState<Record<string, string>>({});
   const [showArtDirectionModal, setShowArtDirectionModal] = useState(false);
   const [visualPreflight, setVisualPreflight] = useState<any | null>(null);
+  const [referenceCheck, setReferenceCheck] = useState<{ key: string; report: SceneReferenceReport }>();
+  const [artworkStarting, setArtworkStarting] = useState(false);
+  const artworkStartingRef = useRef(false);
   const [pendingArtworkExtra, setPendingArtworkExtra] = useState<Record<string, unknown> | null>(null);
   const [oneTimeUnprofiled, setOneTimeUnprofiled] = useState<string[]>([]);
   const [continuityBusy, setContinuityBusy] = useState(false);
@@ -3104,14 +3168,12 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     setData(current => current && { ...current, selectedChapter: undefined, manifest: undefined });
     setSelectedSceneIds([]);
     setEstimate(undefined);
-    setChapterProductionPlan(undefined);
     setRange({ from: String(chapter), to: String(chapter) });
     setRangeError("");
     void load(chapter, true, undefined, false).catch((value) => setError(message(value)));
   };
 
   const handleRangeChange = (fromVal: string, toVal: string) => {
-    setChapterProductionPlan(undefined);
     setRange({ from: fromVal, to: toVal });
     const fromNum = Number(fromVal);
     const toNum = Number(toVal);
@@ -3137,23 +3199,48 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
       setRangeError("Start chapter must be less than or equal to end chapter");
       return;
     }
+    if (kind === "artwork" && artworkStartingRef.current) return;
     try {
       setError("");
       const { preflightAccepted, ...requestExtra } = extra as Record<string, unknown> & { preflightAccepted?: boolean };
       const selectedChapter = kind === "artwork" && requestExtra.scenes ? data?.selectedChapter : undefined;
-      const requestRange = { from: selectedChapter ?? fromNum, to: selectedChapter ?? toNum };
-      if (kind === "artwork" && !preflightAccepted) {
-        const preflight = await post<any>(`/stories/${slug}/artwork/visual-preflight`, { ...requestRange, ...requestExtra });
+      const requestRange = { from: selectedChapter ?? fromNum, to: selectedChapter ?? toNum, ...requestExtra };
+      if (kind === "scenes" && sceneCountInvalid) return;
+      if (!preflightAccepted && !requestExtra.dryRun && !requestExtra.scenes) {
+        const { from, to } = requestRange;
+        const selectedManifest = data?.selectedChapter !== undefined && data.selectedChapter >= from && data.selectedChapter <= to
+          ? data.manifest : undefined;
+        const chapters = data?.chapters.filter(row => row.chapter >= from && row.chapter <= to) ?? [];
+        const existing = kind === "scenes"
+          ? Boolean(selectedManifest?.scenes.length || chapters.some(row => row.hasScenePlan || row.sceneStatus === "complete"))
+          : Boolean(selectedManifest?.scenes.some(scene => scene.artwork.versions.length || scene.artwork.imageFingerprint) ||
+              chapters.some(row => row.hasSceneArtwork || row.artworkStatus === "complete"));
+        if (existing) {
+          const scope = from === to ? `Chapter ${from}` : `Chapters ${from}–${to}`;
+          const warning = kind === "scenes"
+            ? `Create a new scene plan for ${scope}? This replaces existing scene plans in the selection.`
+            : `Generate artwork for ${scope}? The selection already has artwork, and this job may generate new image versions.`;
+          if (!confirm(warning)) return;
+        }
+      }
+      if (kind === "artwork") {
+        artworkStartingRef.current = true;
+        setArtworkStarting(true);
+      }
+      if (kind === "artwork" && !preflightAccepted && !requestExtra.dryRun) {
+        const preflight = await post<any>(`/stories/${slug}/artwork/visual-preflight`, requestRange);
         if (!preflight.ready) {
           setVisualPreflight(preflight);
-          setPendingArtworkExtra(requestExtra);
+          setPendingArtworkExtra(requestRange);
           setOneTimeUnprofiled([]);
           return;
         }
       }
-      if (kind === "scenes" && sceneCountInvalid) return;
-      const sceneTarget = kind === "scenes" && targetSceneCount ? { targetSceneCount: Number(targetSceneCount) } : {};
-      const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, { ...requestRange, ...requestExtra, ...sceneTarget });
+      const sceneTarget = kind === "scenes" ? {
+        force: true,
+        ...(targetSceneCount ? { targetSceneCount: Number(targetSceneCount) } : { automaticPacing: true }),
+      } : {};
+      const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, { ...requestRange, ...sceneTarget });
       onJob(job);
       watcher.current?.();
       watcher.current = watchJob(job.id, async (next) => {
@@ -3173,6 +3260,11 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
       }, (value) => setError(message(value)));
     } catch (value) {
       setError(message(value));
+    } finally {
+      if (kind === "artwork") {
+        artworkStartingRef.current = false;
+        setArtworkStarting(false);
+      }
     }
   };
 
@@ -3183,37 +3275,13 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     setPendingArtworkExtra(null);
   };
 
-  const previewChapterProduction = async () => {
-    if (!data?.selectedChapter) return;
-    setPlanningProduction(true);
-    setError("");
-    try { setChapterProductionPlan(await post<ProductionPlan>(`/stories/${slug}/production/plan`, { from: data.selectedChapter, to: data.selectedChapter, outputs: ["video"], artwork: true, refresh: false, dryRun: true })); }
-    catch (cause) { setError(message(cause)); }
-    finally { setPlanningProduction(false); }
-  };
-  const startChapterProduction = async () => {
-    if (!chapterProductionPlan || !data?.selectedChapter || chapterProductionPlan.from !== data.selectedChapter || draft.some((scene) => chapterSceneDirty(scene, saved))) return;
-    setPlanningProduction(true);
-    setError("");
-    try {
-      const job = await post<Job>(`/stories/${slug}/jobs/production`, { from: data.selectedChapter, to: data.selectedChapter, outputs: ["video"], artwork: true, refresh: false });
-      onJob(job);
-      setChapterProductionPlan(undefined);
-      watcher.current?.();
-      watcher.current = watchJob(job.id, async (next) => { onJob(next); if (next.status === "completed") await load(); else if (next.status === "failed") setError(next.error ?? "Chapter production failed"); }, (cause) => setError(message(cause)));
-    } catch (cause) { setError(message(cause)); }
-    finally { setPlanningProduction(false); }
-  };
-
   const reopenArtworkPreflight = async () => {
     if (!pendingArtworkExtra) return;
     try {
-      const fromNum = pendingArtworkExtra.scenes ? data?.selectedChapter : Number(range.from); const toNum = pendingArtworkExtra.scenes ? data?.selectedChapter : Number(range.to);
-      const preflight = await post<any>(`/stories/${slug}/artwork/visual-preflight`, { from: fromNum, to: toNum, ...pendingArtworkExtra });
+      const preflight = await post<any>(`/stories/${slug}/artwork/visual-preflight`, pendingArtworkExtra);
       // Keep the gate visible even when every profile is now ready: the user
       // must explicitly choose Continue before any paid generation starts.
-      setVisualPreflight(preflight);
-      setOneTimeUnprofiled([]);
+      setVisualPreflight(current => current ? preflight : current);
     } catch (value) { setError(message(value)); }
   };
 
@@ -3274,21 +3342,12 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     finally { setRegeneratingSceneId(undefined); }
   };
 
-  const review = async (scene: Scene, value: Scene["artwork"]["review"]) => {
-    if (!data?.selectedChapter) return;
-    try {
-      await post(`/stories/${slug}/chapters/${data.selectedChapter}/scenes/${scene.id}/review`, { review: value });
-      await load(data.selectedChapter);
-    } catch (cause) {
-      setError(message(cause));
-    }
-  };
-
-  const handleApproveVersion = async (scene: Scene, versionId: string) => {
+  const review = async (scene: Scene, value: Scene["artwork"]["review"], versionId?: string) => {
     if (!data?.selectedChapter) return;
     try {
       setError("");
-      await reviewArtworkVersion(slug, data.selectedChapter, scene.id, versionId, "approved");
+      if (versionId) await reviewArtworkVersion(slug, data.selectedChapter, scene.id, versionId, value);
+      else await post(`/stories/${slug}/chapters/${data.selectedChapter}/scenes/${scene.id}/review`, { review: value });
       await load(data.selectedChapter);
     } catch (cause) {
       setError(message(cause));
@@ -3313,18 +3372,15 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   };
 
   const edit = (id: string, patch: Partial<Scene>) => {
-    setChapterProductionPlan(undefined);
     setSavedSceneId(undefined);
     setDraft((current) => current.map((scene) => (scene.id === id ? { ...scene, ...patch } : scene)));
   };
 
   const editDirection = (id: string, patch: Partial<NonNullable<Scene["direction"]>>) => {
-    setChapterProductionPlan(undefined);
     setDraft((current) => current.map((scene) => (scene.id === id ? { ...scene, direction: { ...scene.direction, ...patch } } : scene)));
   };
 
   const editOverrides = (id: string, patch: Partial<NonNullable<Scene["overrides"]>>) => {
-    setChapterProductionPlan(undefined);
     setDraft((current) => current.map((scene) => (scene.id === id ? { ...scene, overrides: { ...scene.overrides, ...patch } } : scene)));
   };
 
@@ -3373,6 +3429,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     }
   };
 
+  const [theaterStart, setTheaterStart] = useState<string>();
   useActivityRefresh(slug, () => { if (!data?.selectedChapter) return; void load().catch(value => setError(message(value))); });
 
   if (error && !data) return <LoadFailure error={error} />;
@@ -3388,7 +3445,9 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   const selectedChapterRow = data.chapters.find((item) => item.chapter === data.selectedChapter);
   const structuralChanges = chapterSceneStructureDirty(draft, saved);
   const hasUnsavedSceneChanges = chapterScenesDirty(draft, saved);
-  const videoReadiness = chapterVideoReadinessChecks(selectedChapterRow, data.manifest?.scenes, data.manifestStale, data.videoSubtitleMode);
+  const referenceKey = JSON.stringify([slug, rangeMode, range.from, range.to, data.selectedChapter, data.manifest?.updatedAt]);
+  const currentReferences = rangeMode === "single" && referenceCheck?.key === referenceKey ? referenceCheck.report : null;
+  const videoReadiness = chapterVideoReadinessChecks(selectedChapterRow, data.manifest?.scenes, data.manifestStale, data.videoSubtitleMode, currentReferences);
   const filteredScenes = draft.filter((scene) => {
     if (sceneFilter === "all") return true;
     const state = getSceneProductionState(scene, chapterArtworkCurrent);
@@ -3407,8 +3466,60 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
     videoReady: draft.filter((s) => getSceneProductionState(s, chapterArtworkCurrent).label === "Video Ready").length,
   };
 
+  const artworkFor = (scene: Scene) => {
+    const versions = scene.artwork?.versions ?? [];
+    const selectedVerId = selectedVersionByScene[scene.id] || scene.artwork?.approvedVersionId || versions.at(-1)?.id;
+    const displayedVersion = versions.find(version => version.id === selectedVerId);
+    const versionUrl = displayedVersion && (scene.versionUrls?.[String(displayedVersion.versionNumber)] || displayedVersion.imageUrl);
+    const url = versionUrl || scene.imageUrl;
+    const frame: SceneTheaterFrame | undefined = url ? {
+      id: scene.id, url, summary: scene.summary,
+      time: `${formatTime(scene.startSeconds)} – ${formatTime(scene.endSeconds)}`, version: versionUrl ? displayedVersion?.versionNumber : undefined,
+    } : undefined;
+    return { versions, selectedVerId, displayedVersion, frame };
+  };
+  const approvalTargets = draft.flatMap<{ chapter: number; id: string; versionId?: string }>(scene => {
+    if (scene.disabled || !selectedSceneIds.includes(scene.id) || !data.selectedChapter) return [];
+    const { displayedVersion, versions, frame } = artworkFor(scene);
+    if (displayedVersion && displayedVersion.id !== scene.artwork?.approvedVersionId) {
+      return [{ chapter: data.selectedChapter, id: scene.id, versionId: displayedVersion.id }];
+    }
+    return !versions.length && frame && scene.artwork.review !== "approved"
+      ? [{ chapter: data.selectedChapter, id: scene.id, versionId: undefined }]
+      : [];
+  });
+  const approveSelection = async () => {
+    const chapter = data.selectedChapter;
+    if (!chapter || approvingSelection || !approvalTargets.length || hasUnsavedSceneChanges || saving || savingSceneId) return;
+    setApprovingSelection(true);
+    setSelectionApproval(undefined);
+    setError("");
+    try {
+      const { approved, failures } = await post<{ approved: Array<{ id: string }>; failures: string[] }>(
+        `/stories/${slug}/video/artwork-review/approve`, { scenes: approvalTargets },
+      );
+      if (selectedChapterRef.current !== chapter) return;
+      const approvedIds = new Set(approved.map(scene => scene.id));
+      setSelectedSceneIds(current => current.filter(id => !approvedIds.has(id)));
+      setSelectionApproval({ chapter, message: `Approved ${approved.length} of ${approvalTargets.length} selected artwork versions.` });
+      if (failures.length) setError(failures.join("\n"));
+      await load(chapter);
+    } catch (cause) {
+      if (selectedChapterRef.current === chapter) setError(message(cause));
+    } finally {
+      setApprovingSelection(false);
+    }
+  };
+  const theaterFrames = draft.flatMap(scene => {
+    const { frame } = artworkFor(scene);
+    return frame ? [frame] : [];
+  });
+
   return (
     <section className="page scenes-page">
+      <ScenesBackToTop />
+      {theaterStart && theaterFrames.length > 0 && <SceneTheater key={data.selectedChapter} frames={theaterFrames}
+        chapter={data.selectedChapter} initialId={theaterStart} onClose={() => setTheaterStart(undefined)} />}
       <div className="section-heading">
         <div>
           <span className="eyebrow">Visual development</span>
@@ -3471,18 +3582,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
         </Field>
 
         {rangeMode === "single" ? (
-          <Field label="Chapter">
-            <select
-              value={data.selectedChapter ?? ""}
-              onChange={(event) => chooseChapter(Number(event.target.value))}
-            >
-              {data.chapters.map((chapter) => (
-                <option key={chapter.chapter} value={chapter.chapter}>
-                  {String(chapter.chapter).padStart(4, "0")} · {chapter.title ?? "Untitled"}
-                </option>
-              ))}
-            </select>
-          </Field>
+          <SceneChapterPicker chapters={data.chapters} selected={data.selectedChapter} onSelect={chooseChapter} />
         ) : (
           <>
             <Field label="Range from">
@@ -3505,10 +3605,10 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
         <Field label="Target scenes per chapter">
           <input type="number" min="1" max="100" step="1" value={targetSceneCount} placeholder="Automatic"
             aria-describedby="chapter-scene-count-hint" aria-invalid={sceneCountInvalid}
-            onChange={(event) => setTargetSceneCount(event.target.value)} />
+            onChange={(event) => setSceneCountOverride({ scope: sceneCountScope, value: event.target.value })} />
         </Field>
         <small id="chapter-scene-count-hint" className="scene-scope-hint" role={sceneCountInvalid ? "alert" : undefined}>
-          {sceneCountInvalid ? "Enter a whole number from 1 to 100." : "Leave blank to keep the saved scene count. Chapters without a scene plan use automatic pacing. Enter a count to override it."}
+          {sceneCountInvalid ? "Enter a whole number from 1 to 100." : "Leave blank to use the story’s automatic pacing. Enter a count to override it."}
         </small>
         </div>
 
@@ -3533,7 +3633,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           <button
             type="button"
             className="button"
-            disabled={Boolean(rangeError)}
+            disabled={Boolean(rangeError) || artworkStarting}
             onClick={() => run("artwork", { dryRun: true })}
           >
             Estimate images
@@ -3541,10 +3641,10 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           <button
             type="button"
             className="button primary"
-            disabled={Boolean(rangeError)}
+            disabled={Boolean(rangeError) || artworkStarting}
             onClick={() => run("artwork")}
           >
-            Generate artwork
+            {artworkStarting ? "Preparing artwork…" : "Generate artwork"}
           </button>
           <button
             type="button"
@@ -3555,8 +3655,11 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           >
             {reupscaling ? "Re-upscaling…" : "Re-upscale"}
           </button>
-          <button type="button" className="button" disabled={!data.selectedChapter || planningProduction || hasUnsavedSceneChanges} onClick={() => void previewChapterProduction()}>{planningProduction ? "Planning…" : "Produce this chapter…"}</button>
+          {data.selectedChapter && !hasUnsavedSceneChanges
+            ? <a className="button" href={`/stories/${slug}/chapters/${data.selectedChapter}?tab=video`}>Open chapter video</a>
+            : <button type="button" className="button" disabled title="Select a chapter and save scene edits before opening video.">Open chapter video</button>}
         </div>
+          {error && <div role="alert"><ErrorBox text={error} /></div>}
 
         {rangeError && (
           <div style={{ gridColumn: "1/-1", color: "var(--fail)", fontSize: "11px" }}>
@@ -3565,13 +3668,18 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
         )}
 
         {estimate !== undefined && <ArtworkEstimateSummary estimate={estimate} />}
-        {chapterProductionPlan && <div className="summary-scene-proposal" role="region" aria-label="Chapter production plan"><strong>Chapter {data.selectedChapter} production plan</strong><p>{chapterProductionPlan.stages.map((stage) => `${pretty(stage)}: ${chapterProductionPlan.counts[stage]?.required ?? 0} needed / ${chapterProductionPlan.counts[stage]?.reusable ?? 0} reusable`).join(" · ")}</p><p>Potential paid work: {chapterProductionPlan.estimates.llmOperations} LLM · {chapterProductionPlan.estimates.ttsOperations} TTS · {chapterProductionPlan.estimates.imageOperations} images. Existing current stages are reused.</p><div className="scene-edit-actions"><button type="button" className="button primary" disabled={planningProduction} onClick={() => void startChapterProduction()}>Continue production</button><button type="button" className="button" onClick={() => setChapterProductionPlan(undefined)}>Cancel</button></div></div>}
         {data.resolvedBehavior && <ResolvedBehaviorHint behavior={data.resolvedBehavior} />}
       </div>
 
-      <VideoReadinessPanel checks={videoReadiness} />
+      {(rangeMode === "range" || data.manifest) && data.selectedChapter && <SceneReferencePreparation
+        key={referenceKey}
+        onReport={report => setReferenceCheck(report ? { key: referenceKey, report } : undefined)}
+        slug={slug} from={rangeMode === "range" ? Number(range.from) : data.selectedChapter}
+        to={rangeMode === "range" ? Number(range.to) : data.selectedChapter}
+        disabled={Boolean(rangeError) || hasUnsavedSceneChanges || saving || Boolean(savingSceneId)}
+      />}
 
-      {error && <ErrorBox text={error} />}
+      <VideoReadinessPanel checks={videoReadiness} />
 
       {data.manifest ? (
         <>
@@ -3583,7 +3691,11 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
           )}
 
           <ImageWorkbench slug={slug} chapter={data.manifest.chapter} disabled={hasUnsavedSceneChanges} onRefresh={() => { void load(data.manifest!.chapter); }} />
-          <SceneFilmstrip scenes={draft} imageFor={(scene) => scene.imageUrl} statusFor={(scene) => getSceneProductionState(scene, chapterArtworkCurrent).label} onSelect={(scene) => document.getElementById(scene.id)?.scrollIntoView({ behavior: "smooth" })} />
+          {theaterFrames.length > 0 && <div className="scene-theater-entry">
+            <div><h3>Chapter screening</h3><p>{theaterFrames.length} of {draft.length} scenes have artwork</p></div>
+            <button type="button" className="button" onClick={() => setTheaterStart(theaterFrames[0]?.id)}>Open theater view</button>
+          </div>}
+          <SceneFilmstrip scenes={draft} imageFor={(scene) => artworkFor(scene).frame?.url} statusFor={(scene) => getSceneProductionState(scene, chapterArtworkCurrent).label} onSelect={(scene) => document.getElementById(scene.id)?.scrollIntoView({ behavior: "smooth" })} />
 
           <div className="scene-reel-head">
             <div>
@@ -3604,6 +3716,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <button
               type="button"
               className={`filter-btn ${sceneFilter === "all" ? "active" : ""}`}
+              aria-pressed={sceneFilter === "all"}
               onClick={() => setSceneFilter("all")}
             >
               All Scenes <span className="filter-count">({filterCounts.all})</span>
@@ -3611,6 +3724,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <button
               type="button"
               className={`filter-btn ${sceneFilter === "needs-review" ? "active" : ""}`}
+              aria-pressed={sceneFilter === "needs-review"}
               onClick={() => setSceneFilter("needs-review")}
             >
               Needs Review <span className="filter-count">({filterCounts.needsReview})</span>
@@ -3618,6 +3732,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <button
               type="button"
               className={`filter-btn ${sceneFilter === "approved" ? "active" : ""}`}
+              aria-pressed={sceneFilter === "approved"}
               onClick={() => setSceneFilter("approved")}
             >
               Approved <span className="filter-count">({filterCounts.approved})</span>
@@ -3625,6 +3740,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <button
               type="button"
               className={`filter-btn ${sceneFilter === "video-ready" ? "active" : ""}`}
+              aria-pressed={sceneFilter === "video-ready"}
               onClick={() => setSceneFilter("video-ready")}
             >
               Video Ready <span className="filter-count">({filterCounts.videoReady})</span>
@@ -3634,23 +3750,30 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
             <span>{selectedSceneIds.length} selected</span>
             <button type="button" className="button small" onClick={() => setSelectedSceneIds(filteredScenes.map((scene) => scene.id))}>Select visible</button>
             <button type="button" className="button small" disabled={!selectedSceneIds.length} onClick={() => setSelectedSceneIds([])}>Clear selection</button>
-            <button type="button" className="button small" disabled={!selectedSceneIds.length || hasUnsavedSceneChanges || Boolean(rangeError)} onClick={() => { if (confirm(`Regenerate artwork for ${selectedSceneIds.length} selected scene${selectedSceneIds.length === 1 ? "" : "s"}? Existing versions remain available, and this may call the image provider.`)) void run("artwork", { scenes: selectedSceneIds, force: true }); }}>Regenerate selected artwork</button>
+            <button type="button" className="button small primary" disabled={!approvalTargets.length || approvingSelection || hasUnsavedSceneChanges || saving || Boolean(savingSceneId)}
+              title="Approve the displayed artwork version for each eligible selected scene" onClick={() => void approveSelection()}>
+              {approvingSelection ? "Approving…" : `Approve selected (${approvalTargets.length})`}
+            </button>
+            {selectionApproval && selectionApproval.chapter === data.selectedChapter && <span role="status">{selectionApproval.message}</span>}
+            <button type="button" className="button small" disabled={approvingSelection || !selectedSceneIds.length || hasUnsavedSceneChanges || Boolean(rangeError)} onClick={() => { if (confirm(`Regenerate artwork for ${selectedSceneIds.length} selected scene${selectedSceneIds.length === 1 ? "" : "s"}? Existing versions remain available, and this may call the image provider.`)) void run("artwork", { scenes: selectedSceneIds, force: true }); }}>Regenerate selected artwork</button>
           </div>
 
           <div className="scene-cards">
             {filteredScenes.map((scene) => {
               const draftIndex = draft.findIndex((item) => item.id === scene.id);
               const state = getSceneProductionState(scene, chapterArtworkCurrent);
-              const versions = scene.artwork?.versions ?? [];
-              const selectedVerId = selectedVersionByScene[scene.id] || scene.artwork?.approvedVersionId || (versions.length ? versions.at(-1)!.id : undefined);
-              const displayedVersion = versions.find((v) => v.id === selectedVerId);
-              const displayImageUrl = displayedVersion ? (scene.versionUrls?.[String(displayedVersion.versionNumber)] || displayedVersion.imageUrl || scene.imageUrl) : scene.imageUrl;
+              const { versions, selectedVerId, displayedVersion, frame } = artworkFor(scene);
 
               return (
                 <article id={scene.id} key={scene.id} className={`scene-card ${scene.importance ?? "standard"}`}>
                   <div className="scene-frame">
-                    {displayImageUrl ? (
-                      <img src={displayImageUrl} alt={scene.summary} />
+                    {frame ? (<>
+                      <img src={frame.url} alt={scene.summary} loading="lazy" />
+                      <nav className="scene-frame-tools" aria-label={`Image actions for ${scene.id}`}>
+                        <button type="button" className="button" onClick={() => setTheaterStart(scene.id)}>View frame</button>
+                        <SceneImageDownload frame={frame} chapter={data.selectedChapter} />
+                      </nav>
+                    </>
                     ) : (
                       <div>
                         <span>{String(draftIndex + 1).padStart(2, "0")}</span>
@@ -3669,16 +3792,24 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                       </div>
                       <Stage value={scene.artwork?.status ?? "pending"} />
                     </header>
-                    <div className="scene-edit-actions">
+                    <div className="scene-edit-actions scene-card-actions">
                       <span role="status">{savingSceneId === scene.id ? "Saving…" : chapterSceneDirty(scene, saved) ? "Unsaved changes" : savedSceneId === scene.id ? "Saved" : ""}</span>
-                      <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || structuralChanges || !chapterSceneDirty(scene, saved)} onClick={() => void saveScene(scene)}>Save this scene</button>
-                      <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || !chapterSceneDirty(scene, saved)} onClick={() => revertScene(scene.id)}>Revert</button>
-                      <select aria-label={`Regeneration mode for ${scene.id}`} disabled={saving || Boolean(regeneratingSceneId)} value={proposalMode[scene.id] ?? "image_prompt"} onChange={(event) => setProposalMode((current) => ({ ...current, [scene.id]: event.target.value as SceneRegenerationProposal["mode"] }))}><option value="image_prompt">Image prompt only</option><option value="review_image_prompt">Review image prompt</option><option value="full_visual_direction">Full visual direction</option></select>
-                      <button type="button" className="button small" disabled={saving || Boolean(regeneratingSceneId) || structuralChanges || chapterSceneDirty(scene, saved)} onClick={() => void previewSceneRegeneration(scene)}>{regeneratingSceneId === scene.id ? "Working…" : proposalMode[scene.id] === "review_image_prompt" ? "Review image prompt" : "Regenerate scene preview"}</button>
-                      <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === 0} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => moveChapterSceneDraft(current, scene.id, -1)); }}>Move up</button>
-                      <button type="button" className="button small" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === draft.length - 1} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => moveChapterSceneDraft(current, scene.id, 1)); }}>Move down</button>
-                      <button type="button" className="button small" title={scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim()) ? "Add a visual beat and image prompt before enabling this scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || (scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim())) || (!scene.disabled && enabledProductionScenes(draft).length <= 1)} onClick={() => { setChapterProductionPlan(undefined); setDraft((current) => toggleChapterSceneEnabledDraft(current, scene.id)); }}>{scene.disabled ? "Enable" : "Disable"}</button>
-                      <button type="button" className="button small" title={!canDeleteChapterSceneDraft(draft, scene.id) ? "A chapter must keep at least one scene and at least one enabled scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || !canDeleteChapterSceneDraft(draft, scene.id)} onClick={() => { const confirmed = confirm("Delete this visual beat from the chapter scene plan? Existing immutable artwork files are not automatically destroyed."); if (!confirmed || !data.manifest) return; try { const next = deleteChapterSceneDraft(draft, scene.id, confirmed, data.manifest.durationSeconds, data.settings); setChapterProductionPlan(undefined); setDraft(next); setSelectedSceneIds((current) => current.filter((id) => id !== scene.id)); setError(""); } catch (cause) { setError(message(cause)); } }}>Delete scene</button>
+                      <div className="scene-action-group" role="group" aria-label="Scene edits">
+                        <button type="button" className="button small scene-action-save" disabled={saving || Boolean(savingSceneId) || structuralChanges || !chapterSceneDirty(scene, saved)} onClick={() => void saveScene(scene)}>Save this scene</button>
+                        <button type="button" className="button small scene-action-utility" disabled={saving || Boolean(savingSceneId) || !chapterSceneDirty(scene, saved)} onClick={() => revertScene(scene.id)}>Revert</button>
+                      </div>
+                      <div className="scene-action-group scene-preview-actions" role="group" aria-label="Regeneration preview">
+                        <select aria-label={`Regeneration mode for ${scene.id}`} disabled={saving || Boolean(regeneratingSceneId)} value={proposalMode[scene.id] ?? "image_prompt"} onChange={(event) => setProposalMode((current) => ({ ...current, [scene.id]: event.target.value as SceneRegenerationProposal["mode"] }))}><option value="image_prompt">Image prompt only</option><option value="review_image_prompt">Review image prompt</option><option value="full_visual_direction">Full visual direction</option></select>
+                        <button type="button" className="button small scene-action-generate" disabled={saving || Boolean(regeneratingSceneId) || structuralChanges || chapterSceneDirty(scene, saved)} onClick={() => void previewSceneRegeneration(scene)}>{regeneratingSceneId === scene.id ? "Working…" : proposalMode[scene.id] === "review_image_prompt" ? "Review image prompt" : "Regenerate scene preview"}</button>
+                      </div>
+                      <div className="scene-action-group scene-reorder-actions" role="group" aria-label="Scene order">
+                        <button type="button" className="button small scene-action-utility" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === 0} onClick={() => { setDraft((current) => moveChapterSceneDraft(current, scene.id, -1)); }}><span aria-hidden="true">↑</span> Move up</button>
+                        <button type="button" className="button small scene-action-utility" disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || draftIndex === draft.length - 1} onClick={() => { setDraft((current) => moveChapterSceneDraft(current, scene.id, 1)); }}><span aria-hidden="true">↓</span> Move down</button>
+                      </div>
+                      <div className="scene-action-group" role="group" aria-label="Scene availability">
+                        <button type="button" className="button small scene-action-utility" title={scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim()) ? "Add a visual beat and image prompt before enabling this scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || (scene.disabled && (!scene.summary.trim() || !scene.visualPrompt.trim())) || (!scene.disabled && enabledProductionScenes(draft).length <= 1)} onClick={() => { setDraft((current) => toggleChapterSceneEnabledDraft(current, scene.id)); }}>{scene.disabled ? "Enable" : "Disable"}</button>
+                        <button type="button" className="button small scene-action-danger" title={!canDeleteChapterSceneDraft(draft, scene.id) ? "A chapter must keep at least one scene and at least one enabled scene." : undefined} disabled={saving || Boolean(savingSceneId) || Boolean(regeneratingSceneId) || !canDeleteChapterSceneDraft(draft, scene.id)} onClick={() => { const confirmed = confirm("Delete this visual beat from the chapter scene plan? Existing immutable artwork files are not automatically destroyed."); if (!confirmed || !data.manifest) return; try { const next = deleteChapterSceneDraft(draft, scene.id, confirmed, data.manifest.durationSeconds, data.settings); setDraft(next); setSelectedSceneIds((current) => current.filter((id) => id !== scene.id)); setError(""); } catch (cause) { setError(message(cause)); } }}>Delete scene</button>
+                      </div>
                     </div>
                     {sceneErrors[scene.id] && <div className="error-box" role="alert">{sceneErrors[scene.id]}</div>}
                     {sceneProposal?.sceneId === scene.id && <SceneProposal proposal={sceneProposal} busy={Boolean(regeneratingSceneId)}
@@ -3713,7 +3844,8 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                               <button
                                 type="button"
                                 className="button small text-btn"
-                                onClick={() => handleApproveVersion(scene, displayedVersion.id)}
+                                disabled={approvingSelection}
+                                onClick={() => review(scene, "approved", displayedVersion.id)}
                               >
                                 Approve v{displayedVersion.versionNumber}
                               </button>
@@ -3728,12 +3860,15 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                       repairDisabled={hasUnsavedSceneChanges || scene.disabled}
                       onArtworkChanged={() => { void load(data.selectedChapter).catch(error => setError(message(error))); }}
                       onSelectVersion={versionId => setSelectedVersionByScene(current => ({ ...current, [scene.id]: versionId }))} />}
-                    {displayedVersion && <VisualGroundingPanel label={`Grounding recorded for v${displayedVersion.versionNumber}`} recorded={Boolean(displayedVersion.provenance || displayedVersion.resolvedVisualProfileReferences?.length || displayedVersion.artDirectionFingerprint)}>
-                      <span>Art Direction · {displayedVersion.artDirectionFingerprint ? "recorded for this version" : "not recorded"}</span>
-                      {(displayedVersion.resolvedVisualProfileReferences ?? []).length ? displayedVersion.resolvedVisualProfileReferences!.map((reference) => <span key={`${reference.entityId}:${reference.referenceId ?? ""}`}>{reference.name ?? reference.entityId} — {reference.referenceId ? "approved reference" : "Visual Profile context"}</span>) : <span>Visual Profile references not recorded</span>}
-                      {displayedVersion.provenance?.continuityReference?.used ? <span>Continuity · {displayedVersion.provenance.continuityReference.sourceSceneId ?? "previous scene"}{displayedVersion.provenance.continuityReference.versionNumber ? ` approved v${displayedVersion.provenance.continuityReference.versionNumber}` : ""} reference</span> : <span>Continuity · {displayedVersion.provenance?.continuityReference?.reason ?? "no previous artwork reference recorded"}</span>}
-                      <span>Reference mode · {displayedVersion.provenance?.referencesUsed ?? "not recorded"}</span>
-                    </VisualGroundingPanel>}
+                    {displayedVersion && <details className="scene-image-references" key={displayedVersion.id}>
+                      <summary>References used for this image <small className="scene-reference-version">v{displayedVersion.versionNumber}</small></summary>
+                      <VisualGroundingPanel label={`Artwork version ${displayedVersion.versionNumber}`} recorded={Boolean(displayedVersion.provenance || displayedVersion.resolvedVisualProfileReferences?.length || displayedVersion.artDirectionFingerprint)}>
+                        <span>Art Direction · {displayedVersion.artDirectionFingerprint ? "recorded for this version" : "not recorded"}</span>
+                        {(displayedVersion.resolvedVisualProfileReferences ?? []).length ? displayedVersion.resolvedVisualProfileReferences!.map((reference) => <span key={`${reference.entityId}:${reference.referenceId ?? ""}`}>{reference.name ?? reference.entityId} — {reference.referenceId ? "approved reference" : "Visual Profile context"}</span>) : <span>Visual Profile references not recorded</span>}
+                        {displayedVersion.provenance?.continuityReference?.used ? <span>Continuity · {displayedVersion.provenance.continuityReference.sourceSceneId ?? "previous scene"}{displayedVersion.provenance.continuityReference.versionNumber ? ` approved v${displayedVersion.provenance.continuityReference.versionNumber}` : ""} reference</span> : <span>Continuity · {displayedVersion.provenance?.continuityReference?.reason ?? "no previous artwork reference recorded"}</span>}
+                        <span>Reference mode · {displayedVersion.provenance?.referencesUsed ?? "not recorded"}</span>
+                      </VisualGroundingPanel>
+                    </details>}
 
                     <Field label="Summary">
                       <textarea
@@ -3844,20 +3979,32 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                       </div>
                     </div>
 
-                    <AdvancedVisualDirection source="chapter" direction={scene.direction} overrides={scene.overrides} artDirection={data.artDirection}
-                      onDirection={(patch) => editDirection(scene.id, patch)} onOverrides={(patch) => editOverrides(scene.id, patch)} />
-                    <SceneVisualPreview slug={slug} scene={scene} chapter={data.selectedChapter} onLookChange={(entityId, lookId) => editOverrides(scene.id, { appearanceEraOverrides: Object.fromEntries(Object.entries({ ...scene.overrides?.appearanceEraOverrides, [entityId]: lookId }).filter(([, id]) => id)) })} />
-                    <SceneCreatureGroups slug={slug} groups={scene.creatureGroups} onChange={(creatureGroups) => edit(scene.id, { creatureGroups })} />
-                    <VideoTreatmentEditor slug={slug} chapter={data.selectedChapter} motionDisabled={hasUnsavedSceneChanges} onMotionChanged={() => void load(data.selectedChapter)} scene={scene} hasNext={!scene.disabled && draft.slice(draftIndex + 1).some((item) => !item.disabled)} onChange={(videoTreatment) => edit(scene.id, { videoTreatment })} />
+                    <div className="scene-inline-save">
+                      <button type="button" className="button small scene-action-save" aria-label={`Save edits for ${scene.id}`}
+                        disabled={saving || Boolean(savingSceneId) || structuralChanges || !chapterSceneDirty(scene, saved)}
+                        onClick={() => void saveScene(scene)}>
+                        {savingSceneId === scene.id ? "Saving…" : "Save this scene"}
+                      </button>
+                      <small role="status">{structuralChanges ? "Use Save all scene edits for changes to scene order or availability."
+                        : chapterSceneDirty(scene, saved) ? "Unsaved scene edits" : savedSceneId === scene.id ? "Scene saved" : ""}</small>
+                    </div>
 
-                    <ScenePropVisibility changes={scene.visualChanges} disabled={saving || Boolean(savingSceneId)} onChange={(visualChanges) => edit(scene.id, { visualChanges })} />
-                    <SceneContinuityPanel
-                      key={`${scene.id}:${scene.continuity?.manualOverride?.revision ?? 0}`}
-                      scene={scene}
-                      busy={continuityBusy}
-                      onSave={(input) => void saveSceneContinuity(scene, input)}
-                      onReset={() => void resetSceneContinuityOverride(scene)}
-                    />
+                    <div className="scene-disclosures">
+                      <AdvancedVisualDirection source="chapter" direction={scene.direction} overrides={scene.overrides} artDirection={data.artDirection}
+                        onDirection={(patch) => editDirection(scene.id, patch)} onOverrides={(patch) => editOverrides(scene.id, patch)} />
+                      <SceneVisualPreview slug={slug} scene={scene} chapter={data.selectedChapter} onLookChange={(entityId, lookId) => editOverrides(scene.id, { appearanceEraOverrides: Object.fromEntries(Object.entries({ ...scene.overrides?.appearanceEraOverrides, [entityId]: lookId }).filter(([, id]) => id)) })} />
+                      <SceneCreatureGroups slug={slug} groups={scene.creatureGroups} onChange={(creatureGroups) => edit(scene.id, { creatureGroups })} />
+                      <VideoTreatmentEditor slug={slug} chapter={data.selectedChapter} motionDisabled={hasUnsavedSceneChanges} onMotionChanged={() => void load(data.selectedChapter)} scene={scene} hasNext={!scene.disabled && draft.slice(draftIndex + 1).some((item) => !item.disabled)} onChange={(videoTreatment) => edit(scene.id, { videoTreatment })} />
+
+                      <ScenePropVisibility changes={scene.visualChanges} disabled={saving || Boolean(savingSceneId)} onChange={(visualChanges) => edit(scene.id, { visualChanges })} />
+                      <SceneContinuityPanel
+                        key={`${scene.id}:${scene.continuity?.manualOverride?.revision ?? 0}`}
+                        scene={scene}
+                        busy={continuityBusy}
+                        onSave={(input) => void saveSceneContinuity(scene, input)}
+                        onReset={() => void resetSceneContinuityOverride(scene)}
+                      />
+                    </div>
 
                     <Field label="Artwork prompt">
                       <textarea
@@ -3868,17 +4015,17 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
                     </Field>
 
                     <div className="scene-review">
-                      <button onClick={() => review(scene, "approved")} disabled={!displayImageUrl || structuralChanges}>
-                        Approve
+                      <button className="button scene-action-approve" onClick={() => review(scene, "approved", displayedVersion?.id)} disabled={!frame || structuralChanges}>
+                        <span aria-hidden="true">✓</span> Approve{displayedVersion ? ` v${displayedVersion.versionNumber}` : ""}
                       </button>
-                      <button onClick={() => review(scene, "rejected")} disabled={!displayImageUrl || structuralChanges}>
-                        Reject
+                      <button className="button scene-action-danger" onClick={() => review(scene, "rejected", displayedVersion?.id)} disabled={!frame || structuralChanges}>
+                        <span aria-hidden="true">×</span> Reject{displayedVersion ? ` v${displayedVersion.versionNumber}` : ""}
                       </button>
-                      <button onClick={() => review(scene, "needs-regeneration")} disabled={!displayImageUrl || structuralChanges}>
-                        Needs regeneration
+                      <button className="button scene-action-flag" onClick={() => review(scene, "needs-regeneration", displayedVersion?.id)} disabled={!frame || structuralChanges}>
+                        <span aria-hidden="true">↻</span> Needs regeneration{displayedVersion ? ` v${displayedVersion.versionNumber}` : ""}
                       </button>
                       <button
-                        className="regenerate"
+                        className="button regenerate scene-action-generate"
                         onClick={() => run("artwork", { scenes: [scene.id], force: true })}
                         disabled={structuralChanges}
                         title="Regenerate this scene as a new Version (preserves earlier versions)"
@@ -3893,7 +4040,7 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
               );
             })}
           </div>
-          <div className="scene-edit-actions"><button type="button" className="button" disabled={saving || Boolean(savingSceneId) || draft.length >= 100 || !data.manifest} onClick={() => { try { setDraft((current) => [...current, emptySceneAtEnd(current, data.manifest!.durationSeconds, data.manifest!.nextSceneNumber)]); setChapterProductionPlan(undefined); setError(""); } catch (cause) { setError(message(cause)); } }}>Add empty scene</button><small>New scenes remain disabled until their visual beat and image prompt are filled in.</small></div>
+          <div className="scene-edit-actions"><button type="button" className="button" disabled={saving || Boolean(savingSceneId) || draft.length >= 100 || !data.manifest} onClick={() => { try { setDraft((current) => [...current, emptySceneAtEnd(current, data.manifest!.durationSeconds, data.manifest!.nextSceneNumber)]); setError(""); } catch (cause) { setError(message(cause)); } }}>Add empty scene</button><small>New scenes remain disabled until their visual beat and image prompt are filled in.</small></div>
         </>
       ) : (
         <Empty
@@ -3921,7 +4068,12 @@ export function ScenesPage({ slug, onJob, navigate, initialData }: { slug: strin
   );
 }
 
-export function VideoPage({ slug, onJob }: { slug: string; onJob: (job: Job) => void }) {
+export function VideoPage({ slug, onJob, jobs = [] }: { slug: string; onJob: (job: Job) => void; jobs?: Job[] }) {
+  const submittingVideo = useRef(false);
+  const [startingVideo, setStartingVideo] = useState(false);
+  const [outputMode, setOutputMode] = useState<"chapters" | "combined">("chapters");
+  const combined = outputMode === "combined";
+  const { checkArtwork, checkingArtwork, artworkDialog } = useVideoArtworkReview(slug);
   const [summaryClips, setSummaryClips] = useState<Array<{ id: string; title: string; durationSeconds: number }>>([]);
   const [summaryClipsError, setSummaryClipsError] = useState("");
   const [videoSummaries, setVideoSummaries] = useState<{ beginning: string[]; ending: string[] }>({ beginning: [], ending: [] });
@@ -3940,6 +4092,7 @@ export function VideoPage({ slug, onJob }: { slug: string; onJob: (job: Job) => 
   const [timelineSaved, setTimelineSaved] = useState<Scene[]>([]);
   const [timelineDraft, setTimelineDraft] = useState<Scene[]>([]);
   const [timelineBusy, setTimelineBusy] = useState(false);
+  const [timelineLoading, setTimelineLoading] = useState(false);
   const [timelineError, setTimelineError] = useState("");
   const [timelineNeedsRender, setTimelineNeedsRender] = useState(false);
   const [timelinePlaybackTimings, setTimelinePlaybackTimings] = useState<Record<string, { startSeconds: number; endSeconds: number }>>({});
@@ -3982,14 +4135,81 @@ export function VideoPage({ slug, onJob }: { slug: string; onJob: (job: Job) => 
   useEffect(() => { const request = ++pageRequest.current; api<{ items: VideoDashboard["chapters"]; page: number; pages: number; total: number }>(`/stories/${slug}/video/chapters?page=${page}&pageSize=${pageSize}`).then((next) => { if (request === pageRequest.current) { setChapterPage(next); setPageError(""); } }).catch((value) => { if (request === pageRequest.current) setPageError(message(value)); }); return () => { pageRequest.current++; }; }, [slug, page, pageSize, refreshVersion]);
   useEffect(() => () => watcher.current?.(), [slug]);
   useEffect(() => { let cancelled = false; setSummaryClips([]); api<Array<{ id: string; title: string; durationSeconds: number }>>(`/stories/${slug}/video/summaries`).then((clips) => { if (!cancelled) { setSummaryClips(clips); setSummaryClipsError(""); } }).catch((error) => { if (!cancelled) setSummaryClipsError(message(error)); }); return () => { cancelled = true; }; }, [slug, refreshVersion]);
-  const run = async (kind: "subtitles" | "video" | "video-export") => { try { setError(""); const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, { from: Number(range.from), to: Number(range.to), ...(kind === "video" ? { subtitleMode: range.subtitleMode } : {}), ...(kind === "video-export" ? { summaries: videoSummaries, music, musicOverrides, subtitleMode: range.subtitleMode } : {}) }); onJob(job); watcher.current?.(); watcher.current = watchJob(job.id, (next) => { onJob(next); if (next.status === "completed") { setRefreshVersion((value) => value + 1); if (kind !== "subtitles") setTimelineNeedsRender(false); } else if (next.status === "failed") setError(next.error ?? "Video job failed"); }, (value) => setError(message(value))); } catch (value) { setError(message(value)); } };
-  const exportChapter = async (chapter: number) => { try { setError(""); if (music.mode === "none") { setChapterExport({ chapter, url: `/api/stories/${slug}/chapters/${chapter}/video?download=1` }); return; } const job = await post<Job>(`/stories/${slug}/jobs/chapter-music-export`, { chapter, kind: "video", music, musicOverrides }); onJob(job); watcher.current?.(); watcher.current = watchJob(job.id, (next) => { onJob(next); if (next.status === "completed") { const result = next.result as { edition?: string } | undefined; if (result?.edition) setChapterExport({ chapter, url: `/api/stories/${slug}/chapters/${chapter}/video-exports/${result.edition}.mp4` }); } else if (next.status === "failed") setError(next.error ?? "Video export failed"); }, (value) => setError(message(value))); } catch (value) { setError(message(value)); } };
-  if (!data && !chapterPage) return error ? <LoadFailure error={error} /> : <Loading />;
+  const videoSelection = { from: Number(range.from), to: Number(range.to) };
+  const videoIsBusy = (kind: "video" | "videoExport") => jobs.some(job =>
+    job.story === slug && !isTerminalJob(job) &&
+    scopesConflict(job.scope ?? jobOperationScope(job.type, job.payload), jobOperationScope(kind, videoSelection)));
+  const validRange = /^[0-9]+$/.test(range.from.trim()) && /^[0-9]+$/.test(range.to.trim())
+    && Number.isSafeInteger(videoSelection.from) && Number.isSafeInteger(videoSelection.to)
+    && videoSelection.from > 0 && videoSelection.from <= videoSelection.to
+    && videoSelection.from >= (data?.minChapter ?? 1) && videoSelection.to <= (data?.maxChapter ?? Infinity);
+  const outputBusy = videoIsBusy(combined ? "videoExport" : "video");
+  const run = async (kind: "subtitles" | "video" | "video-export") => {
+    if (!validRange) return;
+    const isVideo = kind !== "subtitles";
+    if (isVideo && (submittingVideo.current || videoIsBusy(kind === "video" ? "video" : "videoExport"))) return;
+    if (isVideo) {
+      submittingVideo.current = true;
+      setStartingVideo(true);
+    }
+    try {
+      setError("");
+      const selection = videoSelection;
+      if (kind !== "subtitles") {
+        const review = await checkArtwork(selection);
+        if (review.approved) {
+          setRefreshVersion(value => value + 1);
+        }
+        if (!review.proceed) return;
+      }
+      const job = await post<Job>(`/stories/${slug}/jobs/${kind}`, {
+        ...selection,
+        ...(kind !== "subtitles" ? { subtitleMode: range.subtitleMode } : {}),
+        ...(kind === "video-export" ? { summaries: videoSummaries, music, musicOverrides } : {}),
+      });
+      onJob(job);
+      watcher.current?.();
+      watcher.current = watchJob(job.id, next => {
+        onJob(next);
+        if (next.status === "completed") {
+          setRefreshVersion(value => value + 1);
+          if (kind !== "subtitles") setTimelineNeedsRender(false);
+        } else if (next.status === "failed") setError(next.error ?? "Video job failed");
+      }, value => setError(message(value)));
+    } catch (value) { setError(message(value)); }
+    finally {
+      if (isVideo) {
+        submittingVideo.current = false;
+        setStartingVideo(false);
+      }
+    }
+  };
+  const exportChapter = async (chapter: number) => { try { setError(""); const job = await post<Job>(`/stories/${slug}/jobs/chapter-music-export`, { chapter, kind: "video", music, musicOverrides }); onJob(job); watcher.current?.(); watcher.current = watchJob(job.id, (next) => { onJob(next); if (next.status === "completed") { const result = next.result as { edition?: string } | undefined; if (result?.edition) setChapterExport({ chapter, url: `/api/stories/${slug}/chapters/${chapter}/video-exports/${result.edition}.mp4` }); } else if (next.status === "failed") setError(next.error ?? "Video export failed"); }, (value) => setError(message(value))); } catch (value) { setError(message(value)); } };
+  if (!data && !chapterPage) return error || pageError ? <LoadFailure error={error || pageError} /> : <Loading />;
   if (!data) return <section className="page video-page">{error && <ErrorBox text={error} />}{pageError && <ErrorBox text={pageError} />}{chapterPage?.items.map((item) => <p key={item.chapter}>Chapter {item.chapter} · {item.title}</p>)}</section>;
-  return <section className="page video-page"><div className="section-heading"><div><span className="eyebrow">Picture desk</span><h2>Chapter video editions</h2><p>Mastered narration becomes a restrained, readable screen edition.</p></div><div className="video-format-stamp">{data.settings.width}<i>×</i>{data.settings.height}<small>{data.settings.fps} FPS · H.264</small></div></div>
-    <div className="render-rail"><span className={`rail-node ${data.counts.mastered ? "complete" : ""}`}><i>01</i><b>Mastered audio</b><small>{data.counts.mastered} / {data.counts.total}</small></span><span className={`rail-node ${data.counts.subtitles ? "complete" : ""}`}><i>02</i><b>Subtitle timing</b><small>{data.counts.subtitles} / {data.counts.total}</small></span><span className={`rail-node ${data.background.coverAvailable ? "complete" : "fallback"}`}><i>03</i><b>Visual field</b><small>{data.background.coverAvailable ? `${data.background.coverName} · ${data.background.effectiveMode}` : "Generated studio fallback"}</small></span><span className={`rail-node ${data.counts.videos ? "complete" : ""}`}><i>04</i><b>Chapter renders</b><small>{data.counts.videos} / {data.counts.total}</small></span></div>
-    <div className="video-console"><div><span className="eyebrow">Render range</span><h3>Screen edition</h3><p>{data.settings.introDurationSeconds}s title card · CRF {data.settings.quality} · {pretty(data.settings.backgroundMode)}</p></div><Field label="From"><input value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} /></Field><Field label="To"><input value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} /></Field><Field label="Subtitles"><select value={range.subtitleMode} onChange={(e) => setRange({ ...range, subtitleMode: e.target.value as typeof range.subtitleMode })}><option value="burn">Burned in</option><option value="soft">Optional track</option><option value="both">Burned + track</option><option value="none">No subtitles</option></select></Field><div className="video-actions"><button className="button" onClick={() => run("subtitles")}>Generate subtitles</button><button className="button" onClick={() => run("video")}>Render chapters</button><button className="button primary" onClick={() => run("video-export")}>Build combined video</button></div></div>
-    <details className="panel video-summary-inserts"><summary>Summary clips · {videoSummaries.beginning.length + videoSummaries.ending.length} selected</summary>
+  return <section className="page video-page">{artworkDialog}<div className="section-heading"><div><h2>Chapter video editions</h2><p>Render individual chapters or combine a chapter range into one MP4.</p></div><div className="video-format-stamp">{data.settings.width}<i>×</i>{data.settings.height}<small>{data.settings.fps} FPS · H.264</small></div></div>
+    <div className="render-rail"><span className={`rail-node ${data.counts.mastered ? "complete" : ""}`}><b>Mastered audio</b><small>{data.counts.mastered} / {data.counts.total}</small></span><span className={`rail-node ${data.counts.subtitles ? "complete" : ""}`}><b>Subtitle timing</b><small>{data.counts.subtitles} / {data.counts.total}</small></span><span className={`rail-node ${data.background.coverAvailable ? "complete" : "fallback"}`}><b>Cover artwork</b><small>{data.background.coverAvailable ? `${data.background.coverName} · ${data.background.effectiveMode}` : "Generated studio fallback"}</small></span><span className={`rail-node ${data.counts.videos ? "complete" : ""}`}><b>Chapter renders</b><small>{data.counts.videos} / {data.counts.total}</small></span></div>
+    <div className="video-console">
+      <div><h3>Render range</h3><p>{data.settings.introDurationSeconds}s title card · CRF {data.settings.quality} · {pretty(data.settings.backgroundMode)}</p></div>
+      <Field label="From chapter"><input inputMode="numeric" value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} /></Field>
+      <Field label="To chapter"><input inputMode="numeric" value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} /></Field>
+      <Field label="Subtitles"><select value={range.subtitleMode} onChange={(e) => setRange({ ...range, subtitleMode: e.target.value as typeof range.subtitleMode })}><option value="burn">Burned in</option><option value="soft">Optional track</option><option value="both">Burned + track</option><option value="none">No subtitles</option></select></Field>
+      <fieldset className="video-output-options">
+        <legend>Video output</legend>
+        <div>
+          <label><input type="radio" name="video-output" checked={!combined} onChange={() => setOutputMode("chapters")} /><span><b>Individual chapter videos</b><small>One MP4 per chapter in the range</small></span></label>
+          <label><input type="radio" name="video-output" checked={combined} onChange={() => setOutputMode("combined")} /><span><b>Combined video</b><small>One MP4 for the entire range</small></span></label>
+        </div>
+      </fieldset>
+      {!validRange && <p className="video-range-error">Enter a chapter range in order{data.minChapter && data.maxChapter ? ` within ${data.minChapter}–${data.maxChapter}` : ""}.</p>}
+      <div className="video-actions">
+        <a className="video-saved-link" href={combined ? "#video-editions" : "#chapter-videos"}>{combined ? `Saved combined videos (${data.exports.length})` : `Chapter videos (${data.counts.videos} ready)`}</a>
+        <button className="button" disabled={!validRange} onClick={() => run("subtitles")}>Generate subtitles</button>
+        <button className="button primary" disabled={!validRange || checkingArtwork || startingVideo || outputBusy} onClick={() => run(combined ? "video-export" : "video")}>{combined ? "Build combined video" : "Render individual videos"}</button>
+      </div>
+    </div>
+    {outputBusy && <p role="status">Another job overlaps this video selection. Check Activity for progress.</p>}
+    {combined && <details className="panel video-summary-inserts"><summary>Summary clips · {videoSummaries.beginning.length + videoSummaries.ending.length} selected</summary>
       <p>Add rendered summary videos before or after the chapter range. Each list plays from top to bottom. Build combined video to include them, even for a single chapter.</p>
       {summaryClipsError && <p role="alert">{summaryClipsError}</p>}
       <div className="video-summary-columns">{(["beginning", "ending"] as const).map((placement) => <section key={placement}><h3>{placement === "beginning" ? "Beginning · recap" : "Ending · closing summary"}</h3>
@@ -3998,12 +4218,58 @@ export function VideoPage({ slug, onJob }: { slug: string; onJob: (job: Job) => 
         {!videoSummaries[placement].length && <p>No summary selected.</p>}
       </section>)}</div>
       {!summaryClips.length && !summaryClipsError && <p>No current summary videos available. <a href={`/stories/${slug}/summaries`}>Open Summaries to render one.</a></p>}
-    </details>
+    </details>}
 
-    <div className="video-edit-desk"><div><span className="eyebrow">Presentation desk</span><h3>Review a chapter</h3><p>Choose a chapter to shape its scene motion and transitions. Saved edits update the next render.</p></div><label>Chapter<select value={editChapter ?? ""} onChange={(event) => { const chapter = Number(event.target.value); if (timelineDraft.some((scene) => treatmentDirty(scene.videoTreatment, timelineSaved.find((saved) => saved.id === scene.id)?.videoTreatment)) && !confirm("Discard unsaved video treatment changes?")) return; if (chapter) void loadTimeline(chapter).catch((error) => setTimelineError(message(error))); else setEditChapter(undefined); }}><option value="">Select chapter…</option>{chapterPage?.items.map((item) => <option key={item.chapter} value={item.chapter}>Chapter {item.chapter} · {item.title ?? "Untitled"}</option>)}</select></label></div>
-    {editChapter && <>{timelineNeedsRender && <p className="video-render-notice">Video needs re-render to include saved presentation changes. The previous render remains available for review.</p>}<VideoPresentationSummary settings={data.settings} scenes={timelineDraft} />{timelineError && <ErrorBox text={timelineError} />}{timelineVideoAvailable && <video ref={timelineVideo} className="video-review-player" controls preload="metadata" src={`/api/stories/${slug}/chapters/${editChapter}/video`} onTimeUpdate={(event) => setPlayhead(Math.floor(event.currentTarget.currentTime))} aria-label={`Chapter ${editChapter} video preview`} />}{timelineDraft.length > 0 && <VideoTimelineEditor slug={slug} chapter={editChapter} onMotionChanged={() => { setTimelineNeedsRender(true); setRefreshVersion(value => value+1); }} scenes={timelineDraft} savedScenes={timelineSaved} settings={data.settings} onChange={setTimelineDraft} onSaveScene={saveTimelineScene} onSaveAll={saveTimelineAll} disabled={timelineBusy} videoRef={timelineVideoAvailable ? timelineVideo : undefined} currentTime={playhead} videoOffsetSeconds={data.settings.introDurationSeconds} playbackTimings={timelinePlaybackTimings} artworkUrl={(scene) => scene.imageUrl} />}</>}
+    <div className="video-edit-desk"><div><h3>Review a chapter</h3><p>Choose a chapter to shape its scene motion and transitions. Saved edits update the next render.</p></div><label>Chapter<select disabled={timelineBusy || timelineLoading} value={editChapter ?? ""} onChange={(event) => { const chapter = Number(event.target.value); if (timelineDraft.some((scene) => treatmentDirty(scene.videoTreatment, timelineSaved.find((saved) => saved.id === scene.id)?.videoTreatment)) && !confirm("Discard unsaved video treatment changes?")) return; if (chapter) {
+      setTimelineLoading(true); setTimelineError("");
+      void loadTimeline(chapter).catch((error) => setTimelineError(message(error))).finally(() => setTimelineLoading(false));
+    } else { setEditChapter(undefined); setTimelineError(""); } }}><option value="">Select chapter…</option>{editChapter && !chapterPage?.items.some(item => item.chapter === editChapter) && <option value={editChapter}>Chapter {editChapter}</option>}{chapterPage?.items.map((item) => <option key={item.chapter} value={item.chapter}>Chapter {item.chapter} · {item.title ?? "Untitled"}</option>)}</select></label></div>
+    {timelineLoading && <p role="status" className="video-render-notice">Loading chapter presentation…</p>}
+    {timelineError && <ErrorBox text={timelineError} />}
+    {editChapter && <>{timelineNeedsRender && <p className="video-render-notice">Video needs re-render to include saved presentation changes. The previous render remains available for review.</p>}<VideoPresentationSummary settings={data.settings} scenes={timelineDraft} />{timelineVideoAvailable && <video ref={timelineVideo} className="video-review-player" controls preload="metadata" src={`/api/stories/${slug}/chapters/${editChapter}/video`} onTimeUpdate={(event) => setPlayhead(Math.floor(event.currentTarget.currentTime))} aria-label={`Chapter ${editChapter} video preview`} />}{timelineDraft.length > 0 && <VideoTimelineEditor slug={slug} chapter={editChapter} onMotionChanged={() => { setTimelineNeedsRender(true); setRefreshVersion(value => value+1); }} scenes={timelineDraft} savedScenes={timelineSaved} settings={data.settings} onChange={setTimelineDraft} onSaveScene={saveTimelineScene} onSaveAll={saveTimelineAll} disabled={timelineBusy || timelineLoading} videoRef={timelineVideoAvailable ? timelineVideo : undefined} currentTime={playhead} videoOffsetSeconds={data.settings.introDurationSeconds} playbackTimings={timelinePlaybackTimings} artworkUrl={(scene) => scene.imageUrl} />}{!timelineDraft.length && <p className="video-render-notice">No scene plan yet. Plan this chapter in Scenes / Artwork to edit its presentation.</p>}</>}
     <BackgroundMusicControls slug={slug} selection={music} onSelectionChange={(next) => { setMusic(next); setChapterExport(undefined); }} overrides={musicOverrides} onOverridesChange={(next) => { setMusicOverrides(next); setChapterExport(undefined); }} />
-    {error && <ErrorBox text={error} />}{pageError && <ErrorBox text={pageError} />}<div className="video-ledger"><section><div className="ledger-head"><h3>Render queue</h3><span className="mono">{data.counts.videos} ready</span><label>Rows <select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }}><option value="10">10</option><option value="25">25</option><option value="50">50</option></select></label></div>{chapterPage && chapterPage.pages > 1 && <Pagination position="top" page={chapterPage.page} pages={chapterPage.pages} total={chapterPage.total} itemLabel="chapters" onPrevious={() => setPage(chapterPage.page - 1)} onNext={() => setPage(chapterPage.page + 1)} />}{chapterPage?.items.map((chapter) => <article key={chapter.chapter}><span className="chapter-index">{String(chapter.chapter).padStart(4, "0")}</span><div><b>{chapter.title ?? `Chapter ${chapter.chapter}`}</b><small>{chapter.durationSeconds ? `${formatDuration(chapter.durationSeconds)} audio` : "Master audio first"}</small></div><Stage value={chapter.subtitleStatus} /><Stage value={chapter.videoStatus} />{chapter.videoAvailable ? <>{chapter.videoStale && <Status status="warn" label="stale" />}<video controls preload="none" src={`/api/stories/${slug}/chapters/${chapter.chapter}/video`} /><button type="button" onClick={() => void exportChapter(chapter.chapter)}>Export chapter</button>{chapterExport?.chapter === chapter.chapter && <a href={chapterExport.url} download>Download edition</a>}</> : <span className="render-empty">—</span>}</article>)}{chapterPage && chapterPage.pages > 1 && <Pagination position="bottom" page={chapterPage.page} pages={chapterPage.pages} total={chapterPage.total} itemLabel="chapters" onPrevious={() => setPage(chapterPage.page - 1)} onNext={() => setPage(chapterPage.page + 1)} />}</section><aside><h3>Combined editions</h3>{data.exports.length ? data.exports.map((item) => <a href={item.downloadUrl} download key={item.fingerprint}><span>MP4</span><div><b>Chapters {item.from}–{item.to}</b><small>{item.summaries?.length ? `${item.summaries.map((clip) => `${pretty(clip.placement)}: ${clip.title}`).join(" · ")} · ` : ""}{formatDuration(item.durationSeconds)} · {item.music ? `Background Music · ${item.music.title} · ` : "Clean · "}{new Date(item.createdAt).toLocaleString()}</small></div><strong>↓</strong></a>) : <Empty title="No video edition yet" text="Render a range, then build one continuous MP4." />}</aside></div>
+    {error && <ErrorBox text={error} />}
+    {pageError && <ErrorBox text={pageError} />}
+    <div className="video-ledger">
+      <section id="chapter-videos" className="video-queue" aria-labelledby="video-queue-title">
+        <div className="ledger-head">
+          <div><h3 id="video-queue-title">Chapter videos</h3><span>{data.counts.videos} {data.counts.videos === 1 ? "chapter" : "chapters"} ready</span></div>
+          <label>Rows per page <select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }}>
+            <option value="10">10</option><option value="25">25</option><option value="50">50</option>
+          </select></label>
+        </div>
+        {chapterPage && chapterPage.pages > 1 && <Pagination position="top" page={chapterPage.page} pages={chapterPage.pages} total={chapterPage.total} itemLabel="chapters" onPrevious={() => setPage(chapterPage.page - 1)} onNext={() => setPage(chapterPage.page + 1)} />}
+        {chapterPage?.items.length ? <>
+          <div className="video-queue-columns" aria-hidden="true"><span>Chapter</span><span>Subtitles</span><span>Video</span><span>Playback &amp; export</span></div>
+          {chapterPage.items.map((chapter) => <article className="video-queue-row" key={chapter.chapter}>
+            <div className="video-queue-chapter">
+              <span className="chapter-index" aria-label={`Chapter ${chapter.chapter}`}>{String(chapter.chapter).padStart(4, "0")}</span>
+              <div><b>{chapter.title ?? `Chapter ${chapter.chapter}`}</b><small>{chapter.durationSeconds ? `${formatDuration(chapter.durationSeconds)} audio` : "Master audio first"}</small></div>
+            </div>
+            <div className="video-queue-state"><span className="video-queue-label">Subtitles</span><Stage value={chapter.subtitleStatus} /></div>
+            <div className="video-queue-state"><span className="video-queue-label">Video</span>{chapter.videoStale ? <Status status="warn" label="Stale" /> : <Stage value={chapter.videoStatus} />}</div>
+            <div className="video-queue-media">
+              {chapter.videoAvailable ? <>
+                <video controls preload="none" src={`/api/stories/${slug}/chapters/${chapter.chapter}/video`} aria-label={`Chapter ${chapter.chapter} video`} />
+                <div className="video-queue-actions">
+                  <a className="button" href={`/api/stories/${slug}/chapters/${chapter.chapter}/video?download=1`} download>Download MP4</a>
+                  {music.mode !== "none" && <button className="button" type="button" onClick={() => void exportChapter(chapter.chapter)}>Export with music</button>}
+                  {chapterExport?.chapter === chapter.chapter && <a className="button" href={chapterExport.url} download>Download edition</a>}
+                </div>
+              </> : <span className="render-empty">No render yet</span>}
+            </div>
+          </article>)}
+        </> : chapterPage ? <p className="video-queue-message">No chapters in this project yet.</p> : !pageError && <p className="video-queue-message" role="status">Loading chapters…</p>}
+        {chapterPage && chapterPage.pages > 1 && <Pagination position="bottom" page={chapterPage.page} pages={chapterPage.pages} total={chapterPage.total} itemLabel="chapters" onPrevious={() => setPage(chapterPage.page - 1)} onNext={() => setPage(chapterPage.page + 1)} />}
+      </section>
+      <aside id="video-editions" className="video-editions" aria-labelledby="video-editions-title">
+        <div className="ledger-head"><h3 id="video-editions-title">Saved combined videos</h3></div>
+        {data.exports.length ? data.exports.map((item) => <a href={item.downloadUrl} download key={item.fingerprint}>
+          <span>MP4</span><div><b>Chapters {item.from}–{item.to}</b><small>{item.summaries?.length ? `${item.summaries.map((clip) => `${pretty(clip.placement)}: ${clip.title}`).join(" · ")} · ` : ""}{formatDuration(item.durationSeconds)} · {item.music ? `Background Music · ${item.music.title} · ` : "Clean · "}{new Date(item.createdAt).toLocaleString()}</small></div>
+          <strong className="video-edition-download">Download MP4</strong>
+        </a>) : <Empty title="No combined video yet" text="Completed combined videos appear here and in Outputs → Combined videos." />}
+      </aside>
+    </div>
   </section>;
 }
 
@@ -4037,10 +4303,10 @@ export function AudioPage({ slug, onJob }: { slug: string; onJob: (job: Job) => 
 
 const OUTPUT_GROUPS: Array<[OutputItem["group"], string]> = [["chapterAudio", "Chapter audio"], ["audiobooks", "Audiobooks"], ["chapterVideos", "Chapter videos"], ["combinedVideos", "Combined videos"], ["subtitles", "Subtitles"], ["artwork", "Artwork"], ["summaryMedia", "Summary audio & video"]];
 function OutputGroupSection({ slug, group, label, count }: { slug: string; group: OutputItem["group"]; label: string; count?: number }) {
-  const [open, setOpen] = useState(group === "chapterAudio"); const [page, setPage] = useState(1);
+  const [open, setOpen] = useState(group === "chapterAudio" || group === "combinedVideos"); const [page, setPage] = useState(1);
   const [data, setData] = useState<{ items: OutputItem[]; page: number; pages: number; total: number }>(); const [error, setError] = useState(""); const requestRef = useRef(0); const [retry, setRetry] = useState(0);
   useEffect(() => { if (!open) return; const request = ++requestRef.current; api<{ items: OutputItem[]; page: number; pages: number; total: number }>(`/stories/${slug}/outputs/page?group=${group}&page=${page}&pageSize=50`).then((next) => { if (request === requestRef.current) { setData(next); setError(""); } }).catch((value) => { if (request === requestRef.current) setError(message(value)); }); return () => { requestRef.current++; }; }, [slug, group, open, page, retry]);
-  return <section className="output-group"><button type="button" onClick={() => setOpen((value) => !value)}><h3>{label}</h3><span>{data?.total ?? count ?? "—"}</span></button>{open && <>{error && <><ErrorBox text={error} /><button className="button" onClick={() => setRetry((value) => value + 1)}>Retry {label}</button></>}{data?.items.length ? <div className="output-grid">{data.items.map((item) => <article key={item.id}><span className="format-stamp">{item.format.toUpperCase()}</span><div><b>{item.title ?? (item.chapter ? "Chapter " + item.chapter : "Chapters " + item.from + "–" + item.to)}</b><small>{formatBytes(item.bytes)} · {item.musicTitle ? `Background Music · ${item.musicTitle} · ` : "Clean · "}{new Date(item.createdAt).toLocaleString()}{item.durationSeconds ? " · " + formatDuration(item.durationSeconds) : ""}</small></div><div>{["mp3", "m4b"].includes(item.format) && <a href={item.url}>Play</a>}{["mp4", "png"].includes(item.format) && <a href={item.url} target="_blank">View</a>}<a href={item.downloadUrl ?? item.url} download>Download</a></div></article>)}</div> : data && !error ? <p className="empty-line">Nothing here yet. Production will place finished files here.</p> : !error && <Loading />}{data && data.pages > 1 && <Pagination position="bottom" page={data.page} pages={data.pages} total={data.total} itemLabel="files" onPrevious={() => setPage(data.page - 1)} onNext={() => setPage(data.page + 1)} />}</>}</section>;
+  return <section className="output-group"><button type="button" onClick={() => setOpen((value) => !value)}><h3>{label}</h3><span>{data?.total ?? count ?? "—"}</span></button>{open && <>{error && <><ErrorBox text={error} /><button className="button" onClick={() => setRetry((value) => value + 1)}>Retry {label}</button></>}{data?.items.length ? <div className="output-grid">{data.items.map((item) => <article key={item.id}><span className="format-stamp">{item.format.toUpperCase()}</span><div><b>{item.title ?? (item.chapter ? "Chapter " + item.chapter : "Chapters " + item.from + "–" + item.to)}</b><small>{formatBytes(item.bytes)} · {item.musicTitle ? `Background Music · ${item.musicTitle} · ` : "Clean · "}{new Date(item.createdAt).toLocaleString()}{item.durationSeconds ? " · " + formatDuration(item.durationSeconds) : ""}</small></div><div>{["mp3", "m4b"].includes(item.format) && <a href={item.url}>Play</a>}{["mp4", "png"].includes(item.format) && group !== "combinedVideos" && <a href={item.url} target="_blank">View</a>}<a href={item.downloadUrl ?? item.url} download>Download</a></div></article>)}</div> : data && !error ? <p className="empty-line">Nothing here yet. Production will place finished files here.</p> : !error && <Loading />}{data && data.pages > 1 && <Pagination position="bottom" page={data.page} pages={data.pages} total={data.total} itemLabel="files" onPrevious={() => setPage(data.page - 1)} onNext={() => setPage(data.page + 1)} />}</>}</section>;
 }
 export function OutputsPage({ slug }: { slug: string }) {
   const [summary, setSummary] = useState<{ counts: Partial<Record<OutputItem["group"], number>> }>(); const [error, setError] = useState("");
@@ -4068,6 +4334,7 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
   const [story, setStory] = useState<StoryConfig | undefined>(initialStory);
   const [savedVideoPresentation, setSavedVideoPresentation] = useState<VideoSettings | undefined>(initialStory?.video);
   const [effectiveRouting, setEffectiveRouting] = useState<Record<string, ResolvedModelRouting> | undefined>(initialEffectiveRouting);
+  const [scenePacing, setScenePacing] = useState<{ minimum?: string; maximum?: string }>({});
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [translating, setTranslating] = useState(false);
@@ -4086,9 +4353,18 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
   if (!story) return <Loading />;
   const presentationMotion = story.video.motion ?? { mode: "auto_subtle" as const, intensity: "subtle" as const };
   const presentationTransition = story.video.transition ?? { mode: "dissolve" as const, durationSeconds: 0.5 };
+  const savedPacing = story.scenes ?? { targetDurationSeconds: 20, minimumDurationSeconds: 15, maximumDurationSeconds: 45, maximumScenesPerChapter: 50 };
+  const minimumSceneSeconds = scenePacing.minimum ?? (savedPacing.minimumDurationSeconds === 15 ? "" : String(savedPacing.minimumDurationSeconds));
+  const maximumSceneSeconds = scenePacing.maximum ?? (savedPacing.maximumDurationSeconds === 45 ? "" : String(savedPacing.maximumDurationSeconds));
+  const minimumDurationSeconds = minimumSceneSeconds === "" ? 15 : Number(minimumSceneSeconds);
+  const maximumDurationSeconds = maximumSceneSeconds === "" ? 45 : Number(maximumSceneSeconds);
+  const scenePacingError = ![minimumDurationSeconds, maximumDurationSeconds].every((seconds) => Number.isFinite(seconds) && seconds > 0)
+    ? "Enter positive durations for both scene pacing fields."
+    : minimumDurationSeconds >= maximumDurationSeconds ? "Minimum seconds per scene must be less than the maximum." : "";
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (saving) return;
+    if (scenePacingError) { setError(scenePacingError); return; }
     setSaving(true);
     setError("");
     setSaved(false);
@@ -4130,10 +4406,13 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
         audio: story.audio,
         subtitles: story.subtitles,
         video: story.video,
-        scenes: story.scenes,
+        scenes: { ...savedPacing, minimumDurationSeconds, maximumDurationSeconds,
+          targetDurationSeconds: Math.min(maximumDurationSeconds, Math.max(minimumDurationSeconds, savedPacing.targetDurationSeconds)) },
         artwork: story.artwork,
+        referenceSheets: story.referenceSheets,
       });
       setStory(response.story);
+      setScenePacing({});
       setSavedVideoPresentation(response.story.video);
       if (response.effectiveRouting) setEffectiveRouting(response.effectiveRouting);
       setSaved(true);
@@ -4222,24 +4501,6 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
   const metadataAtSourceLanguage = Boolean(
     story.metadataTranslationSource && languagesMatch(story.metadataTranslationSource.language, story.outputLanguage)
   );
-  const artworkModelOptions = artworkModelOptionsFor(story.artwork.provider, story.artwork.model);
-  const { artwork } = story;
-  const geminiArtwork = artwork.provider === "gemini";
-  const generationTiers = geminiArtwork ? imageNativeTiers(artwork.provider, artwork.aspectRatio, artwork.model) : undefined;
-  const openAISizes = openAIImageSizeOptions(artwork.model, artwork.aspectRatio ?? "16:9");
-  const openAISize = artwork.size ?? openAISizes[0]!;
-  const generationSize = estimateNativeDimensions(
-    geminiArtwork ? generationTiers : imageNativeTiers(artwork.provider, artwork.aspectRatio, artwork.model, openAISize),
-    qualityTierIndex(artwork.quality),
-  );
-  const outputPlan = generationSize && planResolution({
-    requested: artwork.outputResolution ?? "native",
-    aspectRatio: artwork.aspectRatio ?? "16:9",
-    upscaling: artwork.upscaling,
-    nativeEstimate: generationSize,
-  });
-  const outputSize = outputPlan?.action === "none" ? generationSize : outputPlan?.target;
-  const formatDimensions = ({ width, height }: { width: number; height: number }) => `${width} × ${height}`;
   const stages = ["translation", "narration", "qa", "storyBible", "scenePlanner"] as const;
   return <section className="page settings-page">
     <div className="section-heading"><div><h2>Story settings</h2><p>Credentials remain in the server environment and are never sent here.</p></div>{saved && <Status status="pass" label="Changes saved" />}</div>
@@ -4340,123 +4601,16 @@ export function SettingsPage({ slug, onJob, initialStory, initialEffectiveRoutin
         <Field label="Abbreviation speech overrides"><textarea value={formatSpeechAbbreviations(story.narrationSettings.speechAbbreviations)} placeholder={"EXP = experience points\nNPC = non-player character"} onChange={(event) => setStory({ ...story, narrationSettings: { ...story.narrationSettings, speechAbbreviations: parseSpeechAbbreviations(event.target.value) } })} /><small className="field-note">One <code>WRITTEN = spoken form</code> per line. Defaults cover EXP, XP, HP, MP, and NPC; overrides affect TTS only.</small></Field>
       </div>
       <div className="settings-group artwork-settings"><h3>Artwork</h3>
-        <section className="settings-subsection"><h4>Image Generation</h4>
-          <Field label="Image provider">
-            <select
-              value={story.artwork.provider}
-              onChange={(event) => {
-                const provider = event.target.value as StoryConfig["artwork"]["provider"];
-                const entry = ARTWORK_PROVIDERS.find((item) => item.name === provider);
-                const model = entry?.defaultModel ?? artwork.model;
-                const size = supportsOpenAIImageSize(provider, model, artwork.size) ? artwork.size : openAIImageSizeOptions(model, artwork.aspectRatio)[0]!;
-                setStory({ ...story, artwork: { ...artwork, provider, model, size } });
-              }}
-            >
-              {ARTWORK_PROVIDERS.map((item) => <option key={item.name} value={item.name}>{item.name === "openai" ? "OpenAI" : "Gemini"}</option>)}
-            </select>
-          </Field>
-          <Field label="Image model">
-            <select
-              value={story.artwork.model}
-              onChange={(event) => {
-                const model = event.target.value;
-                const size = supportsOpenAIImageSize(artwork.provider, model, artwork.size) ? artwork.size : openAIImageSizeOptions(model, artwork.aspectRatio)[0]!;
-                setStory({ ...story, artwork: { ...artwork, model, size } });
-              }}
-            >
-              {artworkModelOptions.map((value) => <option key={value} value={value}>{
-                value === "gemini-nano-banana-3" ? "Nano Banana 3"
-                : value === "gemini-3.1-flash-image" ? "Nano Banana 2 · Gemini 3.1 Flash Image"
-                : value
-              }</option>)}
-            </select>
-            <small className="field-note">{geminiArtwork ? story.artwork.model : "Switching the provider selects its default model."}</small>
-          </Field>
-          <Field label={geminiArtwork ? "Generation size" : "Generation quality"}>
-            <select
-              value={story.artwork.quality}
-              disabled={generationTiers?.length === 1}
-              onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, quality: event.target.value as ArtworkSettings["quality"] } })}
-            >
-              {(["low", "medium", "high"] as const).map((quality) => {
-                const tier = estimateNativeDimensions(generationTiers, qualityTierIndex(quality));
-                return <option key={quality} value={quality}>{tier ? `${tier.label} · ${formatDimensions(tier)}` : pretty(quality)}</option>;
-              })}
-            </select>
-            <small className="field-note">{generationTiers?.length === 1
-              ? "This model generates at 1K. Set a larger final resolution below to upscale locally."
-              : geminiArtwork
-                ? "Larger sizes cost more per image. Start with 1K for drafts or 2K for 1080p chapter video."
-                : "Generation effort and cost per image. Set the final size under Output Quality."}</small>
-          </Field>
-          <Field label="Aspect ratio">
-            <select
-              value={artwork.aspectRatio}
-              onChange={(event) => {
-                const aspectRatio = event.target.value as ArtworkSettings["aspectRatio"];
-                const size = geminiArtwork ? artwork.size : openAIImageSizeOptions(artwork.model, aspectRatio)[0]!;
-                setStory({ ...story, artwork: { ...artwork, aspectRatio, size } });
-              }}
-            >
-              <option value="16:9">16:9 · landscape</option>
-              <option value="1:1">1:1 · square</option>
-              <option value="9:16">9:16 · portrait</option>
-            </select>
-            {geminiArtwork && <small className="field-note">Gemini generates at the requested ratio. An individual scene can use a different ratio.</small>}
-          </Field>
-          {!geminiArtwork && <Field label="Generation size">
-            <select value={openAISize} onChange={event => setStory({ ...story, artwork: { ...artwork, size: event.target.value as ArtworkSettings["size"] } })}>
-              {(openAISizes.includes(openAISize) ? openAISizes : [openAISize, ...openAISizes]).map(size =>
-                <option key={size} value={size}>{size.replace("x", " × ")}</option>)}
-            </select>
-            <small className="field-note">Dimensions sent to OpenAI. Set the local production size under Output Quality.</small>
-          </Field>}
-          <label className={`narration-policy ${story.artwork.adultContent ? "active" : ""}`}>
-            <div><span>IMAGE PROMPTS</span><b>Mature (21+) artwork style</b><small>Tasteful, more seductive styling for female characters. No explicit content.</small></div>
-            <input type="checkbox" checked={story.artwork.adultContent} onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, adultContent: event.target.checked } })} />
-            <i aria-hidden="true" />
-          </label>
+        <section className="settings-subsection"><h4>Scene pacing</h4>
+          <Field label="Minimum seconds per scene"><input type="number" step="any" placeholder="15 (default)" value={minimumSceneSeconds} onChange={event => setScenePacing(current => ({ ...current, minimum: event.target.value }))} /></Field>
+          <Field label="Maximum seconds per scene"><input type="number" step="any" placeholder="45 (default)" value={maximumSceneSeconds} onChange={event => setScenePacing(current => ({ ...current, maximum: event.target.value }))} /></Field>
+          <small className="field-note" role={scenePacingError ? "alert" : undefined}>{scenePacingError || "Leave either field blank to use its default. An entered scene count takes precedence."}</small>
         </section>
-        <section className="settings-subsection"><h4>Output Quality</h4>
-          <Field label="Final resolution">
-            <select
-              value={story.artwork.outputResolution}
-              onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, outputResolution: event.target.value as ArtworkSettings["outputResolution"] } })}
-            >
-              <option value="native">Keep generated size</option>
-              <option value="720p">720p</option>
-              <option value="1080p">1080p</option>
-              <option value="1440p">1440p</option>
-              <option value="2160p">4K (2160p)</option>
-            </select>
-            <small className="field-note">{outputSize
-              ? `Expected artwork size at the book’s aspect ratio is ${formatDimensions(outputSize)}. ${
-                outputPlan?.action === "upscale" ? "Studio upscales locally."
-                : outputPlan?.action === "normalize" ? "Studio resizes locally to the selected dimensions."
-                : artwork.outputResolution !== "native" && artwork.upscaling === "off" ? "With upscaling off, Studio keeps the generated image."
-                : "Studio keeps the generated dimensions."
-              }`
-              : "Sets the production artwork size. Set the video resolution separately under Video."}</small>
-          </Field>
-          <Field label="Upscaling">
-            <select
-              value={story.artwork.upscaling}
-              disabled={artwork.outputResolution === "native"}
-              onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, upscaling: event.target.value as ArtworkSettings["upscaling"] } })}
-            >
-              <option value="off">Off · use the provider's image as-is</option>
-              <option value="automatic">Automatic · resize to final resolution</option>
-              <option value="always">Always</option>
-            </select>
-          </Field>
-          <Field label="Upscaler">
-            <select value={story.artwork.upscaler} disabled={artwork.outputResolution === "native" || artwork.upscaling === "off"} onChange={(event) => setStory({ ...story, artwork: { ...story.artwork, upscaler: event.target.value as ArtworkSettings["upscaler"] } })}>
-              <option value="ffmpeg-lanczos">Clean resize · Lanczos</option>
-              <option value="local-realesrgan">Local AI · Real-ESRGAN</option>
-            </select>
-            <small className="field-note">Both options run locally. Choose a fixed final resolution and enable upscaling to use this setting.</small>
-          </Field>
-        </section>
+        <ArtworkSettingsFields artwork={story.artwork} onChange={artwork => setStory({ ...story, artwork })} />
+      </div>
+      <div className="settings-group artwork-settings">
+        <ReferenceSheetFields provider={story.artwork.provider} model={story.artwork.model} referenceSheets={story.referenceSheets}
+          onChange={referenceSheets => setStory({ ...story, referenceSheets })} />
       </div>
       <div className="settings-group qa-settings"><h3>QA checks for this book</h3><p>Choose which findings apply to this story. Recheck QA after saving to update existing chapter findings.</p>
         {([ ["completeness", "Completeness and missing content"], ["names", "Names"], ["numbers", "Numbers and levels"], ["terminology", "Terminology"], ["dialogue", "Dialogue"], ["storyConsistency", "Story consistency"], ["narrationFidelity", "Narration fidelity"] ] as const).map(([category, label]) => {
@@ -4612,7 +4766,36 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
   const [minimized, setMinimized] = useState(() => initialMinimized ?? isJobConsoleMinimized(job.id));
   const [actionError, setActionError] = useState("");
   const [retrying, setRetrying] = useState(false);
+  const artworkApproval = job.status === "paused" && !job.resumedBy
+    ? job.result?.artworkApproval as { chapters: number[]; report: VisualPreflightReport } | undefined : undefined;
+  const [batchProfileReport, setBatchProfileReport] = useState<VisualPreflightReport>();
+  const [batchFallbacks, setBatchFallbacks] = useState<string[]>([]);
+  useEffect(() => {
+    if (artworkApproval) setBatchProfileReport(artworkApproval.report);
+    else setBatchProfileReport(undefined);
+    setBatchFallbacks([]);
+  }, [job.id, Boolean(artworkApproval)]);
+  const refreshBatchProfiles = async () => {
+    if (!artworkApproval?.chapters.length) return;
+    try {
+      const report = await post<VisualPreflightReport>(`/stories/${job.story}/stages/artwork-preflight`, { chapters: artworkApproval.chapters });
+      setBatchProfileReport(current => current ? report : current);
+    } catch (error) { setActionError(message(error)); }
+  };
+  const resumeBatchArtwork = async () => {
+    if (retrying || !batchProfileReport) return;
+    setRetrying(true); setActionError(""); setBatchProfileReport(undefined);
+    try {
+      const next = await post<Job>(`/jobs/${job.id}/resume-artwork`, {
+        allowUnprofiledEntityIds: batchFallbacks.filter(id => batchProfileReport.requiresDecision.some(entity => entity.entityId === id)),
+      });
+      onUpdate({ ...job, resumedBy: next.id });
+      onUpdate(next);
+    } catch (error) { setActionError(message(error)); }
+    finally { setRetrying(false); }
+  };
   const [copied, setCopied] = useState(false);
+  const { checkArtwork: checkRetryArtwork, artworkDialog: retryArtworkDialog } = useVideoArtworkReview(job.story);
 
   useEffect(() => {
     if (initialMinimized !== undefined) {
@@ -4645,26 +4828,8 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
   const diagnostic: ErrorDiagnostic | undefined = job.diagnostic ?? job.progress?.diagnostic;
   const stage = diagnostic?.stage ?? job.progress?.stage ?? job.progress?.event?.stage ?? job.progress?.type?.replace("chapter.", "");
   const chapter = diagnostic?.chapter ?? job.progress?.chapter;
-  const detail = job.progress?.event?.detail ?? job.progress?.detail;
-  const visualProgress = ["scenes", "artwork", "video"].includes(job.type) ? job.progress : undefined;
-  const visualStep = visualProgress && ({
-    "scenes.chapter.started": "Preparing the scene plan",
-    "scenes.chapter.draft": "Drafting scenes and image prompts",
-    "scenes.chapter.review": "Reviewing scenes and image prompts",
-    "scenes.chapter.completed": "Scene plan ready",
-    "artwork.scene.started": "Generating artwork",
-    "artwork.scene.completed": "Artwork saved",
-    "video.chapter.started": "Rendering video",
-    "video.chapter.completed": "Video ready",
-    "video.chapter.alignment": "Aligning narration",
-    "video.chapter.subtitles": "Preparing subtitles",
-  } as Record<string, string>)[visualProgress.type];
-  const visualChapter = chapter ?? (job.payload?.from === job.payload?.to ? job.payload?.from : undefined);
-  const visualDetail = ["scenes", "artwork", "video"].includes(job.type) && [visualChapter != null ? `Chapter ${visualChapter}` : undefined,
-    visualProgress?.label ?? visualStep ?? (!isTerminalJob(job) ? (job.status === "queued" ? "Waiting to start" : "Preparing inputs") : pretty(job.status)),
-    visualProgress?.scene ? `${visualProgress.scene}${visualProgress.index && visualProgress.total ? ` · ${visualProgress.index} of ${visualProgress.total}` : ""}` : undefined,
-  ].filter(Boolean).join(" · ");
   const summaryView = isSummaryRelatedJob(job) ? summaryJobProgressView(job) : undefined;
+  const activityDetail = artworkApproval ? "Waiting for batch artwork reference approval" : summaryView?.detail ?? jobProgressDetail(job);
   // QA-related failures carry the failure-time dependency fingerprint; compare
   // it against the chapter's current QA state so stale failures read as history.
   const qaRelated = Boolean(diagnostic && diagnostic.chapter && (diagnostic.category === "content_qa" || diagnostic.issues?.length));
@@ -4693,6 +4858,22 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
     setActionError("");
     try {
       if (job.payload?.queueJobId) { await post(`/queue/jobs/${job.payload.queueJobId}/resume`, {}); return; }
+      if (job.type === "video" || job.type === "videoExport") {
+        const selection = job.status === "paused" ? job.result?.remainingRange ?? job.payload : job.payload;
+        const review = await checkRetryArtwork({ from: selection?.from, to: selection?.to });
+        if (!review.proceed) return;
+      } else if (job.type === "stageExecution" &&
+        (job.payload?.stage === "video" || job.payload?.stages?.includes("video")) &&
+        Array.isArray(job.payload?.chapters)) {
+        const results: Array<{ chapter: number; status: string }> =
+          job.status === "paused" && Array.isArray(job.result?.results) ? job.result.results : [];
+        const finished = new Set(results.filter(item => ["completed", "reused"].includes(item.status)).map(item => item.chapter));
+        const chapters = job.payload.chapters.filter((chapter: number) => !finished.has(chapter));
+        if (chapters.length) {
+          const review = await checkRetryArtwork({ chapters });
+          if (!review.proceed) return;
+        }
+      }
       const nextJob = await post<Job>(`/jobs/${job.id}/retry`, {});
       if (job.status === "paused") onUpdate({ ...job, resumedBy: nextJob.id, updatedAt: nextJob.updatedAt });
       onUpdate(nextJob);
@@ -4730,6 +4911,12 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
     return () => window.clearTimeout(timer);
   }, [job.id, job.status]);
   return <aside className={`job-console ${job.status}${minimized ? " minimized" : ""}`} role={job.status === "failed" ? "alert" : "status"}>
+    {retryArtworkDialog}
+    {artworkApproval && batchProfileReport && <VisualProfileCheckDialog slug={job.story} report={batchProfileReport}
+      oneTimeEntityIds={batchFallbacks} onOneTimeEntityIds={setBatchFallbacks}
+      onCancel={() => setBatchProfileReport(undefined)} onContinue={() => void resumeBatchArtwork()}
+      onRefresh={refreshBatchProfiles} onError={error => setActionError(message(error))}
+      continueLabel="Start artwork" notice="The scene plans are saved. Review references for the batch before artwork begins." />}
     {minimized ? (
       <div
         className="job-minimized-strip"
@@ -4738,17 +4925,7 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
         <div className="job-minimized-info">
           {!terminal && <span className="live-dot" />}
           <b className="job-minimized-title">{label}</b>
-          {summaryView ? (
-            <span className="job-minimized-detail">{summaryView.detail}</span>
-          ) : visualDetail ? (
-            <span className="job-minimized-detail">{visualDetail}</span>
-          ) : chapter != null ? (
-            <span className="job-minimized-detail">
-              Chapter {chapter}{stage ? ` · ${pretty(stage)}` : ""}
-            </span>
-          ) : (
-            <span className="mono job-minimized-status">{job.status}</span>
-          )}
+          <span className="job-minimized-detail">{activityDetail}</span>
         </div>
         <button
           type="button"
@@ -4795,7 +4972,7 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
           >
             <span style={{ width: `${summaryView.percent}%` }} />
           </div>
-        ) : Number.isFinite(progressTotal) && progressTotal > 0 && Number.isFinite(progressDone) ? <div className="job-progress job-progress-detailed" role="progressbar" aria-label="Job progress" aria-valuemin={0} aria-valuemax={progressTotal} aria-valuenow={Math.min(progressTotal, progressDone)}><span style={{width:`${Math.min(100, Math.max(0, progressDone / progressTotal * 100))}%`}}/></div> : <div className="job-progress"><i /><i /><i /><i /><i /></div>}
+        ) : Number.isFinite(progressTotal) && progressTotal > 0 && Number.isFinite(progressDone) ? <div className="job-progress job-progress-detailed" role="progressbar" aria-label="Job progress" aria-valuemin={0} aria-valuemax={progressTotal} aria-valuenow={Math.min(progressTotal, progressDone)}><span style={{width:`${Math.min(100, Math.max(0, progressDone / progressTotal * 100))}%`}}/></div> : !terminal && <div className="job-progress job-progress-indeterminate" role="progressbar" aria-label="Job progress" aria-valuetext={activityDetail}><span /></div>}
         {diagnostic ? <div className="incident">
           <h3>{isSceneJob ? "Scene planning failed" : diagnostic.summary}</h3>
           <div className="incident-meta">
@@ -4819,13 +4996,15 @@ export function JobConsole({ job, onUpdate, onClose, navigate, initialQaComparis
             ? <details><summary>Issues reported by this attempt</summary><ul>{diagnostic.issues.slice(0, 3).map((issue, index) => <li key={`${issue.category}-${index}`}><b>{pretty(issue.category)}</b>{issue.message}</li>)}</ul></details>
             : <ul>{diagnostic.issues.slice(0, 3).map((issue, index) => <li key={`${issue.category}-${index}`}><b>{pretty(issue.category)}</b>{issue.message}</li>)}</ul>) : null}          <div className="incident-next"><small>Recommended next step</small><p>{diagnostic.recommendedAction}</p></div>
           <details><summary>Technical details</summary><p>{diagnostic.technicalDetails ?? "No additional provider details were supplied."}</p><small>{new Date(diagnostic.timestamp).toLocaleString()} · {diagnostic.id} · Job {job.id.slice(0, 8)}</small></details>
-        </div> : <p className={summaryView ? "job-artwork-detail" : undefined} aria-live={summaryView ? "polite" : undefined}>{job.error || (summaryView ? summaryView.detail : visualDetail || (chapter ? `Chapter ${chapter} · ${pretty(stage ?? "working")}${detail ? ` — ${detail}` : ""}` : detail ?? pretty(job.status)))}</p>}
+        </div> : <p className={summaryView ? "job-artwork-detail" : undefined} aria-live={summaryView ? "polite" : undefined}>{job.error || activityDetail}</p>}
+        {!terminal && job.updatedAt && <p className="job-last-update">Last update <time dateTime={job.updatedAt}>{new Date(job.updatedAt).toLocaleTimeString()}</time></p>}
         {jobWarnings.length > 0 && <ul className="job-warnings">{jobWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
         <div className="job-actions">
           {!terminal && <button type="button" disabled={job.cancelRequested} onClick={() => void post(job.payload?.queueJobId ? `/queue/jobs/${job.payload.queueJobId}/cancel` : `/jobs/${job.id}/cancel`, {}).catch(error => setActionError(message(error)))}>{job.cancelRequested ? "Cancelling after current action…" : "Cancel remaining work"}</button>}
           {job.payload?.queueJobId && <button type="button" onClick={() => navigate?.("/queue")}>Open production queue</button>}
           {diagnostic && <button type="button" onClick={() => void copyDiagnostic()}>{copied ? "Copied" : "Copy details"}</button>}
-          {((job.status === "failed" && !job.payload?.queueJobId) || (job.status === "paused" && !job.resumedBy && ["sourceNameScan", "stageExecution", "batch", "audio", "audiobook", "subtitles", "alignment", "video", "videoExport", "scenes", "artwork", "production"].includes(job.type))) && <button type="button" className="button-retry" disabled={retrying} onClick={() => void retry()}>{retrying ? "Starting…" : job.status === "paused" ? job.type === "sourceNameScan" ? "Resume source scan" : "Resume remaining chapters" : "Retry"}</button>}
+          {artworkApproval && <button type="button" disabled={retrying} onClick={() => { setBatchProfileReport(artworkApproval.report); }}>Review artwork references</button>}
+          {!artworkApproval && ((job.status === "failed" && !job.payload?.queueJobId) || (job.status === "paused" && !job.resumedBy && ["sourceNameScan", "stageExecution", "batch", "audio", "audiobook", "subtitles", "alignment", "video", "videoExport", "scenes", "artwork", "production"].includes(job.type))) && <button type="button" className="button-retry" disabled={retrying} onClick={() => void retry()}>{retrying ? "Starting…" : job.status === "paused" ? job.type === "sourceNameScan" ? "Resume source scan" : "Resume remaining chapters" : "Retry"}</button>}
           {job.story && (
             <button type="button" onClick={() => navigate?.(`/stories/${job.story}/settings`) ?? (location.href = `/stories/${job.story}/settings`)}>Open model settings</button>
           )}

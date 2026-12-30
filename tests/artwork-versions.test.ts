@@ -306,7 +306,7 @@ describe("Artwork Multi-Version Management", () => {
 
     expect(scene.artwork.approvedVersionId).toBe("v1");
     expect(scene.artwork.versions[0]!.review).toBe("approved");
-    expect(scene.artwork.versions[1]!.review).toBe("unreviewed");
+    expect(scene.artwork.versions[1]).toMatchObject({ review: "unreviewed", previouslyApproved: true });
 
     // Standard scene-001.png now has v1 bytes
     const standardPath = sceneImagePath(root, story.slug, 1, "scene-001");

@@ -14,12 +14,24 @@ export type ArtStyleOption = z.infer<typeof artStyleOptionSchema>;
 export const artDirectionAspectRatioSchema = z.enum(["16:9", "1:1", "9:16", "4:3", "21:9"]);
 export type ArtDirectionAspectRatio = z.infer<typeof artDirectionAspectRatioSchema>;
 
+const styleReferenceFrameSchema = z.object({
+  sceneId: z.string().regex(/^scene-\d{3}$/),
+  versionNumber: z.number().int().positive(),
+});
+export const styleReferenceSchema = z.union([
+  styleReferenceFrameSchema.extend({ chapter: z.number().int().positive() }).strict(),
+  styleReferenceFrameSchema.extend({ summaryId: z.string().regex(/^sum_[a-f0-9-]{36}$/) }).strict(),
+]);
+export type StyleReference = z.infer<typeof styleReferenceSchema>;
+
 export const artDirectionPresetSchema = z.object({
   id: z.string().min(1),
   name: z.string().trim().min(1).max(200),
   isDefault: z.boolean().default(false),
   artStyle: artStyleOptionSchema.default("Manhwa"),
   customStylePrompt: z.string().trim().max(4000).default(""),
+  styleReference: styleReferenceSchema.nullish(),
+  autoStyleReference: z.boolean().optional(),
   visualTone: z.string().trim().max(1000).default("Dark fantasy, progression fantasy, supernatural action"),
   colorDirection: z.string().trim().max(1000).default("Rich atmospheric palette, high contrast, muted shadows with vibrant magical accents"),
   lightingDirection: z.string().trim().max(1000).default("Low-key cinematic lighting, deep shadows, controlled highlights"),

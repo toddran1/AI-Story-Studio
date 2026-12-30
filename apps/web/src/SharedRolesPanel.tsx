@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "./api";
 
-type Holder = { id: string; name: string };
+type Holder = { id: string; name: string; originalName?: string };
 type Verification = { id: string; title: string; entityId: string | null; chapter?: number; summaryId?: string; sceneId: string };
-type Request = { title: string; slot: number; excerpt?: string };
+type Request = { title: string; slot: number; excerpt?: string; candidateEntityIds?: string[]; unavailableIdentity?: boolean };
 type SceneReview = { ineligibleEntityIds: string[]; sceneId: string; sceneAnchor: string; passage: string; requests: Request[]; chapter?: number; summaryId?: string; summaryTitle?: string; titles: string[]; unresolved: string[]; unsupported: { name: string; title: string }[]; bindings: Record<string, string>; suspectIds: string[]; suspectVersions: string[]; hasArtwork: boolean };
 type Review = { assignments: Verification[]; characters: Holder[]; labels: { label: string; holders: (Holder & { hasVisualProfile: boolean })[] }[]; scenes: SceneReview[] };
 
@@ -68,11 +68,14 @@ export function SharedRolesPanel({ slug }: { slug: string }) {
       <p>Verify the person referred to in each scene. If the passage gives no identity, choose Unnamed character.</p>
       {draft && <form key={JSON.stringify(draft)} onSubmit={event => void submit(event)}>
         <p><strong>Who is “{draft.request.title}”?</strong> · {draft.scene.chapter ? `Chapter ${draft.scene.chapter}` : draft.scene.summaryTitle} · {draft.scene.sceneId} · Cast member {draft.request.slot + 1}</p>
+        {draft.request.unavailableIdentity && <p>The linked character is unavailable. Restore the character or verify a replacement.</p>}
         <blockquote>{draft.request.excerpt ?? draft.scene.passage}</blockquote>
         <label>Character <select name="entityId" defaultValue="" autoFocus required>
           <option value="" disabled>Choose a character</option>
-          <option value="unnamed">Unnamed character</option>
-          {review.characters.filter(holder => !draft.scene.ineligibleEntityIds.includes(holder.id)).map(holder => <option key={holder.id} value={holder.id}>{holder.name}</option>)}
+          {!draft.request.candidateEntityIds && !draft.request.unavailableIdentity && <option value="unnamed">Unnamed character</option>}
+          {review.characters.filter(holder => !draft.scene.ineligibleEntityIds.includes(holder.id) &&
+            (!draft.request.candidateEntityIds || draft.request.candidateEntityIds.includes(holder.id))).map(holder =>
+            <option key={holder.id} value={holder.id}>{holder.name}{draft.request.candidateEntityIds && holder.originalName ? ` · ${holder.originalName}` : ""}</option>)}
         </select></label>
         <button className="button" disabled={busy}>Verify cast</button>
         <button type="button" className="button" disabled={busy} onClick={() => setDraft(undefined)}>Cancel</button>

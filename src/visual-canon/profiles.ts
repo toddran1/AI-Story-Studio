@@ -1,3 +1,4 @@
+import { referenceSheetGenerationSettings } from "../artwork/reference-sheet-settings.js";
 import { normalizeCharacterAppearance, REFERENCE_BASELINE_POLICY } from "./appearance-policy.js";
 import { referenceFigureRequirement } from "./figure-guidance.js";
 import { CHARACTER_DESIGN_GUIDANCE, CHARACTER_DESIGN_VERSION, characterDesignContext } from "./character-design.js";
@@ -555,9 +556,7 @@ export async function generateStyleSheet(
     model: story.artwork.model,
     prompt: sheetPrompt,
     negativePrompt: combinedNegativePrompt || undefined,
-    aspectRatio: story.artwork.aspectRatio,
-    quality: story.artwork.quality,
-    size: story.artwork.size,
+    ...referenceSheetGenerationSettings(story.artwork.provider, story.artwork.model, story.referenceSheets),
     outputFormat: story.artwork.outputFormat,
     referenceImages: identity.images.length ? [...identity.images, ...identity.equipment.map(item => item.image)] : undefined,
   });
@@ -608,7 +607,7 @@ export function referenceSheetTargetFingerprint(profile: VisualEntityProfile, st
   const form = profile.creatureForms?.find(item => item.id === scope.creatureFormId);
   const era = scope.appearanceEraId ? profile.appearanceEras?.find(item => item.id === scope.appearanceEraId) : form ? { ...form, startChapter: 1 } : undefined;
   const effective = effectiveVisualProfile(profile, era);
-  return fingerprint({ characterDesignVersion: profile.visualType === "character" ? CHARACTER_DESIGN_VERSION : undefined, castDesigns: profile.visualType === "character" ? castDesigns : undefined, entityId: profile.entityId, entityName: entity?.canonicalName, visualType: profile.visualType, sourceEvidence: profile.status !== "approved" && !era ? entity?.visualEvidence : undefined, scope: { appearanceEraId: scope.appearanceEraId, creatureFormId: scope.creatureFormId, promptOverride: scope.promptOverride, ...(scope.feedback?.trim() ? { feedback: scope.feedback.trim() } : {}) }, appearance: effective.appearance, visualPrompt: effective.visualPrompt, negativePrompt: effective.negativePrompt, character: effective.character, creature: effective.creature, location: effective.location, item: effective.item, direction, artwork: story.artwork, identityFingerprints });
+  return fingerprint({ characterDesignVersion: profile.visualType === "character" ? CHARACTER_DESIGN_VERSION : undefined, castDesigns: profile.visualType === "character" ? castDesigns : undefined, entityId: profile.entityId, entityName: entity?.canonicalName, visualType: profile.visualType, sourceEvidence: profile.status !== "approved" && !era ? entity?.visualEvidence : undefined, scope: { appearanceEraId: scope.appearanceEraId, creatureFormId: scope.creatureFormId, promptOverride: scope.promptOverride, ...(scope.feedback?.trim() ? { feedback: scope.feedback.trim() } : {}) }, appearance: effective.appearance, visualPrompt: effective.visualPrompt, negativePrompt: effective.negativePrompt, character: effective.character, creature: effective.creature, location: effective.location, item: effective.item, direction, artwork: { provider: story.artwork.provider, model: story.artwork.model, adultContent: story.artwork.adultContent, ...referenceSheetGenerationSettings(story.artwork.provider, story.artwork.model, story.referenceSheets) }, identityFingerprints });
 }
 
 export interface PreparedVisualCanonMerge {

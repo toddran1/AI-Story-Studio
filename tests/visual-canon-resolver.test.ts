@@ -15,6 +15,54 @@ describe("Visual Canon Prompt Resolver", () => {
   let bible: StoryBible;
   const artDirection = createDefaultArtDirection("cinematic manhwa digital art").presets[0];
 
+  it.each([true, false])("excludes an off-screen identity from visual grounding (structured evidence: %s)", structured => {
+    const canonicalEntities = [
+      canonicalEntitySchema.parse({ id: entityId1, canonicalName: "Asher Sterling", aliases: ["Asher"], type: "character", firstAppearance: 1, lastKnownAppearance: 1 }),
+      canonicalEntitySchema.parse({ id: entityId2, canonicalName: "Seraphina", type: "character", firstAppearance: 1, lastKnownAppearance: 1 }),
+    ];
+    const scene: Scene = {
+      id: "scene-010", startSeconds: 0, endSeconds: 5, summary: "Asher leaves while Seraphina watches.",
+      visualPrompt: "Seraphina watches the alley exit. Keep Asher off-frame.", importance: "standard",
+      characters: ["Seraphina"], entityIds: [entityId1, entityId2],
+      artwork: { status: "pending", review: "unreviewed", versions: [] },
+      castPresence: structured ? [{ character: "Asher Sterling", status: "off_screen", evidence: "Asher left." }] : undefined,
+      sequence: { id: "alley", beat: "reaction", geography: "Exit opposite the brick wall", positions: [] },
+    };
+    const resolved = resolveVisualCanonPrompt({ scene, story, bible: { ...emptyStoryBible(), canonicalEntities }, artDirection, visualProfiles: {} });
+    expect(resolved.hasOffscreenCast).toBe(true);
+    expect(resolved.resolvedEntities.map(entity => entity.entityId)).not.toContain(entityId1);
+    expect(resolved.shotBrief).toContain("Exit opposite the brick wall");
+  });
+
+  it.each(["The students watch.", "The survivors gather.", "A group of trainees crosses the courtyard.", "The guards hold the entrance."])(
+    "adds uniform-aware crowd direction for %s", visualPrompt => {
+      const scene: Scene = {
+        id: "scene-001", startSeconds: 0, endSeconds: 5, summary: "The scene continues.",
+        visualPrompt, importance: "standard", characters: [], entityIds: [],
+        artwork: { status: "pending", review: "unreviewed", versions: [] },
+      };
+      const result = resolveVisualCanonPrompt({ scene, story, bible: emptyStoryBible(), artDirection, visualProfiles: {} });
+      expect(result.prompt).toContain("CROWD IDENTITY:");
+      expect(result.prompt).toContain("preserve its required colors, insignia, and garments");
+      expect(result.prompt).toContain("vary any permitted fit, layers, and styling");
+      expect(result.prompt).toContain("Reserve a named character’s distinctive outfit combination");
+    },
+  );
+
+  it("allows only the required in-world display text when a shot specifies it", () => {
+    const scene: Scene = {
+      id: "scene-001", startSeconds: 0, endSeconds: 5, summary: "Asher checks the time.",
+      visualPrompt: "A close view of the phone.", importance: "standard", characters: [], entityIds: [],
+      artwork: { status: "pending", review: "unreviewed", versions: [] },
+      requiredText: { text: "23:57", surface: "the phone screen" },
+    };
+    const resolve = (input: Scene) => resolveVisualCanonPrompt({ scene: input, story, bible: emptyStoryBible(), artDirection, visualProfiles: {} });
+    const result = resolve(scene);
+    expect(result.shotBrief).toContain('Show "23:57" legibly and upright on the phone screen');
+    expect(result.prompt).toContain("Show only the specified in-world text.");
+    expect(resolve({ ...scene, requiredText: undefined }).prompt).toContain("No text, captions, speech bubbles, logos, or watermarks.");
+  });
+
   it("includes the setup through the selected shot and excludes the following reaction", () => {
     const scene: Scene = {
       startSeconds: 0, endSeconds: 10, importance: "standard", artwork: { status: "pending", review: "unreviewed", versions: [] },

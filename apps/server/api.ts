@@ -1,3 +1,5 @@
+import { selectChapterRange } from "../../src/batch/range.js";
+import { loadImportedChapters } from "../../src/source/importer.js";
 import { queueActivity } from "./activity-jobs.js";
 import { usageCsv } from "../../src/cost/export.js";
 import { subscriptionProcessing } from "../../src/cost/subscription-processing.js";
@@ -18,15 +20,15 @@ import { backgroundMusicSettingsSchema } from "../../src/music/types.js";
 import { chapterMusicExportPath, chapterMusicExportManifestSchema } from "../../src/music/chapter-export.js";
 import { atomicWriteJson } from "../../src/storage/atomic-write.js";
 import { withStoryLock, StoryLockConflictError } from "../../src/storage/story-lock.js";
-import { getAudioDashboard, getAudioSummary, getAudioChapterPage, getCanonicalEntitiesPage, getCanonicalEntityAudit, getCanonicalEntityDetail, getCanonicalEntityHistory, getCanonicalEntityUsage, getChapter, getChapterPage, getContinuityReview, getContinuityPage, getContinuitySummary, getMinorReferencesPage, getOutputsLibrary, getOutputsSummary, getOutputsPage, outputGroupSchema, getQaDashboard, getQaPage, getQaSummary, qaStatusFilterSchema, getScenesDashboard, getScenesIndex, getScenesIndexRow, getScenesChapter, getStoryBibleView, getStoryDashboard, getProductionStatus, getStoryOverview, getSummariesContext, getStoryBibleHealth, getStoryBibleReview, getStoryBibleReviewSummary, getSuppressedCanonicalEntities, getVideoDashboard, getVideoSummary, getVideoChapterPage, listStories, updateStorySettings, chapterFilterSchema, entityReadinessFilterSchema, bibleReviewKindSchema, bibleReviewStatusSchema } from "./catalog.js";
+import { getAudioDashboard, getAudioSummary, getAudioChapterPage, getCanonicalEntitiesPage, getCanonicalEntityAudit, getCanonicalEntityDetail, getCanonicalEntityHistory, getCanonicalEntityUsage, getChapter, getChapterPage, requireChapterMediaPaths, getContinuityReview, getContinuityPage, getContinuitySummary, getMinorReferencesPage, getOutputsLibrary, getOutputsSummary, getOutputsPage, outputGroupSchema, getQaDashboard, getQaPage, getQaSummary, qaStatusFilterSchema, getScenesDashboard, getScenesIndex, getScenesIndexRow, getScenesChapter, getStoryBibleView, getStoryDashboard, getProductionStatus, getStoryOverview, getSummariesContext, getStoryBibleHealth, getStoryBibleReview, getStoryBibleReviewSummary, getSuppressedCanonicalEntities, getVideoDashboard, getVideoSummary, getVideoChapterPage, listStories, updateStorySettings, chapterFilterSchema, entityReadinessFilterSchema, bibleReviewKindSchema, bibleReviewStatusSchema } from "./catalog.js";
 import { isActivityUpdate, JobConflictError } from "./job-manager.js";
 import { listJobErrors } from "./job-error-history.js";
 import { StudioOperations } from "./operations.js";
 import { exportPaths, mediaDownloadName, padChapterNumber, previewPaths, rangeMediaDownloadName, sanitizeFilenamePart, sceneImagePath, sceneVersionImagePath, storyPaths, videoExportPaths, visualProfileRefPath, voicePreviewPaths } from "../../src/storage/paths.js";
 import { SceneManifest, sceneManifestSchema } from "../../src/scenes/types.js";
 import { sceneRegenerationModeSchema } from "../../src/scenes/regeneration.js";
-import { bestProductionAsset } from "../../src/artwork/generator.js";
-import { readJsonIfExists } from "../../src/storage/story-files.js";
+import { bestProductionAsset, validPngFingerprint } from "../../src/artwork/generator.js";
+import { readJsonIfExists, readTextIfExists } from "../../src/storage/story-files.js";
 import { BatchValidationError, ConfigurationError, ProviderError, SceneError, StorageError } from "../../src/pipeline/errors.js";
 import { SummaryArtifactNotFoundError } from "../../src/summaries/visuals.js";
 import { SummarySceneProposalConflictError } from "../../src/summaries/media.js";
@@ -147,6 +149,8 @@ export function createApiHandler(operations: StudioOperations) {
 
       const jobMatch = /^\/api\/jobs\/([a-f0-9-]+)$/.exec(url.pathname);
       if (jobMatch && request.method === "GET") { const job = operations.jobs.get(jobMatch[1]!); if (!job) return send(response, 404, { error: "Job not found" }); return send(response, 200, publicJob(job, operations.root)); }
+      const artworkResumeMatch = /^\/api\/jobs\/([a-f0-9-]+)\/resume-artwork$/.exec(url.pathname);
+      if (artworkResumeMatch && request.method === "POST") return send(response, 202, publicJob(await operations.resumeBatchArtwork(artworkResumeMatch[1]!, await jsonBody(request)), operations.root));
       const retryMatch = /^\/api\/jobs\/([a-f0-9-]+)\/retry$/.exec(url.pathname);
       if (retryMatch && request.method === "POST") return send(response, 202, publicJob(await operations.retryJob(retryMatch[1]!), operations.root));
       const cancelMatch = /^\/api\/jobs\/([a-f0-9-]+)\/cancel$/.exec(url.pathname);
@@ -210,7 +214,7 @@ export function createApiHandler(operations: StudioOperations) {
       if (summariesMatch && request.method === "GET") return send(response, 200, await operations.listSummaryPage(summariesMatch[1]!, { query: optionalString(url.searchParams.get("q")), type: optionalString(url.searchParams.get("type")), status: optionalString(url.searchParams.get("status")), sort: z.enum(["coverage", "created", "updated"]).default("updated").parse(url.searchParams.get("sort") ?? undefined), page: integerParam(url.searchParams.get("page"), 1), pageSize: integerParam(url.searchParams.get("pageSize"), 25) }));
       if (summariesMatch && request.method === "POST") return send(response, 202, operations.startSummary(summariesMatch[1]!, await jsonBody(request)));
       const summaryMatch = /^\/api\/stories\/([a-z0-9-]+)\/summaries\/(sum_[a-f0-9-]{36})$/.exec(url.pathname);
-      if (summaryMatch && request.method === "GET") { const startedAt = Date.now(); const summary = await operations.getSummary(summaryMatch[1]!, summaryMatch[2]!); logger.debug({ event: "summary.detail", story: summaryMatch[1], summaryId: summaryMatch[2], durationMs: Date.now() - startedAt }); return send(response, 200, { summary }); }
+      if (summaryMatch && request.method === "GET") { const startedAt = Date.now(); const summary = url.searchParams.get("view") === "text" ? await operations.getStoredSummary(summaryMatch[1]!, summaryMatch[2]!) : await operations.getSummary(summaryMatch[1]!, summaryMatch[2]!); logger.debug({ event: "summary.detail", story: summaryMatch[1], summaryId: summaryMatch[2], durationMs: Date.now() - startedAt }); return send(response, 200, { summary }); }
       if (summaryMatch && request.method === "PUT") return send(response, 200, { summary: await operations.updateSummary(summaryMatch[1]!, summaryMatch[2]!, await jsonBody(request)) });
       if (summaryMatch && request.method === "DELETE") { await jsonBody(request); return send(response, 200, await operations.deleteSummary(summaryMatch[1]!, summaryMatch[2]!)); }
       const summarySpeechMatch = /^\/api\/stories\/([a-z0-9-]+)\/summaries\/(sum_[a-f0-9-]{36})\/spoken-text$/.exec(url.pathname);
@@ -295,6 +299,8 @@ export function createApiHandler(operations: StudioOperations) {
       if (markCurrentMatch && request.method === "POST") return send(response, 200, await operations.markStagesCurrent(markCurrentMatch[1]!, await jsonBody(request)));
       const stagePlanMatch = /^\/api\/stories\/([a-z0-9-]+)\/stages\/plan$/.exec(url.pathname);
       if (stagePlanMatch && request.method === "POST") return send(response, 200, await operations.planStageExecution(stagePlanMatch[1]!, await jsonBody(request)));
+      const batchArtworkPreflightMatch = /^\/api\/stories\/([a-z0-9-]+)\/stages\/artwork-preflight$/.exec(url.pathname);
+      if (batchArtworkPreflightMatch && request.method === "POST") return send(response, 200, await operations.inspectBatchArtworkPreflight(batchArtworkPreflightMatch[1]!, await jsonBody(request)));
       const stageRunMatch = /^\/api\/stories\/([a-z0-9-]+)\/stages\/run$/.exec(url.pathname);
       if (stageRunMatch && request.method === "POST") {
         const result = await operations.startStageExecution(stageRunMatch[1]!, await jsonBody(request));
@@ -339,10 +345,10 @@ export function createApiHandler(operations: StudioOperations) {
         return sendFile(request, response, paths.output, kind === "audio" ? "audio/mpeg" : "video/mp4", { downloadName: `${slug}-${chapter}-${kind}-${edition}.${format}` });
       }
       if (audioMatch && request.method === "GET") {
-        const chapterNumber = chapterParam(audioMatch[2]!); const chapter = await getChapter(operations.root, audioMatch[1]!, chapterNumber);
-        if (!chapter.audioAvailable) return send(response, 404, { error: "Chapter audio was not found" });
-        const paths = storyPaths(operations.root, audioMatch[1]!, chapterNumber);
+        const chapterNumber = chapterParam(audioMatch[2]!);
+        const paths = await requireChapterMediaPaths(operations.root, audioMatch[1]!, chapterNumber);
         const audioFile = (await exists(paths.audio)) ? paths.audio : paths.audioRaw;
+        if (audioFile === paths.audioRaw && !(await exists(audioFile))) return send(response, 404, { error: "Chapter audio was not found" });
         const downloadName = url.searchParams.get("download") === "1" ? mediaDownloadName(audioMatch[1]!, chapterNumber, "mp3") : undefined;
         return sendFile(request, response, audioFile, "audio/mpeg", { downloadName });
       }
@@ -367,9 +373,9 @@ export function createApiHandler(operations: StudioOperations) {
       }
       const subtitleFileMatch = /^\/api\/stories\/([a-z0-9-]+)\/chapters\/(\d+)\/subtitles\.(srt|vtt)$/.exec(url.pathname);
       if (subtitleFileMatch && request.method === "GET") {
-        const chapterNumber = chapterParam(subtitleFileMatch[2]!); const chapter = await getChapter(operations.root, subtitleFileMatch[1]!, chapterNumber);
-        if (!chapter.subtitles) return send(response, 404, { error: "Chapter subtitles were not found" });
-        const paths = storyPaths(operations.root, subtitleFileMatch[1]!, chapterNumber);
+        const chapterNumber = chapterParam(subtitleFileMatch[2]!);
+        const paths = await requireChapterMediaPaths(operations.root, subtitleFileMatch[1]!, chapterNumber);
+        if (!(await readTextIfExists(paths.subtitlesVtt))) return send(response, 404, { error: "Chapter subtitles were not found" });
         const ext = subtitleFileMatch[3] as "srt" | "vtt";
         const downloadName = url.searchParams.get("download") === "1" ? mediaDownloadName(subtitleFileMatch[1]!, chapterNumber, ext) : undefined;
         return sendFile(request, response, ext === "srt" ? paths.subtitlesSrt : paths.subtitlesVtt, ext === "srt" ? "application/x-subrip" : "text/vtt; charset=utf-8", { downloadName });
@@ -380,10 +386,11 @@ export function createApiHandler(operations: StudioOperations) {
       if (subtitleResetMatch && request.method === "POST") return send(response, 200, await operations.resetSubtitles(subtitleResetMatch[1]!, chapterParam(subtitleResetMatch[2]!)));
       const chapterVideoMatch = /^\/api\/stories\/([a-z0-9-]+)\/chapters\/(\d+)\/video$/.exec(url.pathname);
       if (chapterVideoMatch && request.method === "GET") {
-        const chapterNumber = chapterParam(chapterVideoMatch[2]!); const chapter = await getChapter(operations.root, chapterVideoMatch[1]!, chapterNumber);
-        if (!chapter.videoUrl) return send(response, 404, { error: "Chapter video was not found" });
+        const chapterNumber = chapterParam(chapterVideoMatch[2]!);
+        const paths = await requireChapterMediaPaths(operations.root, chapterVideoMatch[1]!, chapterNumber);
+        if (!(await exists(paths.video))) return send(response, 404, { error: "Chapter video was not found" });
         const downloadName = url.searchParams.get("download") === "1" ? mediaDownloadName(chapterVideoMatch[1]!, chapterNumber, "mp4") : undefined;
-        return sendFile(request, response, storyPaths(operations.root, chapterVideoMatch[1]!, chapterNumber).video, "video/mp4", { downloadName });
+        return sendFile(request, response, paths.video, "video/mp4", { downloadName });
       }
       const sceneImageMatch = /^\/api\/stories\/([a-z0-9-]+)\/chapters\/(\d+)\/scenes\/(scene-\d{3})\.png$/.exec(url.pathname);
       if (sceneImageMatch && request.method === "GET") { const chapterNumber = chapterParam(sceneImageMatch[2]!); const raw = await readJsonIfExists<SceneManifest>(storyPaths(operations.root, sceneImageMatch[1]!, chapterNumber).scenesManifest); const manifest = raw ? sceneManifestSchema.safeParse(raw) : undefined; const scene = manifest?.success ? manifest.data.scenes.find((item) => item.id === sceneImageMatch[3]) : undefined; if (!scene || scene.artwork.status !== "complete") return send(response, 404, { error: "Scene artwork was not found" }); return sendFile(request, response, sceneImagePath(operations.root, sceneImageMatch[1]!, chapterNumber, sceneImageMatch[3]!), "image/png"); }
@@ -462,6 +469,52 @@ export function createApiHandler(operations: StudioOperations) {
       if (videoDashboardMatch && request.method === "GET") return send(response, 200, await getVideoDashboard(operations.root, videoDashboardMatch[1]!));
       const scenesIndexMatch = /^\/api\/stories\/([a-z0-9-]+)\/scenes\/index$/.exec(url.pathname);
       if (scenesIndexMatch && request.method === "GET") return send(response, 200, await getScenesIndex(operations.root, scenesIndexMatch[1]!));
+      const videoArtworkApproveMatch = /^\/api\/stories\/([a-z0-9-]+)\/video\/artwork-review\/approve$/.exec(url.pathname);
+      if (videoArtworkApproveMatch && request.method === "POST") {
+        try {
+          return send(response, 200, await operations.approveVideoArtwork(videoArtworkApproveMatch[1]!, await jsonBody(request)));
+        } catch (error) {
+          if (statusFor(error) !== 409) throw error;
+          return send(response, 409, { code: "ARTWORK_APPROVAL_BUSY", error: "Another job is using the selected chapters. Wait for it to finish, then retry approval." });
+        }
+      }
+      const videoArtworkReviewMatch = /^\/api\/stories\/([a-z0-9-]+)\/video\/artwork-review$/.exec(url.pathname);
+      if (videoArtworkReviewMatch && request.method === "POST") {
+        const chapterNumber = z.number().int().positive().safe();
+        const selection = z.union([
+          z.object({ chapters: z.array(chapterNumber).min(1).max(2_000) }).strict(),
+          z.object({ from: chapterNumber.optional(), to: chapterNumber.optional() }).strict(),
+        ]).parse(await jsonBody(request));
+        const slug = videoArtworkReviewMatch[1]!;
+        const chapters = "chapters" in selection ? selection.chapters : selectChapterRange(
+          (await loadImportedChapters(operations.root, slug)).chapters, selection.from, selection.to,
+        ).map(item => item.chapter);
+        const result = [];
+        for (const chapter of [...new Set(chapters)].sort((a, b) => a - b)) {
+          const raw = await readJsonIfExists(storyPaths(operations.root, slug, chapter).scenesManifest);
+          const manifest = sceneManifestSchema.safeParse(raw);
+          if (!manifest.success) continue;
+          const scenes = [];
+          for (const scene of manifest.data.scenes) {
+            const { artwork } = scene;
+            if (scene.disabled || artwork.review === "approved") continue;
+            const latest = artwork.versions.reduce<(typeof artwork.versions)[number] | undefined>(
+              (newest, version) => !newest || version.versionNumber > newest.versionNumber ? version : newest, undefined,
+            );
+            if (!latest && artwork.review === "unreviewed" && !artwork.imageFingerprint) continue;
+            const canonical = sceneImagePath(operations.root, slug, chapter, scene.id);
+            const expected = latest?.imageFingerprint ?? artwork.imageFingerprint;
+            const original = latest ? sceneVersionImagePath(operations.root, slug, chapter, scene.id, latest.versionNumber) : canonical;
+            const originalFingerprint = expected ? await validPngFingerprint(original) : undefined;
+            const candidateMatches = Boolean(expected && (originalFingerprint === expected ||
+              (!originalFingerprint && latest && !await exists(original) && await validPngFingerprint(canonical) === expected)));
+            const canApprove = candidateMatches && (Boolean(latest) || artwork.status === "complete");
+            scenes.push({ id: scene.id, review: artwork.review, versionId: latest?.id, canApprove });
+          }
+          if (scenes.length) result.push({ chapter, scenes });
+        }
+        return send(response, 200, result);
+      }
       const scenesIndexRowMatch = /^\/api\/stories\/([a-z0-9-]+)\/scenes\/index\/(\d+)$/.exec(url.pathname);
       if (scenesIndexRowMatch && request.method === "GET") return send(response, 200, await getScenesIndexRow(operations.root, scenesIndexRowMatch[1]!, chapterParam(scenesIndexRowMatch[2]!)));
       const scenesChapterMatch = /^\/api\/stories\/([a-z0-9-]+)\/scenes\/(\d+)$/.exec(url.pathname);
@@ -844,6 +897,10 @@ export function createApiHandler(operations: StudioOperations) {
       if (scenesJobMatch && request.method === "POST") return send(response, 202, operations.startScenes(scenesJobMatch[1]!, await jsonBody(request)));
       const artworkJobMatch = /^\/api\/stories\/([a-z0-9-]+)\/jobs\/artwork$/.exec(url.pathname);
       if (artworkJobMatch && request.method === "POST") return send(response, 202, operations.startArtwork(artworkJobMatch[1]!, await jsonBody(request)));
+      const profileAutoApprovalMatch = /^\/api\/stories\/([a-z0-9-]+)\/jobs\/visual-profile-auto-approval$/.exec(url.pathname);
+      if (profileAutoApprovalMatch && request.method === "POST") return send(response, 202, await operations.startVisualProfileAutoApproval(profileAutoApprovalMatch[1]!, await jsonBody(request)));
+      const sceneReferenceTasksMatch = /^\/api\/stories\/([a-z0-9-]+)\/artwork\/reference-tasks$/.exec(url.pathname);
+      if (sceneReferenceTasksMatch && request.method === "POST") return send(response, 200, await operations.inspectSceneReferenceTasks(sceneReferenceTasksMatch[1]!, await jsonBody(request)));
       const artworkPreflightMatch = /^\/api\/stories\/([a-z0-9-]+)\/artwork\/visual-preflight$/.exec(url.pathname);
       if (artworkPreflightMatch && request.method === "POST") return send(response, 200, await operations.inspectArtworkVisualPreflight(artworkPreflightMatch[1]!, await jsonBody(request)));
       const visualProfilePolicyMatch = /^\/api\/stories\/([a-z0-9-]+)\/visual-profiles\/(ent_[a-f0-9]{24})\/policy$/.exec(url.pathname);

@@ -40,7 +40,7 @@ async function fixture() {
   const profile = visualProfileSchema.parse({ id: "goblin", entityId: id, visualType: "creature", creatureIdentity: "template", status: "approved", appearance: "Living green goblin", creature: { anatomy: "Green living flesh" }, createdAt: now, updatedAt: now, creatureForms: [{ id: "zombie", name: "Zombie", state: "zombie", status: "draft", appearance: "Gray rotting goblin", referenceIds: [] }, { id: "skeleton", name: "Skeleton", state: "skeleton", status: "draft", appearance: "Bare skeleton goblin without flesh", referenceIds: [] }] });
   await saveVisualProfiles(root, story.slug, { [id]: profile });
   const base = await addVisualReferenceImage(root, story.slug, id, { data: PNG, role: "primary_reference", source: "uploaded", approved: true });
-  const scene = sceneSchema.parse({ id: "scene-001", startSeconds: 0, endSeconds: 10, summary: "Goblins rose", visualPrompt: "Two zombie goblins", creatureGroups: [{ id: "g", entity: id, label: "Zombie goblins", state: "zombie", count: 2, formId: "zombie", appearance: "Gray rotten flesh" }], artwork: { status: "complete", review: "approved", approvedVersionId: "v1", versions: [{ id: "v1", versionNumber: 1, sceneId: "scene-001", imagePath: "scene-001-v1.png", imageFingerprint: "old", prompt: "Old", promptFingerprint: "old", createdAt: now, provider: "openai", model: story.artwork.model, review: "approved" }] } });
+  const scene = sceneSchema.parse({ id: "scene-001", startSeconds: 0, endSeconds: 10, summary: "Goblins rose", visualPrompt: "Two zombie goblins", creatureGroups: [{ id: "g", entity: id, label: "Zombie goblins", state: "zombie", count: 2, formId: "zombie", appearance: "Gray rotten flesh" }], artwork: { status: "complete", review: "approved", approvedVersionId: "v1", versions: [{ id: "v1", versionNumber: 1, sceneId: "scene-001", imagePath: "scene-001-v1.png", imageFingerprint: fingerprint(PNG.toString("base64")), prompt: "Old", promptFingerprint: "old", createdAt: now, provider: "openai", model: story.artwork.model, review: "approved" }] } });
   const manifest = sceneManifestSchema.parse({ chapter: 1, version: 1, durationSeconds: 10, planningFingerprint: "fixture", planner: { provider: "openai", model: "fake", promptVersion: "fake" }, createdAt: now, updatedAt: now, scenes: [scene] });
   await atomicWriteJson(paths.scenesManifest, manifest); await atomicWrite(sceneVersionImagePath(root, story.slug, 1, scene.id, 1), PNG);
   await atomicWriteJson(paths.chapterMeta, chapterSchema.parse({ storyId: story.id, chapter: 1, title: "Goblins", sourceLanguage: "zh-CN", outputLanguage: "en-US", counts: { originalCharacters: 0, englishWords: 0, narrationWords: 0 }, createdAt: now, updatedAt: now, stages: Object.fromEntries(["ingestion", "translation", "narration", "storyBible", "tts"].map(stage => [stage, { status: "pending" }])) }));
@@ -51,6 +51,24 @@ async function finish(operations: StudioOperations, jobId: string) {
 }
 
 describe("visual workflow generation", () => {
+  it("generates and approves only the requested creature form and reuses its sheet", async () => {
+    const f = await fixture();
+    try {
+      const image = new Images();
+      const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, { image });
+      const selection = [{ entityId: id, scopes: [{ kind: "form", id: "zombie", state: "zombie" }] }];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const started = await operations.startVisualProfileAutoApproval(f.story.slug, selection);
+        const job = await finish(operations, started.id);
+        expect(job.result).toEqual({ status: "completed", outcomes: [{ label: "Goblin · zombie" }] });
+      }
+      const profile = (await loadVisualProfiles(f.root, f.story.slug))[id]!;
+      expect(profile.creatureForms?.find(form => form.id === "zombie")?.status).toBe("approved");
+      expect(profile.creatureForms?.find(form => form.id === "skeleton")?.status).toBe("draft");
+      expect(image.requests).toHaveLength(1);
+    } finally { await rm(f.root, { recursive: true, force: true }); }
+  });
+
   it("resumes review of a saved chapter frame without buying another initial image", async () => {
     const f = await fixture();
     try {
@@ -203,6 +221,8 @@ describe("visual workflow generation", () => {
       await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
       const original = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAAAAADmVT4XAAAA80lEQVR4nO3O5yKCAQBA0S9FiRRSUpKIFDJSaWrIysrKlqyGVIjSePUew597nuAIgqhLLOnukcp65X39igGlanBoWD2i0Y7qxvSGceOEadI8NW2ZmbXO2ezzC4uOpeWVVeeay+1Z9/r8gWBoIxyJxjbjW9s7u3uJ/YPDo+PkyenZ+UXq8ur65vbu/iH9mHl6fnl9y+byhffiR6lc+fz6rv781up/jWarLRAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIE/jvQAd3A4OI6M1YOAAAAAElFTkSuQmCC", "base64");
       await atomicWrite(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1), original);
+      f.manifest.scenes[0]!.artwork.versions[0]!.imageFingerprint = fingerprint(original.toString("base64"));
+      await atomicWriteJson(f.paths.scenesManifest, f.manifest);
       let rechecked = false;
       const llm: LLMProvider = {
         name: "openai", supportsImageInputs: true,
@@ -238,7 +258,7 @@ describe("visual workflow generation", () => {
   it("runs an advisory image check, reuses it, flags changed artwork and never changes approval", async () => {
     const f = await fixture(); try {
       f.profile.creatureForms![0]!.status = "approved"; await saveVisualProfiles(f.root, f.story.slug, { [id]: f.profile });
-      const response = visualCheckResponseSchema.parse({ summary: "Count needs review", crowdDiversity: { status: "not_applicable", observation: "No extras" }, identity: { status: "match", observation: "Goblin shapes" }, creatureForm: { status: "match", observation: "Rotting flesh" }, count: { status: "mismatch", observation: "Only one goblin is visible" }, signatureFeatures: { status: "uncertain", observation: "Too small to see" }, composition: { status: "match", observation: "Clear scene" } });
+      const response = visualCheckResponseSchema.parse({ summary: "Count needs review", crowdDiversity: { status: "not_applicable", observation: "No extras" }, identity: { status: "match", observation: "Goblin shapes" }, creatureForm: { status: "match", observation: "Rotting flesh" }, count: { status: "mismatch", impact: "blocking", requirement: "Two goblins visible.", defectKey: "missing-goblin", observation: "Only one goblin is visible" }, signatureFeatures: { status: "uncertain", observation: "Too small to see" }, composition: { status: "match", observation: "Clear scene" } });
       const requests: any[] = [];
       const llm: LLMProvider = { name: "openai", supportsImageInputs: true, async validateConfiguration() {}, async generateText() { throw new Error("Not used"); }, async generateStructured(request) { requests.push(request); return { value: request.schema.parse(response) }; } };
       const operations = new StudioOperations(f.root, loadEnvironment({}), undefined, { llm: new LLMRouter(new Map([["openai", llm]])) });
@@ -272,6 +292,9 @@ describe("visual workflow generation", () => {
       expect(requests[1].images[0].data).toEqual(PNG);
       await atomicWrite(sceneVersionImagePath(f.root, f.story.slug, 1, f.scene.id, 1), PNG2);
       expect((await operations.getArtworkVisualCheck(f.story.slug, input.target)).stale).toBe(true);
+      const damagedCheck = await operations.startArtworkVisualCheck(f.story.slug, input);
+      expect((await finish(operations, damagedCheck.id)).status).toBe("failed");
+      expect(requests).toHaveLength(2);
       const manifest = sceneManifestSchema.parse(JSON.parse(await readFile(f.paths.scenesManifest, "utf8"))); expect(manifest.scenes[0]?.artwork.approvedVersionId).toBe("v1"); expect(manifest.scenes[0]?.artwork.review).toBe("approved");
     } finally { await rm(f.root, { recursive: true, force: true }); }
   });
@@ -357,7 +380,7 @@ describe("visual workflow generation", () => {
           const findings = Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [
             category, { status: "match", observation: "Matches visible evidence." },
           ]));
-          if (checks === 1) findings[category] = { status: "mismatch", observation };
+          if (checks === 1) Object.assign(findings[category]!, { status: "mismatch", impact: "blocking", requirement: "The scene requires this visible detail.", defectKey: `fixture-${category.toLowerCase()}`, observation });
           return { value: request.schema.parse({ summary: "Crowd identity review", ...findings }) };
         },
       };
@@ -367,7 +390,7 @@ describe("visual workflow generation", () => {
       const job = await operations.startArtworkReviewAndRepair(f.story.slug, { target, sourceFingerprint, passingScore: 90, maxRepairs: 2 });
       const finished = await finish(operations, job.id);
       expect(finished.status, finished.error).toBe("completed");
-      expect(finished.result).toMatchObject({ outcome: "passed", versionId: "v2", repairs: 1, imageRequests: 1, attempts: [{ versionId: "v1", score: 91 }, { versionId: "v2", score: 100 }] });
+      expect(finished.result).toMatchObject({ outcome: "passed", versionId: "v2", repairs: 1, imageRequests: 1, attempts: [{ versionId: "v1", score: 92 }, { versionId: "v2", score: 100 }] });
       expect(checks).toBe(2);
       expect(images.requests).toHaveLength(1);
       expect(images.requests[0]?.prompt).toContain(observation);
@@ -641,7 +664,7 @@ describe("visual workflow generation", () => {
       delete f.manifest.scenes[0]!.artwork.approvedVersionId; f.manifest.scenes[0]!.artwork.review = "needs-regeneration"; f.manifest.scenes[0]!.artwork.versions[0]!.review = "unreviewed";
       await atomicWriteJson(f.paths.scenesManifest,f.manifest);
       let checks=0;
-      const llm: LLMProvider = { name:"openai",supportsImageInputs:true,async validateConfiguration(){},async generateText(){throw new Error("Not used");},async generateStructured(request){checks++;return {value:request.schema.parse({summary:"Sword should be absent",...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category=>[category,{status:category==="equipment"?"mismatch":"match",observation:category==="equipment"?"An extra sword is visible":"Matches"}]))})};} };
+      const llm: LLMProvider = { name:"openai",supportsImageInputs:true,async validateConfiguration(){},async generateText(){throw new Error("Not used");},async generateStructured(request){checks++;return {value:request.schema.parse({summary:"Sword should be absent",...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category=>[category,{status:category==="equipment"?"mismatch":"match",observation:category==="equipment"?"An extra sword is visible":"Matches",...(category==="equipment"?{impact:"blocking",requirement:"Keep the extra sword out of frame.",defectKey:"extra-sword"}:{})}]))})};} };
       const images = new Images(); const operations = new StudioOperations(f.root,loadEnvironment({}),undefined,{image:images,llm:new LLMRouter(new Map([["openai",llm]]))});
       const input={scope:{chapters:[1]},budgetUsd:5,maxRepairs:1}; const plan=await operations.planImageAutomation(f.story.slug,input);
       const job=await operations.startImageAutomation(f.story.slug,{...input,planFingerprint:plan.fingerprint}); const done=await finish(operations,job.id);

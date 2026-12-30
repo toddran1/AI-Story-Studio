@@ -387,7 +387,14 @@ describe("artwork continuity references", () => {
     await generateStoredArtwork({ root, story, chapter: 2, provider: images, sceneId: "scene-001" });
     const operations = new StudioOperations(root, env, new JobManager(), { llm: new LLMRouter(new Map()) });
     const manifest = sceneManifestSchema.parse(await readJsonIfExists(storyPaths(root, story.slug, 2).scenesManifest));
-    const previewInput = { chapter: 2, scene: manifest.scenes[0] };
+    const scene = manifest.scenes[0]!;
+    const previewInput = { chapter: 2, scene: { ...scene, artwork: {
+      ...scene.artwork,
+      versions: scene.artwork.versions.map(version => ({
+        ...version,
+        original: version.original && { width: version.original.width, height: version.original.height },
+      })),
+    } } };
     expect((await operations.previewSceneVisuals(story.slug, previewInput)).continuityReview?.artworkChanges).toEqual([]);
     await upsertVisualContinuityOverride({
       root, slug: story.slug, chapter: 1,

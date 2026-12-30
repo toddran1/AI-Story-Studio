@@ -148,6 +148,10 @@ describe("large story pages", () => {
     expect(calls.some((url) => url.endsWith("/video/summary"))).toBe(true);
     expect(calls.some((url) => url.includes("/video/chapters?page=1&pageSize=25"))).toBe(true);
     expect(container!.querySelector<HTMLSelectElement>(".video-console select")?.value).toBe("none");
+    expect(container!.querySelector(".video-actions .primary")?.textContent).toBe("Render individual videos");
+    expect(container!.querySelector(".video-summary-inserts")).toBeNull();
+    await act(async () => container!.querySelectorAll<HTMLInputElement>('[name="video-output"]')[1]?.click());
+    expect(container!.querySelector(".video-actions .primary")?.textContent).toBe("Build combined video");
     const select = container!.querySelector<HTMLSelectElement>('.video-summary-columns select')!;
     await act(async () => { select.value = "sum_12345678-1234-1234-1234-123456789abc"; select.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(container!.querySelector('.video-summary-columns ol')?.textContent).toContain("Opening recap");
@@ -179,8 +183,15 @@ describe("large story pages", () => {
     const index = { settings: { targetDurationSeconds: 20, minimumDurationSeconds: 10, maximumScenesPerChapter: 50 }, artwork: { provider: "openai", model: "fake", stylePrompt: "style", aspectRatio: "16:9", quality: "medium", size: "1536x1024", outputFormat: "png", outputResolution: "native", upscaling: "off", upscaler: "local-realesrgan", adultContent: false }, planner: { provider: "openai", model: "fake" }, videoSubtitleMode: "burn", selectedChapter: 1, chapters, counts: { chapters: 2, planned: 0, artworkReady: 0 } };
     vi.stubGlobal("fetch", vi.fn(async (url: string) => { calls.push(url); if (url.endsWith("/scenes/index")) return json(index); if (url.endsWith("/scenes/1")) return json({ selectedChapter: 1 }); if (url.endsWith("/scenes/2")) return json({ selectedChapter: 2 }); return json({}); }));
     await mount(<ScenesPage slug="test-story" onJob={() => undefined} />);
-    const chapterSelect = [...container!.querySelectorAll("select")].find((select) => [...select.options].some((option) => option.value === "2"))!;
-    await act(async () => { chapterSelect.value = "2"; chapterSelect.dispatchEvent(new Event("change", { bubbles: true })); });
+    const input = container!.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    await act(async () => { container!.querySelector<HTMLButtonElement>('[aria-label="Open chapter list"]')!.click(); });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const options = [...container!.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.map(option => option.textContent)).toEqual(["0002 · Chapter 2"]);
+    await act(async () => { options[0]!.click(); });
     expect(calls.filter((url) => url.endsWith("/scenes/index"))).toHaveLength(1);
     expect(calls.some((url) => url.endsWith("/scenes/2"))).toBe(true);
   });

@@ -9,8 +9,9 @@ import { ConfigurationError } from "../pipeline/errors.js";
 import type { Story } from "../domain/story.js";
 import { recheckChapterQa } from "../qa/review.js";
 import { planStoredScenes } from "../scenes/manifest.js";
-import { generateStoredArtwork } from "../artwork/generator.js";
+import { generateReviewedChapterArtwork } from "../artwork/chapter-review.js";
 import type { ImageGenerationRequest, ImageProvider } from "../artwork/provider.js";
+import { defaultImageModel } from "../artwork/providers.js";
 import { imageDimensions } from "../artwork/resolution.js";
 import { atomicWrite } from "../storage/atomic-write.js";
 import { fingerprint } from "../utils/hash.js";
@@ -18,8 +19,6 @@ import { storyPaths } from "../storage/paths.js";
 import { assertUsableTranslation } from "../translation/translator.js";
 import type { Chapter } from "../domain/chapter.js";
 import { readJsonIfExists } from "../storage/story-files.js";
-import { sceneManifestSchema } from "../scenes/types.js";
-import { inspectSceneArtwork } from "../studio/artifact-state.js";
 
 export type AgentStage = "translation" | "narration" | "qa" | "storyBible" | "continuity" | "scenePlanning" | "artwork";
 export type AgentRequest = {
@@ -35,15 +34,18 @@ export type Responses = Record<string, { file: string }>;
 export async function executeAgentStage(options: {
   root: string; runDir: string; story: Story; chapter: number; stage: AgentStage; inputPath: string;
   source?: Chapter["source"]; force?: boolean;
+  nativeImage?: { agent: "codex" | "antigravity"; model: string };
+  reviewModel?: string;
   responses: Responses; onRequest: (request: AgentRequest) => void;
 }) {
   const { root, runDir, story, chapter, stage } = options;
+  let awaitingResponse = false;
   async function exchange(kind: AgentRequest["kind"], request: LLMRequest | ImageGenerationRequest, schema?: z.ZodType, schemaName?: string) {
     const images = "prompt" in request ? request.referenceImages ?? [] : request.images ?? [];
     const refs = images.map((image) => ({ mimeType: image.mimeType, fingerprint: fingerprint(image.data.toString("base64")), ...("role" in image ? { role: image.role } : {}) }));
     const jsonSchema = schema ? z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) : undefined;
     const payload = "prompt" in request
-      ? { configuredModel: request.model, prompt: request.prompt, negativePrompt: request.negativePrompt, aspectRatio: request.aspectRatio, size: request.size, quality: request.quality }
+      ? { configuredModel: options.nativeImage?.model ?? "unknown", prompt: request.prompt, negativePrompt: request.negativePrompt, aspectRatio: request.aspectRatio, size: request.size, quality: request.quality }
       : { configuredModel: request.model, instructions: request.instructions, input: request.input, schema: jsonSchema, schemaName };
     const id = fingerprint({ kind, ...payload, references: refs });
     const response = options.responses[id];
@@ -67,6 +69,7 @@ export async function executeAgentStage(options: {
       await atomicWrite(path, image.data);
       references.push({ path, mimeType: image.mimeType, ...("role" in image ? { role: image.role } : {}) });
     }
+    awaitingResponse = true;
     options.onRequest({ id, kind, ...payload, references });
     throw new AwaitingAgentResponse("Waiting for a subscription agent response");
   }
@@ -80,21 +83,30 @@ export async function executeAgentStage(options: {
   if (stage === "qa") {
     await recheckChapterQa({ root, story, chapter, provider: llm, mode: "full" });
   } else if (stage === "scenePlanning") {
-    await planStoredScenes({ root, story, chapter, provider: llm, force: true });
+    await planStoredScenes({ root, story, chapter, provider: llm, automaticPacing: true, force: true,
+      replayCheckpointPath: join(runDir, "rebuild-checkpoint.json") });
   } else if (stage === "artwork") {
+    if (!options.nativeImage) throw new ConfigurationError("A native image platform is required for subscription artwork.");
+    const platform = options.nativeImage.agent === "codex" ? "openai" : "gemini";
+    // Use platform capabilities for prompt assembly while the replay request
+    // records the actual host-reported model, which may be unknown.
+    const artworkStory: Story = {
+      ...story,
+      artwork: { ...story.artwork, provider: platform, model: defaultImageModel(platform) },
+      pipeline: { ...story.pipeline, qa: { ...story.pipeline.qa, provider: platform, model: options.reviewModel ?? "unknown" } },
+    };
     const image: ImageProvider = {
-      name: story.artwork.provider, version: "subscription-agent-v1",
+      name: platform, version: `subscription-agent-v2:${options.nativeImage.model}`,
       async validateConfiguration() {},
       async generate(request) { const data = await exchange("image", request) as Buffer; return { data, mimeType: "image/png", ...imageDimensions(data) }; },
     };
-    const manifest = sceneManifestSchema.parse(await readJsonIfExists(storyPaths(root, story.slug, chapter).scenesManifest));
-    const sceneIds: string[] = [];
-    for (const scene of manifest.scenes) {
-      if (scene.disabled) continue;
-      const state = await inspectSceneArtwork(root, story.slug, chapter, scene.id, scene.artwork.imageFingerprint);
-      if (options.force || scene.artwork.status !== "complete" || state.availability !== "available") sceneIds.push(scene.id);
-    }
-    await generateStoredArtwork({ root, story, chapter, provider: image, force: true, sceneIds });
+    return generateReviewedChapterArtwork({
+      root, story: artworkStory, chapter, provider: image, qa: () => provider(platform), force: options.force, reuseApprovedArtwork: true,
+      stopped: () => awaitingResponse,
+      onReviewError(error) {
+        if (error instanceof z.ZodError || error instanceof SyntaxError) throw error;
+      },
+    });
   } else {
     const router = new LLMRouter(new Map(["openai", "gemini", "kimi"].map((name) => [name, provider(name as LLMProvider["name"])])));
     const pipeline = new ChapterPipeline(router, {

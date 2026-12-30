@@ -384,8 +384,9 @@ describe("Summary Job UX — JobConsole Component Rendering", () => {
     const html = renderToStaticMarkup(<JobConsole job={job} onUpdate={() => undefined} onClose={() => undefined} />);
     expect(html).toContain("Generating summary audio");
     expect(html).toContain("Mastering audio with background music");
-    expect(html).not.toContain('role="progressbar"');
-    expect(html).toContain('<div class="job-progress"><i></i><i></i><i></i><i></i><i></i></div>');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain("job-progress-indeterminate");
+    expect(html).not.toContain("aria-valuenow");
   });
 
   it("renders minimized strip with live stage detail and title", () => {

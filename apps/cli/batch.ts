@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { newStoryWithDefaults } from "../../src/studio/projects.js";
 import { resolve } from "node:path";
 import { loadEnvironment, resolveStudioRoot } from "../../src/config/env.js";
-import { defaultStory, loadStory } from "../../src/config/load-config.js";
+import { loadStory } from "../../src/config/load-config.js";
 import { createPipeline } from "../../src/pipeline/create-pipeline.js";
 import { ForceStage } from "../../src/pipeline/chapter-pipeline.js";
 import { atomicWriteJson } from "../../src/storage/atomic-write.js";
@@ -59,7 +60,7 @@ async function runBatch(args: Args, root: string) {
   const issues = discoveryIssues(report, args.allowGaps); if (issues.length) throw new BatchValidationError(`Batch validation failed before processing:\n- ${issues.join("\n- ")}`);
 
   const env = loadEnvironment(); const paths = storyPaths(root, args.story, selected[0]!.chapter);
-  const story = await exists(paths.storyConfig) ? await loadStory(paths.storyConfig) : defaultStory(args.story, env);
+  const story = await exists(paths.storyConfig) ? await loadStory(paths.storyConfig) : await newStoryWithDefaults(root, args.story, env);
   await atomicWriteJson(paths.storyConfig, story); await atomicWriteJson(paths.pipelineConfig, story.pipeline);
   const state = createBatchState({ root, story: args.story, inputDirectory: directory, chapters: selected,
     allowGaps: args.allowGaps, continueOnError: args.continueOnError, delayMs: args.delayMs, force: args.force });

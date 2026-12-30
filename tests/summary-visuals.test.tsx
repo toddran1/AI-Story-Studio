@@ -599,6 +599,7 @@ describe("summary visual production", () => {
         ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(category => [category, {
           status: category === (reviewStatus === "mismatch" ? "composition" : "identity") && !(resolveOnRecheck && request.schemaName === "artwork_focused_recheck") ? reviewStatus : "match",
           observation: category === "composition" ? "Remove the unwanted foreground figure." : "Matches.",
+          ...(category === "composition" && reviewStatus === "mismatch" ? { impact: "blocking", requirement: "Keep the foreground clear.", defectKey: "extra-figure" } : {}),
         }])),
       }) })),
     };

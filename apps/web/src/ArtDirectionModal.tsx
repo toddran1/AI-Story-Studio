@@ -53,6 +53,7 @@ export function ArtDirectionModal({
   const [artDirection, setArtDirection] = useState<StoryArtDirection | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [loading, setLoading] = useState(true);
+  const [styleReferenceDrafts, setStyleReferenceDrafts] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -103,7 +104,20 @@ export function ArtDirectionModal({
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateArtDirection(slug, artDirection);
+      const presets = artDirection.presets.map(preset => {
+        const draft = styleReferenceDrafts[preset.id]?.trim();
+        if (draft === undefined) return preset;
+        if (!draft) return { ...preset, styleReference: null };
+        const match = /^([1-9]\d*|sum_[a-f0-9-]{36})\/(scene-\d{3})\/v([1-9]\d*)$/.exec(draft);
+        if (!match || (!match[1]!.startsWith("sum_") && !Number.isSafeInteger(Number(match[1]))) || !Number.isSafeInteger(Number(match[3])))
+          throw new Error("Use chapter/scene/version or summary ID/scene/version, such as 4/scene-003/v8.");
+        return { ...preset, styleReference: {
+          ...(match[1]!.startsWith("sum_") ? { summaryId: match[1]! } : { chapter: Number(match[1]) }),
+          sceneId: match[2]!, versionNumber: Number(match[3]),
+        } };
+      });
+      const updated = await updateArtDirection(slug, { ...artDirection, presets });
+      setStyleReferenceDrafts({});
       setArtDirection(updated);
       onUpdated?.(updated);
     } catch (err) {
@@ -301,6 +315,25 @@ export function ArtDirectionModal({
                       ))}
                     </select>
                   </div>
+                </div>
+
+                <div className="form-row">
+                  <label htmlFor="art-direction-style-reference">Approved style reference</label>
+                  <input id="art-direction-style-reference" placeholder="4/scene-003/v8"
+                    value={styleReferenceDrafts[activePreset.id] ?? (activePreset.styleReference
+                      ? `${"chapter" in activePreset.styleReference ? activePreset.styleReference.chapter : activePreset.styleReference.summaryId}/${activePreset.styleReference.sceneId}/v${activePreset.styleReference.versionNumber}` : "")}
+                    onChange={event => setStyleReferenceDrafts(current => ({ ...current, [activePreset.id]: event.target.value }))}
+                  />
+                  <label>
+                    <input type="checkbox" checked={activePreset.autoStyleReference ?? false}
+                      onChange={event => handleUpdatePresetField("autoStyleReference", event.target.checked)} />
+                    Pick an approved frame automatically when blank
+                  </label>
+                  <button type="button" onClick={() => {
+                    setStyleReferenceDrafts(current => ({ ...current, [activePreset.id]: "" }));
+                    handleUpdatePresetField("autoStyleReference", false);
+                  }}>Remove reference</button>
+                  <small className="field-note">Enter a chapter number or summary ID, followed by the scene and version. Save to apply changes.</small>
                 </div>
 
                 <div className="form-row">

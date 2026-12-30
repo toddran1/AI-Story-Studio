@@ -7,6 +7,10 @@ import { fingerprint } from "../utils/hash.js";
 import { z } from "zod";
 import { sourceManifestSchema } from "../source/types.js";
 import { mapLimit } from "../utils/map-limit.js";
+import { styleReferenceSchema } from "../domain/art-direction.js";
+import { sceneManifestSchema } from "../scenes/types.js";
+import { approvedReferenceArtwork } from "../visual-canon/continuity.js";
+import { visualContinuityHandoffSchema } from "../visual-canon/continuity-state.js";
 
 const excluded = new Set(["agent-runs", "production-runs", "batches", "exports", "previews", "voice-previews", ".lock"]);
 export type FileMap = Record<string, string>;
@@ -16,12 +20,41 @@ export function safeRelative(path: string): string {
 }
 /** Text stages need canonical history, selected chapter artifacts, and retained sources,
  * never audio/image trees. Undefined scope preserves the legacy/media inventory. */
-export type TextInventoryScope = { chapters: number[] };
-export async function inventory(directory: string, scope?: TextInventoryScope): Promise<FileMap> {
+export type InventoryScope = { chapters: number[]; artwork?: true; artworkReviews?: true; scenePlanning?: true };
+export async function inventory(directory: string, scope?: InventoryScope): Promise<FileMap> {
   const names: string[] = [];
   const selected = new Set(scope?.chapters);
   const contextFiles = new Set(["chapter.json", "story-bible-update.json", "visual-evidence-backfill.json"]);
   const sourceFiles = new Set(["source/source.json"]);
+  const sceneNeighbors = scope?.scenePlanning
+    ? new Set(scope.chapters.flatMap(chapter => [chapter - 2, chapter - 1, chapter + 1, chapter + 2]))
+    : undefined;
+  const artworkFiles = new Set<string>();
+  const lastSelected = Math.max(...selected);
+  async function artworkJson(name: string): Promise<unknown> {
+    try {
+      const path = join(directory, name);
+      if ((await lstat(path)).isSymbolicLink()) throw new Error(`Agent processing rejects symlink: ${name}`);
+      return JSON.parse(await readFile(path, "utf8"));
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+  if (scope?.artwork) {
+    const direction = z.object({ presets: z.array(z.object({ styleReference: z.unknown().optional() })) })
+      .safeParse(await artworkJson("art-direction.json"));
+    for (const preset of direction.success ? direction.data.presets : []) {
+      const style = styleReferenceSchema.safeParse(preset.styleReference);
+      if (!style.success) continue;
+      const ref = style.data;
+      const filename = `${ref.sceneId}-v${ref.versionNumber}.png`;
+      artworkFiles.add("chapter" in ref
+        ? `chapters/${String(ref.chapter).padStart(4, "0")}/scenes/${filename}`
+        : `summaries/${ref.summaryId}/artwork/${filename}`);
+    }
+  }
+  const ancestorOf = (name: string, files: Set<string>) => [...files].some(file => file.startsWith(`${name}/`));
   if (scope) {
     try {
       for (const name of ["source", "source/source.json"]) {
@@ -38,16 +71,46 @@ export async function inventory(directory: string, scope?: TextInventoryScope): 
     if (parts[0] === "source") return isDirectory
       ? [...sourceFiles].some((file) => file.startsWith(`${name}/`)) : sourceFiles.has(name);
     if (parts[0] === "chapters") {
+      if (scope.scenePlanning && parts.length === 3 && !isDirectory) {
+        const chapter = Number(parts[1]);
+        const file = parts[2]!;
+        if (selected.has(chapter) && file === "audio.mp3") return true;
+        if (chapter < lastSelected && ["scenes.json", "visual-continuity.json", "visual-continuity-manual.json"].includes(file)) return true;
+        if (sceneNeighbors?.has(chapter) && ["narration.txt", "english.txt"].includes(file)) return true;
+      }
+      if (scope.artwork) {
+        const chapter = Number(parts[1]);
+        if (parts.length <= 2 && isDirectory) return parts.length === 1 || /^\d+$/.test(parts[1]!);
+        if (parts.length === 3 && !isDirectory && ["scenes.json", "visual-continuity.json", "visual-continuity-manual.json"].includes(parts[2]!)) return true;
+        if (parts[2] === "scenes") return selected.has(chapter)
+          ? (isDirectory ? parts.length === 3 : parts.length === 4 && (/^scene-\d{3}(?:-v\d+(?:-production)?)?\.png$/.test(parts[3]!) || Boolean(scope.artworkReviews && /^scene-\d{3}-v\d+\.png\.visual-check\.json$/.test(parts[3]!))))
+          : isDirectory ? ancestorOf(name, artworkFiles) : artworkFiles.has(name);
+      }
       if (isDirectory) return parts.length === 1 || (parts.length === 2 && /^\d+$/.test(parts[1]!));
       return parts.length === 3 && (selected.has(Number(parts[1]))
         ? /\.(json|txt)$/.test(parts[2]!) : contextFiles.has(parts[2]!));
     }
     if (parts[0] === "source-name-index") return isDirectory ? parts.length === 1 : ["rules.json", "ambiguous.json"].includes(parts[1]!) && parts.length === 2;
     // Eligible summaries live in direct JSON records; their media is irrelevant.
-    if (parts[0] === "summaries") return isDirectory ? parts.length === 1 : parts.length === 2 && name.endsWith(".json");
+    if (parts[0] === "summaries") return isDirectory
+      ? parts.length === 1 || (scope.artwork && ancestorOf(name, artworkFiles))
+      : (parts.length === 2 && name.endsWith(".json")) || (scope.artwork && artworkFiles.has(name));
+    if (scope.artwork && parts[0] === "assets") return parts.length === 1 || parts[1] === "visual-profiles";
     return !isDirectory && parts.length === 1 && /\.(json|txt)$/.test(name);
   };
   async function walk(dir: string) {
+    const chapterPath = relative(directory, dir);
+    if (scope?.artwork && /^chapters\/\d+$/.test(chapterPath)) {
+      const chapter = Number(chapterPath.split("/")[1]);
+      if (chapter < lastSelected && !selected.has(chapter)) {
+        // Continuity can fall back to an earlier chapter with a saved handoff.
+        const manifest = sceneManifestSchema.safeParse(await artworkJson(`${chapterPath}/scenes.json`));
+        const handoff = visualContinuityHandoffSchema.safeParse(await artworkJson(`${chapterPath}/visual-continuity.json`));
+        const refs = [manifest.success ? approvedReferenceArtwork(manifest.data.scenes) : undefined,
+          handoff.success ? handoff.data.referenceArtwork : undefined];
+        for (const ref of refs) if (ref) artworkFiles.add(`${chapterPath}/scenes/${ref.sceneId}-v${ref.versionNumber}.png`);
+      }
+    }
     let entries;
     try { entries = await readdir(dir, { withFileTypes: true }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && dir !== directory) return; throw error; }
@@ -72,11 +135,10 @@ export async function inventory(directory: string, scope?: TextInventoryScope): 
 export const inventoryFingerprint = (files: FileMap) => fingerprint(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
 export async function copySnapshot(source: string, target: string, files: FileMap) {
   await mkdir(target, { recursive: true });
-  await mapLimit(Object.keys(files), 8, async (name) => {
-    const destination = join(target, safeRelative(name));
-    await mkdir(dirname(destination), { recursive: true });
-    await copyFile(join(source, name), destination, constants.COPYFILE_FICLONE);
-  });
+  const names = Object.keys(files).map(safeRelative);
+  const directories = [...new Set(names.map(name => dirname(join(target, name))))];
+  await mapLimit(directories, 8, directory => mkdir(directory, { recursive: true }));
+  await mapLimit(names, 8, name => copyFile(join(source, name), join(target, name), constants.COPYFILE_FICLONE));
 }
 const journalSchema = z.object({
   version: z.literal(1), paths: z.array(z.string()), existing: z.array(z.string()), committed: z.boolean().default(false),
@@ -115,7 +177,7 @@ export async function recoverTransactions(story: string) {
   }
 }
 /** Write only the delta, preserving exact old bytes in a durable rollback journal. */
-export async function commitSnapshot(story: string, snapshot: string, runDir: string, before: FileMap, after: FileMap, checkpoint?: { path: string; data: string }, scope?: TextInventoryScope) {
+export async function commitSnapshot(story: string, snapshot: string, runDir: string, before: FileMap, after: FileMap, checkpoint?: { path: string; data: string }, scope?: InventoryScope) {
   if (inventoryFingerprint(await inventory(story, scope)) !== inventoryFingerprint(before)) throw new Error("Story changed while the agent was working. Prepare a new run; no output was committed.");
   const paths = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((name) => before[name] !== after[name]);
   if (checkpoint) paths.push(safeRelative(checkpoint.path));

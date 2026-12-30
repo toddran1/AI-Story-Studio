@@ -5,14 +5,14 @@ import { join } from "node:path";
 import { atomicWriteJson } from "../src/storage/atomic-write.js";
 import { fingerprint } from "../src/utils/hash.js";
 import { storyPaths } from "../src/storage/paths.js";
-import { mergeCanonicalEntities } from "../src/story-bible/canonical.js";
+import { mergeCanonicalEntities, suppressCanonicalEntity, restoreCanonicalEntity } from "../src/story-bible/canonical.js";
 import { describe, expect, it } from "vitest";
 import { canonicalEntitySchema, emptyStoryBible } from "../src/domain/story-bible.js";
 import { createDefaultArtDirection } from "../src/domain/art-direction.js";
 import { isSharedCharacterTitle } from "../src/story-bible/entity-identity.js";
 import { duplicateScore, findDuplicateSuggestions } from "../src/story-bible/duplicate-detection.js";
 import { resolveSceneVisualEntity } from "../src/scenes/identity.js";
-import { auditSceneRoles, bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft, replaceRoleVerification, scopeRoleFrameState, requireVerifiedSceneRoles, roleVerificationInputSchema, roleSceneAnchor } from "../src/scenes/role-cast.js";
+import { auditSceneRoles, bindSceneRoles, loadRoleAssignments, prepareRoleCastDraft, replaceRoleVerification, scopeRoleFrameState, requireVerifiedSceneRoles, roleVerificationInputSchema, roleSceneAnchor, roleAssignmentsPath } from "../src/scenes/role-cast.js";
 import { sceneSchema } from "../src/scenes/types.js";
 import { resolveVisualCanonPrompt } from "../src/visual-canon/resolver.js";
 import { profileEvidenceAnchors } from "../src/visual-canon/profile-source-evidence.js";
@@ -33,6 +33,98 @@ const huRole = roleVerificationInputSchema.parse({
 });
 
 describe("role titles in Story Bible and artwork", () => {
+  it("verifies duplicate on-screen names before requesting their profile in chapters and summaries", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ambiguous-cast-"));
+    const slug = "demo-story";
+    const first = person(4, "Cao Gan");
+    const second = person(5, "Cao Gan");
+    const entities = [first, second];
+    const named = { ...scene, characters: ["Cao Gan"], entityIds: [second.id],
+      summary: "Cao Gan enters.", narrationText: "Cao Gan enters.", visualPrompt: "Cao Gan enters." };
+    const context = { bible: { ...emptyStoryBible(), canonicalEntities: entities }, visualProfiles: {} };
+    const summaryId = "sum_00000000-0000-4000-8000-000000000001";
+    const candidates = [{ id: "chapter", chapter: 255, scene: named },
+      { id: "summary", chapter: 255, summaryId, scene: named }];
+    const check = () => inspectArtworkVisualPreflightForScenes({ root, slug, context, candidates, includeReferenceTasks: true });
+    try {
+      const pending = await check();
+      expect(pending.castReviews).toHaveLength(2);
+      expect(pending.referenceTasks).toEqual([]);
+      expect(bindSceneRoles({ ...named, castPresence: [{ character: "Cao Gan", status: "off_screen", evidence: "Mentioned only." }] },
+        entities, [], 255).requests).toEqual([]);
+      const assignment = { title: "Cao Gan", slot: 0, sceneId: named.id, sceneAnchor: roleSceneAnchor(named), entityId: first.id };
+      await atomicWriteJson(roleAssignmentsPath(root, slug), [{ ...assignment, chapter: 255 }, { ...assignment, summaryId }]);
+      const verified = await check();
+      expect(verified.castReviews).toEqual([]);
+      expect(verified.referenceTasks).toEqual([expect.objectContaining({ entityId: first.id, action: "Create profile" })]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps verified cast and artwork provenance valid when either duplicate survives a merge", async () => {
+    const root = await mkdtemp(join(tmpdir(), "verified-cast-merge-"));
+    const verified = person(4, "Cao Gan");
+    const duplicate = person(5, "Cao Gan");
+    const entities = [verified, duplicate];
+    const named = { ...scene, characters: ["Cao Gan"], entityIds: [verified.id],
+      summary: "Cao Gan enters.", narrationText: "Cao Gan enters.", visualPrompt: "Cao Gan enters." };
+    const assignment = roleVerificationInputSchema.parse({ chapter: 255, sceneId: named.id,
+      title: "Cao Gan", slot: 0, sceneAnchor: roleSceneAnchor(named), entityId: verified.id });
+    const before = bindSceneRoles(named, entities, [assignment], 255);
+    expect(before.castFingerprint).toBeDefined();
+    try {
+      for (const [survivor, source] of [[verified, duplicate], [duplicate, verified]] as const) {
+        const base = { ...emptyStoryBible(), canonicalEntities: entities };
+        const slug = `merge-${survivor.id}`;
+        const merged = await mergeCanonicalEntities(root, slug, base, survivor.id, [source.id], "Same character");
+        const current = merged.bible.canonicalEntities;
+        const after = bindSceneRoles(named, current, [assignment], 255);
+        expect(after.unresolved).toEqual([]);
+        expect(after.scene.characters).toEqual([survivor.id]);
+        expect(after.castFingerprint).toBe(before.castFingerprint);
+        expect(resolveSceneVisualEntity(source.id, current).entityId).toBe(survivor.id);
+        await atomicWriteJson(roleAssignmentsPath(root, slug), [assignment]);
+        const report = await inspectArtworkVisualPreflightForScenes({ root, slug,
+          context: { bible: merged.bible, visualProfiles: {} },
+          candidates: [{ id: "chapter", chapter: 255, scene: named }], includeReferenceTasks: true });
+        expect(report.castReviews).toEqual([]);
+        expect(report.referenceTasks).toEqual([expect.objectContaining({ entityId: survivor.id, action: "Create profile" })]);
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("blocks a suppressed verified identity until restored or explicitly replaced", async () => {
+    const root = await mkdtemp(join(tmpdir(), "suppressed-cast-"));
+    const slug = "demo-story";
+    const verified = person(4, "Cao Gan");
+    const other = person(5, "Cao Gan");
+    const base = { ...emptyStoryBible(), canonicalEntities: [verified, other] };
+    const named = { ...scene, characters: ["Cao Gan"], entityIds: [verified.id],
+      summary: "Cao Gan enters.", narrationText: "Cao Gan enters.", visualPrompt: "Cao Gan enters." };
+    const assignment = roleVerificationInputSchema.parse({ chapter: 255, sceneId: named.id,
+      title: "Cao Gan", slot: 0, sceneAnchor: roleSceneAnchor(named), entityId: verified.id });
+    const before = bindSceneRoles(named, base.canonicalEntities, [assignment], 255);
+    try {
+      await atomicWriteJson(roleAssignmentsPath(root, slug), [assignment]);
+      const suppressed = await suppressCanonicalEntity(root, slug, base, verified.id, "Test suppression");
+      const entities = suppressed.bible.canonicalEntities;
+      const after = bindSceneRoles(named, entities, [assignment], 255);
+      expect(after.requests).toEqual([expect.objectContaining({ unavailableIdentity: true, candidateEntityIds: [other.id] })]);
+      const report = await inspectArtworkVisualPreflightForScenes({ root, slug,
+        context: { bible: suppressed.bible, visualProfiles: {} },
+        candidates: [{ id: "chapter", chapter: 255, scene: named }], includeReferenceTasks: true });
+      expect(report.ready).toBe(false);
+      expect(report.castReviews).toEqual([expect.objectContaining({ unavailableIdentity: true })]);
+      expect(report.referenceTasks).toEqual([]);
+      expect(bindSceneRoles(named, entities, [{ ...assignment, entityId: other.id }], 255).scene.characters).toEqual([other.id]);
+      expect(bindSceneRoles({ ...named, characters: [verified.id] }, entities, [], 255).requests)
+        .toEqual([expect.objectContaining({ unavailableIdentity: true })]);
+      const restored = await restoreCanonicalEntity(root, slug, base, verified.id);
+      const restoredCast = bindSceneRoles(named, restored.bible.canonicalEntities, [assignment], 255);
+      expect(restoredCast.unresolved).toEqual([]);
+      expect(restoredCast.castFingerprint).toBe(before.castFingerprint);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("keeps an explicitly selected cast identity without restoring its generic title", () => {
     const selected = sceneSchema.parse({ ...scene, characters: [hu.id] });
     const cast = bindSceneRoles(selected, bible.canonicalEntities, [], 255);
@@ -142,6 +234,38 @@ describe("role titles in Story Bible and artwork", () => {
     expect(bindSceneRoles(draft, bible.canonicalEntities, [], 255).requests).toEqual([{ title: "Captain", slot: 0 }]);
     expect(prepareRoleCastDraft({ ...guessed, narrationText: "Captain Hu Zhenbang enters." }, bible.canonicalEntities).characters).toEqual([hu.canonicalName]);
   });
+  it("does not replace the visible leader with an unrelated title mentioned in dialogue", () => {
+    const leader = person(9, "Unnamed Ambush Leader");
+    const draft = {
+      ...scene, characters: [leader.canonicalName],
+      narrationText: "Young Master Zhang gave strict orders. The leader looked back at Seraphina.",
+      summary: "The leader looks back at Seraphina.",
+      visualPrompt: "The Unnamed Ambush Leader looks back at Seraphina, club in hand.",
+    };
+    expect(prepareRoleCastDraft(draft, [leader])).toMatchObject({
+      characters: draft.characters, visualPrompt: draft.visualPrompt,
+    });
+    const unrelated = person(10, "Distant Squad Leader", ["the leader"]);
+    const corrected = { ...draft, characters: ["Seraphina"], narrationAnchor: "Young Master Zhang gave strict orders.",
+      visualPrompt: "The leader looks back at Seraphina, club in hand." };
+    expect(bindSceneRoles(corrected, [leader, unrelated], []).requests).toEqual([]);
+
+  });
+
+  it("keeps narration dialogue separate when correcting a guessed cast member", () => {
+    const narrationText = '“Leave the gate open,” the Captain says as he steps into the courtyard.';
+    const draft = prepareRoleCastDraft({
+      ...scene,
+      characters: [hu.canonicalName],
+      summary: "Hu Zhenbang enters the courtyard.",
+      visualPrompt: "Wide shot from beside the gate as Hu Zhenbang steps onto the wet courtyard stones.",
+      narrationText,
+    }, bible.canonicalEntities);
+    expect(draft.summary).toBe("The Captain enters the courtyard.");
+    expect(draft.visualPrompt).toBe("Wide shot from beside the gate as the Captain steps onto the wet courtyard stones.");
+    expect(draft.narrationText).toBe(narrationText);
+  });
+
   it("asks for omitted depicted titles and recognizes a nonbreaking hyphen", () => {
     const passage = "The Vice‑Guild Master opens the gate.";
     const omitted = { ...scene, characters: [], narrationText: passage, visualPrompt: passage, summary: "The gate opens." };
@@ -183,6 +307,18 @@ describe("role titles in Story Bible and artwork", () => {
     expect(records).toEqual([replacement]);
     expect(bindSceneRoles(scene, bible.canonicalEntities, records, 255).scene.characters).toEqual([other.id]);
     expect(bindSceneRoles(scene, bible.canonicalEntities, records.filter(entry => entry !== replacement), 255).unresolved).toEqual(["Captain"]);
+  });
+
+  it("lists missing reference profiles once across enabled scenes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scene-reference-preparation-"));
+    try {
+      const named = { ...scene, characters: [hu.id], entityIds: [], narrationText: "Hu Zhenbang enters." };
+      const report = await inspectArtworkVisualPreflightForScenes({ root, slug: "demo-story",
+        context: { bible, visualProfiles: {} }, includeReferenceTasks: true,
+        candidates: [{ id: "255:001", scene: named, chapter: 255 }, { id: "255:002", scene: named, chapter: 255 }],
+      });
+      expect(report.referenceTasks).toEqual([expect.objectContaining({ entityId: hu.id, action: "Create profile" })]);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it("lists active cast review by slot and retains only grounded inherited character state", async () => {

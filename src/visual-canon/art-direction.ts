@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   ArtDirectionPreset,
+  type StyleReference,
   StoryArtDirection,
   artDirectionPresetSchema,
   createDefaultArtDirection,
@@ -59,6 +60,8 @@ export async function createPreset(
     id: `preset_${randomUUID()}`,
     name: input.name,
     isDefault: false,
+    styleReference: input.styleReference,
+    autoStyleReference: input.autoStyleReference ?? (input.styleReference === undefined),
     artStyle: input.artStyle ?? "Manhwa",
     customStylePrompt: input.customStylePrompt ?? "",
     visualTone: input.visualTone ?? "Dark fantasy, progression fantasy, supernatural action",
@@ -107,6 +110,25 @@ export async function updatePreset(
   artDirection.updatedAt = now;
   await saveStoryArtDirection(root, slug, artDirection);
   return updated;
+}
+
+export async function seedStyleReferences(
+  root: string,
+  slug: string,
+  candidates: ReadonlyMap<string, StyleReference>,
+): Promise<void> {
+  if (!candidates.size) return;
+  const config = await loadStoryArtDirection(root, slug);
+  const now = nextUpdatedAt(config.updatedAt);
+  let changed = false;
+  for (const preset of config.presets) {
+    const reference = candidates.get(preset.id);
+    if (!reference || !preset.autoStyleReference || preset.styleReference) continue;
+    preset.styleReference = reference;
+    preset.updatedAt = now;
+    changed = true;
+  }
+  if (changed) await saveStoryArtDirection(root, slug, { ...config, updatedAt: now });
 }
 
 export async function deletePreset(root: string, slug: string, presetId: string): Promise<void> {

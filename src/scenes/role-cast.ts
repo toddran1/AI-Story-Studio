@@ -7,11 +7,11 @@ import { storyPaths } from "../storage/paths.js";
 import { readJsonIfExists } from "../storage/story-files.js";
 import { fingerprint } from "../utils/hash.js";
 import type { Scene } from "./types.js";
-import { resolveVisualEntities } from "./identity.js";
+import { resolveSceneVisualEntity, resolveVisualEntities } from "./identity.js";
 
 const chapter = z.number().int().positive().safe();
 const sceneIdSchema = z.string().regex(/^scene-\d{3}$/);
-const roleTitleSchema = z.string().trim().min(1).max(160).refine(isSharedCharacterTitle);
+const roleTitleSchema = z.string().trim().min(1).max(160);
 const entityIdSchema = z.string().regex(/^ent_[a-f0-9]{24}$/);
 const roleVerificationSchema = z.object({
   title: roleTitleSchema,
@@ -26,7 +26,7 @@ const validScope = (value: { chapter?: number; summaryId?: string }) => Boolean(
 export const roleVerificationInputSchema = roleVerificationSchema.required({ slot: true }).refine(validScope);
 
 const legacyExactSchema = z.object({
-  title: roleTitleSchema, entityId: entityIdSchema, fromChapter: chapter, throughChapter: chapter,
+  title: roleTitleSchema.refine(isSharedCharacterTitle), entityId: entityIdSchema, fromChapter: chapter, throughChapter: chapter,
   sceneId: sceneIdSchema, sceneAnchor: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
@@ -107,10 +107,26 @@ export function hasRoleCast(scene: Pick<Scene, "characters">) {
   return scene.characters.some(isSharedCharacterTitle);
 }
 
+function isExcludedCast(scene: Pick<Scene, "castPresence">, label: string) {
+  return scene.castPresence?.some(entry => roleKey(entry.character) === roleKey(label) &&
+    (entry.status === "off_screen" || entry.status === "past"));
+}
+
+function ambiguousCastIds(scene: Pick<Scene, "castPresence">, label: string, entities: CanonicalEntity[]) {
+  if (isExcludedCast(scene, label)) return undefined;
+  const candidates = resolveSceneVisualEntity(label, entities).ambiguousEntityIds;
+  const characters = candidates?.filter(id => entities.some(entity => entity.id === id && entity.type === "character"));
+  return characters && characters.length > 1 ? characters : undefined;
+}
+
 /** Legacy character IDs in a title-bearing scene may have been guessed from
  * the title. Retain independent named cast members and non-character IDs. */
-export function safeSceneEntityIds(scene: Pick<Scene, "characters" | "entityIds">, entities: CanonicalEntity[]) {
-  if (!hasRoleCast(scene)) return scene.entityIds ?? [];
+export function safeSceneEntityIds(scene: Pick<Scene, "characters" | "entityIds" | "castPresence">, entities: CanonicalEntity[]) {
+  if (!hasRoleCast(scene)) {
+    const ambiguous = new Set(scene.characters.flatMap(label => ambiguousCastIds(scene, label, entities) ?? []));
+    const named = new Set(resolveVisualEntities(scene.characters, entities).map(entity => entity.id));
+    return (scene.entityIds ?? []).filter(id => !ambiguous.has(id) || named.has(id));
+  }
   const named = new Set(resolveVisualEntities(scene.characters, entities).map(entity => entity.id));
   return (scene.entityIds ?? []).filter(id => {
     const entity = entities.find(value => value.id === id || value.mergedFromIds?.includes(id));
@@ -123,13 +139,16 @@ export function bindSceneRoles(source: Scene, entities: CanonicalEntity[], assig
   const scene = prepareRoleCastDraft(source, entities);
   const entityIds = new Set(safeSceneEntityIds(scene, entities));
   const bindings: Record<string, string> = Object.create(null);
-  const requests: Array<{ slot: number; title: string; excerpt?: string }> = [];
+  const fingerprintBindings: Record<string, string> = Object.create(null);
+  const requests: Array<SceneCastRequest & { excerpt?: string }> = [];
   const occurrences = scene.characters.map(roleKey);
   const anchor = roleSceneAnchor(source, scene.characters);
   const passage = scene.narrationText ?? "";
   const mentions = hasRoleCast(scene) && passage ? titleMentions(passage) : [];
   const characters = scene.characters.map((label, slot) => {
-    if (!isSharedCharacterTitle(label)) return label;
+    const sharedTitle = isSharedCharacterTitle(label);
+    if (!sharedTitle && isExcludedCast(scene, label)) return label;
+    const candidateEntityIds = ambiguousCastIds(scene, label, entities);
     const key = occurrences[slot];
     const matching = assignments.filter(assignment => assignment.chapter === (summaryId ? undefined : chapter) &&
       assignment.summaryId === summaryId && assignment.sceneId === scene.id &&
@@ -138,29 +157,46 @@ export function bindSceneRoles(source: Scene, entities: CanonicalEntity[], assig
       (assignment.slot === slot || (assignment.slot === undefined && occurrences.filter(item => item === key).length === 1)));
     const exact = matching.filter(assignment => assignment.slot === slot);
     const ids = new Set((exact.length ? exact : matching).map(assignment => assignment.entityId));
-    if (ids.size === 1 && ids.has(null)) {
+    if (sharedTitle && ids.size === 1 && ids.has(null)) {
       bindings[String(slot)] = "";
+      fingerprintBindings[String(slot)] = "";
       return label;
     }
     const duplicateCount = occurrences.filter(item => item === key).length;
-    const explicit = !ids.size && duplicateCount === 1 ? explicitTitleHolders(passage, label, entities, mentions) : [];
-    const entity = ids.size === 1 ? entities.find(value => ids.has(value.id) && value.type === "character")
+    const explicit = sharedTitle && !ids.size && duplicateCount === 1 ? explicitTitleHolders(passage, label, entities, mentions) : [];
+    const recordedId = ids.size === 1 ? [...ids][0] : undefined;
+    const resolvedId = recordedId ? resolveSceneVisualEntity(recordedId, entities).entityId : undefined;
+    const verified = resolvedId ? entities.find(value => value.id === resolvedId && value.type === "character") : undefined;
+    const explicitId = entityIdSchema.safeParse(label).success;
+    const namedId = !sharedTitle && (recordedId || explicitId)
+      ? resolveSceneVisualEntity(label, entities).entityId : undefined;
+    const missingExplicitId = explicitId && !namedId;
+    const missingVerification = Boolean(recordedId && !verified);
+    const matchingName = explicitId || candidateEntityIds?.includes(resolvedId ?? "") || Boolean(resolvedId && resolvedId === namedId);
+    if (!sharedTitle && !candidateEntityIds && !missingVerification && !missingExplicitId && !(verified && matchingName)) return label;
+    const entity = verified && (sharedTitle || matchingName || missingExplicitId) ? verified
       : explicit.length === 1 ? explicit[0] : undefined;
     if (!entity) {
       const occurrence = occurrences.slice(0, slot).filter(item => item === key).length;
       const mention = mentions.filter(item => roleKey(item.title) === key)[occurrence];
       const excerpt = mention && `${passage.slice(Math.max(0, mention.start - 100), mention.start)}[${mention.title}]${passage.slice(mention.end, mention.end + 160)}`.trim();
-      requests.push({ slot, title: label, ...(duplicateCount > 1 && excerpt ? { excerpt } : {}) });
+      const replacementIds = !sharedTitle ? candidateEntityIds ?? (missingVerification && namedId ? [namedId] : undefined) : undefined;
+      requests.push({ slot, title: label, ...(replacementIds ? { candidateEntityIds: replacementIds } : {}),
+        ...((missingVerification || missingExplicitId) ? { unavailableIdentity: true } : {}),
+        ...(duplicateCount > 1 && excerpt ? { excerpt } : {}) });
       return label;
     }
     bindings[String(slot)] = entity.id;
+    // A merge redirects the verified identity without changing the authored cast.
+    fingerprintBindings[String(slot)] = recordedId ?? entity.id;
     entityIds.add(entity.id);
     return entity.id;
   });
   return {
     unresolved: requests.map(request => request.title), requests, bindings,
+    hasSharedTitle: hasRoleCast(scene),
     scene: { ...scene, entityIds: [...entityIds], characters },
-    castFingerprint: hasRoleCast(scene) ? fingerprint({ anchor, characters, bindings }) : undefined,
+    castFingerprint: hasRoleCast(scene) || requests.length || Object.keys(bindings).length ? fingerprint({ anchor, characters: characters.map((label, slot) => fingerprintBindings[String(slot)] || label), bindings: fingerprintBindings }) : undefined,
   };
 }
 
@@ -172,28 +208,31 @@ function unsupportedRoleCast(scene: Scene, entities: CanonicalEntity[]) {
   const mentions = titleMentions(passage);
   if (!mentions.length) return [];
   const cast = new Map(resolveVisualEntities(scene.characters, entities).map(entity => [entity.id, entity]));
-  const prompt = `${scene.summary}\n${scene.visualPrompt}`;
+  const prompt = scene.visualPrompt;
+  const beatTitles = new Set(titleMentions(scene.summary).map(mention => roleKey(mention.title)));
   for (const entity of entities) {
     if (entity.type !== "character" || isGenericCharacterLabel(entity.canonicalName) || cast.has(entity.id)) continue;
-    if (containsIdentityRendering(prompt, entity.canonicalName)) cast.set(entity.id, entity);
+    if (!isSharedCharacterTitle(entity.canonicalName) && containsIdentityRendering(prompt, entity.canonicalName)) cast.set(entity.id, entity);
   }
   return [...cast.values()].flatMap(entity => {
     if (entity.type !== "character" || scene.characters.includes(entity.id) || identityNames(entity).some(name => containsIdentityRendering(passage, name))) return [];
     const titles = [entity.canonicalName, entity.originalName, ...entity.aliases].filter(isSharedCharacterTitle);
     const relevant = mentions.find(mention => titles.some(title => roleKey(title) === roleKey(mention.title)));
-    return [{ name: entity.canonicalName, title: (relevant ?? mentions[0]!).title.replace(/^the\s+/iu, "") }];
+    // An unrelated title in dialogue must never stand in for the visible actor.
+    const depictedRole = relevant ?? mentions.find(mention => beatTitles.has(roleKey(mention.title)));
+    return depictedRole ? [{ entity, name: entity.canonicalName, title: depictedRole.title.replace(/^the\s+/iu, "") }] : [];
   });
 }
 
 /** Keep the plan editable when the model guessed a holder. Replace the guess
- * with the narrated title and discard the generated appearance for that beat. */
+ * with the narrated title while preserving the written beat and shot. */
 export function prepareRoleCastDraft(scene: Scene, entities: CanonicalEntity[]) {
   const guesses = unsupportedRoleCast(scene, entities);
   // The depicted beat can name a title even when the planner omitted it from
   // the cast list. Require both scene wording and the bound passage as evidence.
   const passage = scene.narrationText ?? scene.summary;
   const narrated = titleMentions(passage);
-  const depicted = titleMentions(`${scene.summary}\n${scene.visualPrompt}\n${scene.overrides?.customVisualPrompt ?? ""}`);
+  const depicted = titleMentions(`${scene.visualPrompt}\n${scene.overrides?.customVisualPrompt ?? ""}`);
   const named = new Set(resolveVisualEntities(scene.characters, entities).map(entity => entity.id));
   const selectedTitles = new Set(entities.filter(entity => scene.characters.includes(entity.id))
     .flatMap(entity => [entity.canonicalName, ...entity.aliases]).filter(isSharedCharacterTitle).map(roleKey));
@@ -210,9 +249,30 @@ export function prepareRoleCastDraft(scene: Scene, entities: CanonicalEntity[]) 
   for (const { title } of [...guesses, ...missingTitles]) {
     if (!characters.some(label => roleKey(label) === roleKey(title))) characters.push(title.replace(/^the\s+/iu, ""));
   }
-  return { ...scene, characters,
-    ...(guesses.length ? { summary: passage.slice(0, 1000), visualPrompt: passage.slice(0, 8000), visualChanges: undefined } : {}),
-    entityIds: safeSceneEntityIds({ ...scene, characters }, entities) };
+  const draft = { ...scene, characters };
+  if (guesses.length) {
+    const replacements = new Map<string, string>();
+    for (const { entity, title } of guesses) {
+      for (const name of [entity.id, ...identityNames(entity)]) {
+        if (!isSharedCharacterTitle(name)) replacements.set(name.normalize("NFC").toLowerCase(), `the ${title}`);
+      }
+    }
+    const spellings = [...replacements.keys()].sort((a, b) => b.length - a.length)
+      .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/gu, "\\s+"));
+    const identity = new RegExp(`(?<![\\p{L}\\p{N}_])(?:${spellings.join("|")})(?![\\p{L}\\p{N}_])`, "giu");
+    const replaceNames = (text: string) => text.normalize("NFC").replace(identity, (match, offset: number) => {
+      const title = replacements.get(match.toLowerCase().replace(/\s+/gu, " "));
+      if (!title) return match;
+      if (/\bthe\s+$/iu.test(text.slice(0, offset))) return title.slice(4);
+      return offset === 0 ? title[0]!.toUpperCase() + title.slice(1) : title;
+    });
+    draft.summary = replaceNames(scene.summary);
+    draft.visualPrompt = replaceNames(scene.visualPrompt);
+    draft.visualChanges = undefined;
+    draft.checkedState = scene.checkedState?.filter(fact =>
+      replaceNames(fact.key) === fact.key && replaceNames(fact.detail) === fact.detail && replaceNames(fact.evidence) === fact.evidence);
+  }
+  return { ...draft, entityIds: safeSceneEntityIds(draft, entities) };
 }
 
 function safeCastIdentity(scene: Scene, entities: CanonicalEntity[]) {
@@ -246,7 +306,7 @@ export function scopeRoleContinuity(continuity: ResolvedSceneContinuity | undefi
     referenceDecision: undefined, manualOverride: undefined };
 }
 
-export type SceneCastRequest = { slot: number; title: string };
+export type SceneCastRequest = { slot: number; title: string; candidateEntityIds?: string[]; unavailableIdentity?: boolean };
 
 export class RoleCastError extends Error {
   constructor(message: string, readonly castRequests: readonly SceneCastRequest[] = []) { super(message); }
@@ -262,7 +322,7 @@ export function requireVerifiedSceneRoles(scene: Pick<Scene, "id">, unresolved: 
 /** Validate the complete positive request after editorial overrides and
  * repair instructions have been applied. Negative prompts are separate. */
 export function verifyRoleArtworkPrompt(cast: ReturnType<typeof bindSceneRoles>, entities: CanonicalEntity[], prompt: string) {
-  if (!cast.castFingerprint) return;
+  if (!cast.hasSharedTitle) return;
   const allowed = new Set(resolveVisualEntities(cast.scene.characters, entities).map(entity => entity.id));
   const namesInCast = new Set(entities.filter(entity => allowed.has(entity.id)).flatMap(identityNames).map(roleKey));
   const conflicting = entities.filter(entity => entity.type === "character" && !allowed.has(entity.id) &&
@@ -312,21 +372,26 @@ export function auditSceneRoles(scene: Scene, entities: CanonicalEntity[], assig
   if (scene.disabled) return undefined;
   const unsupported = unsupportedRoleCast(scene, entities);
   const draft = prepareRoleCastDraft(scene, entities);
-  if (!hasRoleCast(draft) && !unsupported.length) return undefined;
   const roles = bindSceneRoles(scene, entities, assignments, chapter, summaryId);
+  if (!roles.castFingerprint && !unsupported.length) return undefined;
   const allowed = new Set([...roles.scene.entityIds, ...resolveVisualEntities(roles.scene.characters, entities).map(entity => entity.id)]);
-  const characterIds = new Set(entities.filter(entity => entity.type === "character").map(entity => entity.id));
-  const suspectIds = new Set((scene.entityIds ?? []).filter(id => characterIds.has(id) && !allowed.has(id)));
-  const suspectVersions = scene.artwork.versions.filter(version => version.resolvedVisualProfileReferences.some(ref =>
-    suspectIds.has(ref.entityId) || (characterIds.has(ref.entityId) && !allowed.has(ref.entityId)))).map(version => version.id);
+  const characterIds = new Map(entities.filter(entity => entity.type === "character").flatMap(entity =>
+    [entity.id, ...entity.mergedFromIds].map(id => [id, entity.id] as const)));
+  const isSuspect = (id: string) => {
+    const current = characterIds.get(id);
+    return current !== undefined && !allowed.has(current);
+  };
+  const suspectIds = new Set((scene.entityIds ?? []).filter(isSuspect));
+  const suspectVersions = scene.artwork.versions.filter(version =>
+    version.resolvedVisualProfileReferences.some(ref => isSuspect(ref.entityId))).map(version => version.id);
   return {
     sceneId: scene.id,
-    titles: [...new Set([...draft.characters.filter(isSharedCharacterTitle), ...unsupported.map(row => row.title)])],
+    titles: [...new Set([...draft.characters.filter(label => isSharedCharacterTitle(label) || ambiguousCastIds(draft, label, entities)), ...unsupported.map(row => row.title)])],
     unresolved: roles.unresolved,
     requests: roles.requests,
     sceneAnchor: roleSceneAnchor(scene, draft.characters),
     passage: (scene.narrationText ?? scene.summary).slice(0, 1600),
-    unsupported,
+    unsupported: unsupported.map(({ name, title }) => ({ name, title })),
     bindings: roles.bindings,
     suspectIds: [...suspectIds],
     suspectVersions,

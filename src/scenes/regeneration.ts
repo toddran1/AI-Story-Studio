@@ -47,6 +47,7 @@ export function sceneProposalSourceFingerprint(scene: Scene, continuityState?: u
   return fingerprint({
     scene: sceneEditableState(scene), narrationText: scene.narrationText,
     narrationStartWord: scene.narrationStartWord, narrationEndWord: scene.narrationEndWord,
+    narrationAnchor: scene.narrationAnchor, cutCue: scene.cutCue,
     continuityState,
     ...(reviewContext ? { reviewContext } : {}),
   });
@@ -80,7 +81,7 @@ export async function reviewSceneImagePrompt(options: {
     schemaName: "scene_image_prompt_review",
     schema: imagePromptReviewSchema,
     instructions: sceneImagePromptReviewInstructions,
-    input: JSON.stringify({ scene: current, narration: scene.narrationText ?? scene.summary, ...context }),
+    input: JSON.stringify({ scene: current, narration: scene.narrationText ?? scene.summary, narrationAnchor: scene.narrationAnchor, checkedState: scene.checkedState, ...context }),
   });
   const review = imagePromptReviewSchema.parse(result.value);
   return sceneRegenerationProposalSchema.parse({

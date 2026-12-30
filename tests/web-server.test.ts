@@ -20,7 +20,7 @@ import { importSource, loadImportedChapters } from "../src/source/importer.js";
 import { StorySourceProvider, sourceManifestSchema } from "../src/source/types.js";
 import { NovelSourceProvider } from "../src/source/novel-provider.js";
 import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
-import { storyPaths } from "../src/storage/paths.js";
+import { sceneVersionImagePath, storyPaths } from "../src/storage/paths.js";
 import { exists, readJsonIfExists } from "../src/storage/story-files.js";
 import { fingerprint } from "../src/utils/hash.js";
 import { addVisualReferenceImage, saveVisualProfiles } from "../src/visual-canon/profiles.js";
@@ -61,6 +61,66 @@ async function storyFixture() {
 }
 
 describe("web service layer", () => {
+  it("identifies the latest artwork for enabled scenes that need review", async () => {
+    const { root, story, paths } = await storyFixture();
+    const operations = new StudioOperations(root, env);
+    try {
+      const now = new Date().toISOString();
+      const png = (await webImages.generate({} as Parameters<ImageProvider["generate"]>[0])).data;
+      const image = sceneVersionImagePath(root, story.slug, 1, "scene-001", 2);
+      await atomicWrite(image, png);
+      const version = {
+        id: "v2", versionNumber: 2, sceneId: "scene-001", imagePath: "scene-001-v2.png",
+        imageFingerprint: await fileFingerprint(image), createdAt: now, provider: "openai",
+        model: "fixture", prompt: "A lantern", promptFingerprint: "prompt",
+      };
+      const scene = {
+        id: "scene-001", summary: "A lantern", startSeconds: 0, endSeconds: 3,
+        characters: [], visualPrompt: "A lantern", importance: "standard",
+        artwork: { status: "failed", review: "needs-regeneration", versions: [version, { ...version, id: "v1", versionNumber: 1 }] },
+      };
+      await atomicWriteJson(paths.scenesManifest, {
+        version: 1, chapter: 1, durationSeconds: 9, planningFingerprint: "plan",
+        planner: { provider: "openai", model: "fixture", promptVersion: "v1" },
+        manualRevision: 0, manuallyEdited: false, createdAt: now, updatedAt: now,
+        scenes: [
+          scene,
+          { ...scene, id: "scene-002", startSeconds: 3, endSeconds: 6, disabled: true },
+          { ...scene, id: "scene-003", startSeconds: 6, endSeconds: 9, artwork: { status: "failed", review: "needs-regeneration" } },
+        ],
+      });
+      const handler = createApiHandler(operations);
+      const req = Object.assign(Readable.from([JSON.stringify({ chapters: [1, 2] })]), {
+        method: "POST", url: `/api/stories/${story.slug}/video/artwork-review`,
+        headers: { host: "localhost:3000", "content-type": "application/json" },
+      });
+      const chunks: Buffer[] = [];
+      let status = 0;
+      const res = Object.assign(new PassThrough(), { writeHead: (code: number) => { status = code; } });
+      res.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      const done = new Promise<void>(resolve => res.on("finish", resolve));
+      await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+      await done;
+      expect(status).toBe(200);
+      expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toEqual([{ chapter: 1, scenes: [
+        { id: "scene-001", review: "needs-regeneration", versionId: "v2", canApprove: true },
+        { id: "scene-003", review: "needs-regeneration", canApprove: false },
+      ] }]);
+      const approval = { scenes: [{ chapter: 1, id: "scene-001", versionId: "v2" }] };
+      await withStoryLock(root, story.slug, "web combined video export", async () => {
+        await expect(operations.approveVideoArtwork(story.slug, approval)).rejects.toThrow("web combined video export");
+        const unchanged = JSON.parse(await readFile(paths.scenesManifest, "utf8"));
+        expect(unchanged.scenes[0].artwork.review).toBe("needs-regeneration");
+      });
+      await expect(operations.approveVideoArtwork(story.slug, approval)).resolves.toEqual({ approved: approval.scenes, failures: [] });
+      const updated = JSON.parse(await readFile(paths.scenesManifest, "utf8"));
+      expect(updated.scenes[0].artwork).toMatchObject({ status: "complete", review: "approved", approvedVersionId: "v2" });
+    } finally {
+      await operations.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("saves a different chapter while context and media jobs run, and rejects an overlapping edit", async () => {
     const {root,story}=await storyFixture(); const jobs=new JobManager(), operations=new StudioOperations(root,env,jobs);
     let finish!:()=>void;const gate=new Promise<void>(resolve=>{finish=resolve;});let entered=0;
@@ -669,9 +729,39 @@ describe("web service layer", () => {
     expect((await waitForJob(jobs, operations.startAudiobook(imported.story.slug, { from: 1, to: 1, format: "m4b" }).id)).status).toBe("completed");
     expect((await getAudioDashboard(root, imported.story.slug)).exports).toHaveLength(1);
     expect((await waitForJob(jobs, operations.startSubtitles(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); expect((await waitForJob(jobs, operations.startVideo(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); expect((await waitForJob(jobs, operations.startVideoExport(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const videoDashboard = await getVideoDashboard(root, imported.story.slug); expect(videoDashboard.counts).toMatchObject({ subtitles: 1, videos: 1 }); expect(videoDashboard.exports[0]?.downloadUrl).toBe("/api/stories/audio-story/video-exports/1-1.mp4");
-    expect((await waitForJob(jobs, operations.startScenes(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const estimate = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1, dryRun: true }).id); expect(estimate.result).toMatchObject({ dryRun: true, imageCountEstimate: 1 }); const artwork = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1 }).id); expect(artwork.result).toMatchObject({ artworkReview: [{ chapter: 1, sceneId: "scene-001", outcome: "passed", score: 81 }] }); const scenes = await getScenesDashboard(root, imported.story.slug, 1); expect(scenes.manifest?.scenes[0]).toMatchObject({ summary: "The lantern wakes.", artwork: { approvedVersionId: "v1", review: "approved" }, imageUrl: "/api/stories/audio-story/chapters/1/scenes/scene-001.png" });
+    expect((await waitForJob(jobs, operations.startScenes(imported.story.slug, { from: 1, to: 1 }).id)).status).toBe("completed"); const estimate = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1, dryRun: true }).id); expect(estimate.result).toMatchObject({ dryRun: true, imageCountEstimate: 1 }); const artwork = await waitForJob(jobs, operations.startArtwork(imported.story.slug, { from: 1, to: 1 }).id); expect(artwork.result).toMatchObject({ artworkReview: [{ chapter: 1, sceneId: "scene-001", outcome: "passed", score: 84 }] }); const scenes = await getScenesDashboard(root, imported.story.slug, 1); expect(scenes.manifest?.scenes[0]).toMatchObject({ summary: "The lantern wakes.", artwork: { approvedVersionId: "v1", review: "approved" }, imageUrl: "/api/stories/audio-story/chapters/1/scenes/scene-001.png" });
+    await expect(operations.inspectSceneReferenceTasks(imported.story.slug, { from: 1, to: 1 })).resolves.toEqual({
+      tasks: expect.any(Array),
+      castReviews: expect.any(Array),
+      sceneIssues: [],
+      requiresDecision: [],
+      ready: true,
+    });
+    await atomicWriteJson(paths.storyContext, {});
+
+    const dispatch = { chapters: [1], stages: ["scenePlanning", "artwork"], force: true };
+    const preview = await operations.planStageExecution(imported.story.slug, dispatch);
+    const combined = await operations.startStageExecution(imported.story.slug, { ...dispatch, expectedPlanFingerprint: preview.fingerprint });
+    if (!("id" in combined)) throw new Error("Expected a batch job");
+    const checkpoint = await waitForJob(jobs, combined.id);
+    expect(checkpoint.status, checkpoint.error).toBe("paused");
+    expect(checkpoint.result).toMatchObject({ artworkApproval: { chapters: [1], report: { ready: true } } });
+    const prepared = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8")));
+    const savedPlan = JSON.parse(await readFile(paths.scenesManifest, "utf8"));
+    expect(savedPlan.scenes[0].artwork.versions).toHaveLength(1);
+    await expect(operations.retryJob(combined.id)).rejects.toThrow(/Review artwork references/);
+    const resumed = await operations.resumeBatchArtwork(combined.id, {});
+    const finished = await waitForJob(jobs, resumed.id);
+    expect(finished.status).toBe("completed");
+    expect(finished.result).toMatchObject({ summary: { completedOperations: 2, completedChapters: 1 } });
+    const afterArtwork = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8")));
+    expect(afterArtwork.stages.scenePlanning).toEqual(prepared.stages.scenePlanning);
+    const updatedScenes = JSON.parse(await readFile(paths.scenesManifest, "utf8"));
+    expect(updatedScenes.scenes[0].artwork.versions).toHaveLength(2);
+    await expect(operations.inspectSceneReferenceTasks(imported.story.slug, { from: 2, to: 1 })).rejects.toThrow("Range end must be at or after range start");
     const staleMetadata = chapterSchema.parse(JSON.parse(await readFile(paths.chapterMeta, "utf8")));
     staleMetadata.stages.audioMastering = { status: "pending", staleReason: "Narration settings changed" }; await atomicWriteJson(paths.chapterMeta, staleMetadata); await invalidateChapterStatusDerivedReads(root, imported.story.slug);
+    expect((await getVideoDashboard(root, imported.story.slug)).exports.map((item) => item.downloadUrl)).toEqual([videoDashboard.exports[0]?.downloadUrl]);
     const staleDashboard = await getAudioDashboard(root, imported.story.slug);
     expect(staleDashboard.counts).toMatchObject({ mastered: 1, current: 0, stale: 1 }); expect(staleDashboard.exports).toHaveLength(1);
     expect((await waitForJob(jobs, operations.startAudiobook(imported.story.slug, { from: 1, to: 1, format: "m4b" }).id)).status).toBe("completed");

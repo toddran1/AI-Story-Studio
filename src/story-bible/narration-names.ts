@@ -17,11 +17,14 @@ export function narrationNamingChanged(before: CanonicalEntity, after: Canonical
 
 export type NarrationNamingEntity = CanonicalEntity & { sourceIndexSpellings?: string[] };
 
-export async function loadNarrationNamingEntities(root: string, slug: string, options: { includeUnmapped?: boolean } = {}) {
-  const [bible, sourceRules] = await Promise.all([loadStoryBibleWithCanonicalOverlay(root, slug), loadSourceNameRules(root, slug)]);
+export async function loadNarrationNamingEntities(root: string, slug: string, options: { includeUnmapped?: boolean; canonicalEntities?: readonly CanonicalEntity[] } = {}) {
+  const [canonicalEntities, sourceRules] = await Promise.all([
+    options.canonicalEntities ?? loadStoryBibleWithCanonicalOverlay(root, slug).then((bible) => bible.canonicalEntities),
+    loadSourceNameRules(root, slug),
+  ]);
   const blocked = new Set(Object.keys(sourceRules).length ? await loadAmbiguousSourceNames(root, slug) : []);
   const key = (name: string) => name.normalize("NFKC").toLowerCase();
-  const entities: NarrationNamingEntity[] = [...bible.canonicalEntities];
+  const entities: NarrationNamingEntity[] = [...canonicalEntities];
   for (const rule of Object.values(sourceRules)) {
     if (blocked.has(key(rule.originalName))) continue;
     const aliases = rule.aliases.filter(alias => !blocked.has(key(alias)));

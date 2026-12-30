@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { newStoryWithDefaults } from "../../src/studio/projects.js";
 import { resolve } from "node:path";
 import { loadEnvironment, resolveStudioRoot } from "../../src/config/env.js";
-import { defaultStory, loadStory } from "../../src/config/load-config.js";
+import { loadStory } from "../../src/config/load-config.js";
 import { createPipeline } from "../../src/pipeline/create-pipeline.js";
 import { ForceStage } from "../../src/pipeline/chapter-pipeline.js";
 import { atomicWriteJson } from "../../src/storage/atomic-write.js";
@@ -22,7 +23,7 @@ async function main() {
 
 async function processChapter(args: Args & { story: string; input: string }, chapter: number, root: string, env: ReturnType<typeof loadEnvironment>) {
   const paths = storyPaths(root, args.story, chapter);
-  const story = await exists(paths.storyConfig) ? await loadStory(paths.storyConfig) : defaultStory(args.story, env);
+  const story = await exists(paths.storyConfig) ? await loadStory(paths.storyConfig) : await newStoryWithDefaults(root, args.story, env);
   await atomicWriteJson(paths.storyConfig, story);
   await atomicWriteJson(paths.pipelineConfig, story.pipeline);
   const result = await createPipeline(env).run({ root, story, chapter, inputPath: resolve(args.input), force: args.force });

@@ -58,15 +58,20 @@ export async function loadSourceNameIndex(root: string, slug: string) {
   const raw = await readJsonIfExists(join(rootPath(root, slug), "index.json"));
   return raw === undefined ? undefined : indexSchema.parse(raw);
 }
+export function sourceNameRulePaths(root: string, slug: string) {
+  const directory = rootPath(root, slug);
+  return { rules: join(directory, "rules.json"), ambiguous: join(directory, "ambiguous.json") };
+}
+
 export async function loadAmbiguousSourceNames(root: string, slug: string) {
-  return z.array(z.string()).parse(await readJsonIfExists(join(rootPath(root, slug), "ambiguous.json")) ?? []);
+  return z.array(z.string()).parse(await readJsonIfExists(sourceNameRulePaths(root, slug).ambiguous) ?? []);
 }
 
 export async function loadSourceNameRules(root: string, slug: string) {
-  return nameRulesSchema.parse(await readJsonIfExists(join(rootPath(root, slug), "rules.json")) ?? {});
+  return nameRulesSchema.parse(await readJsonIfExists(sourceNameRulePaths(root, slug).rules) ?? {});
 }
 export function saveSourceNameRules(root: string, slug: string, rules: z.infer<typeof nameRulesSchema>) {
-  return atomicWriteJson(join(rootPath(root, slug), "rules.json"), rules);
+  return atomicWriteJson(sourceNameRulePaths(root, slug).rules, rules);
 }
 
 const chunkSize = 12_000;
@@ -200,16 +205,18 @@ export async function scanSourceNames(options: {
 export async function buildSourceNameIndex(options: {
   chapters: DiscoveredChapter[];
   extract: (input: string) => Promise<z.infer<typeof sourceNameExtractionSchema>>;
+  readSource?: (chapter: number) => Promise<string>;
   stopped?: () => boolean;
   progress?: (chapter: number, index: number, total: number) => void;
 }): Promise<{ status: "paused" } | { status: "ready"; report: SourceNameIndex; ambiguous: string[] }> {
   const { chapters } = options;
+  const readSource = (chapter: DiscoveredChapter) => options.readSource?.(chapter.chapter) ?? readFile(chapter.path, "utf8");
   const candidates = new Map<string, Candidate>();
   const ambiguous = new Set<string>();
   for (const [index, chapter] of chapters.entries()) {
     if (options.stopped?.()) return { status: "paused" };
     options.progress?.(chapter.chapter, index + 1, chapters.length);
-    const source = await readFile(chapter.path, "utf8");
+    const source = await readSource(chapter);
     for (const input of sourceNamePassages(source)) {
       const result = await options.extract(input);
       const normalized = normalize(input);
@@ -270,7 +277,7 @@ export async function buildSourceNameIndex(options: {
   for (const chapter of chapters) {
     if (options.stopped?.()) return { status: "paused" };
     if (!candidates.size) break;
-    const counts = countNames(await readFile(chapter.path, "utf8"));
+    const counts = countNames(await readSource(chapter));
     for (const [name, count] of counts) {
       const hits = mentions.get(name) ?? [];
       hits.push({ chapter: chapter.chapter, count });

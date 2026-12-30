@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { inspectVisualCheck, startArtworkReviewAndRepair, startVisualCheck, type ArtworkRepairReview, type VisualCheck, type VisualCheckTarget } from "./visual-workflow.js";
 import { VisualWorkflowJob, useVisualWorkflowJob } from "./VisualWorkflowJob.js";
 
-const categories = ["identity", "crowdDiversity", "creatureForm", "count", "signatureFeatures", "composition", "wardrobe", "eyesAndAbilities", "equipment", "injuries", "setting", "spatialContinuity"] as const;
+const categories = ["identity", "crowdDiversity", "creatureForm", "count", "signatureFeatures", "composition", "wardrobe", "eyesAndAbilities", "equipment", "injuries", "setting", "spatialContinuity", "anatomy", "actionOwnership"] as const;
 
 function VisualCheckFindings({ check }: { check: VisualCheck }) {
   const evidence = check.recheck;
@@ -37,7 +37,7 @@ export function ArtworkVisualCheck({ slug, target, repairDisabled = false, onArt
   const [config, setConfig] = useState("");
   const [open, setOpen] = useState(false);
   const [sourceFingerprint, setSourceFingerprint] = useState("");
-  const [passingScore, setPassingScore] = useState("80");
+  const [passingScore, setPassingScore] = useState("70");
   const [maxRepairs, setMaxRepairs] = useState(2);
   const sceneKey = `${target.chapter ?? target.summaryId}:${target.sceneId}`;
   const key = `${slug}:${sceneKey}:${target.versionId}`;

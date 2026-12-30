@@ -33,7 +33,7 @@ const profileSectionTitles = {
 };
 
 interface VisualProfileModalProps {
-  initialTab?: "forms";
+  initialTab?: "forms" | "eras" | "references";
   slug: string;
   entityId: string;
   entityName?: string;
@@ -195,7 +195,8 @@ export function VisualProfileModal({
         if (active) {
           loadedProfile.current = res;
           setProfile(res);
-          if (initialTab === "forms" || res.creatureForms?.some(form => form.status === "draft")) setActiveTab("forms");
+          if (initialTab) setActiveTab(initialTab);
+          else if (res.creatureForms?.some(form => form.status === "draft")) setActiveTab("forms");
           else if (res.appearanceEras?.some(era => era.detectedChange && era.status === "draft")) setActiveTab("eras");
           inspectVisualProfile(slug, entityId).then(setCompleteness).catch(() => undefined);
           setLoading(false);
@@ -1325,6 +1326,7 @@ export function VisualProfileModal({
 
         <div className="modal-footer">
           <span className="visual-profile-save-state" role="status">{dirty ? "Unsaved changes" : "Profile saved"}</span>
+          <button type="button" className="btn btn-outline" disabled={saving || generatingSheet || Boolean(generatingForm) || uploading} onClick={closeEditor}>Close</button>
           <button type="button" className="btn btn-outline" disabled={saving || generatingSheet || Boolean(generatingForm)} onClick={() => void handleStatusToggle()}>
             {profile.status === "approved" ? "Return to draft" : "Approve Visual Profile"}
           </button>

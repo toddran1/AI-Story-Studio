@@ -1,3 +1,5 @@
+import { hasDepictedIdentityMention } from "../src/scenes/presence-mentions.js";
+import { checkPlannedShots } from "../src/scenes/shot-checks.js";
 import { alignmentAudioFingerprint } from "../src/alignment/chapter-alignment.js";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -38,6 +40,48 @@ class CaptureVideo implements VideoProcessor { readonly version = "capture-video
 async function fixture() { const root = await mkdtemp(join(tmpdir(), "story-scenes-")); const story = testStory(); const paths = storyPaths(root, story.slug, 1); const now = new Date().toISOString(); const complete = { status: "complete" as const, fingerprint: "input", outputFingerprint: "output" }; const chapter = chapterSchema.parse({ chapter: 1, originalTitle: "The Observatory", sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage, counts: { originalCharacters: 50, englishWords: 20, narrationWords: 18 }, createdAt: now, updatedAt: now, stages: { ingestion: complete, translation: complete, narration: complete, qa: complete, storyBible: complete, tts: complete, audioMastering: complete, subtitles: { status: "pending" }, scenePlanning: { status: "pending" }, artwork: { status: "pending" }, video: { status: "pending" } }, audio: { durationSeconds: 30, codec: "mp3", container: "mp3" } }); await atomicWriteJson(paths.chapterMeta, chapter); await atomicWrite(paths.narration, "Mara entered the old observatory. Above her, a map of blue stars awakened."); await atomicWrite(paths.audio, Buffer.from("mastered")); return { root, story, paths }; }
 
 describe("scene planning", () => {
+  it("moves a cut to its supported cue and keeps a removed detail out of later shots", () => {
+    const words = tokenizeNarration("The goblin fell. Asher gathered the arrows. He pocketed the crystal. He studied the body.");
+    const sequence = { id: "forest" };
+    const removed = { key: "embedded-arrows", visibility: "forbidden" as const,
+      detail: "arrows embedded in the goblin", evidence: "Asher gathered the arrows." };
+    const shots = [
+      { sequence, narrationAnchor: "The goblin fell.", narrationStartWord: 0, narrationEndWord: 4 },
+      { sequence, narrationAnchor: "He pocketed the crystal.", cutCue: "Asher gathered the arrows.",
+        narrationStartWord: 4, narrationEndWord: 11, checkedState: [removed] },
+      { sequence, narrationAnchor: "He studied the body.", cutCue: "He studied the body.",
+        narrationStartWord: 11, narrationEndWord: words.length,
+        checkedState: [{ ...removed, visibility: "required" as const }] },
+    ];
+    const result = checkPlannedShots(shots, words, true);
+    expect(result.scenes.map(shot => shot.narrationStartWord)).toEqual([0, 3, 11]);
+    expect(result.scenes[0]!.narrationEndWord).toBe(3);
+    expect(result.scenes[2]!.checkedState).toEqual([removed]);
+    expect(result.warnings).toEqual([expect.stringContaining("unsupported evidence")]);
+  });
+
+  it("does not move an unsupported cue earlier and can delay it to a sentence break", () => {
+    const words = tokenizeNarration("He waited. Across the clearing, the branches moved. The goblin emerged.");
+    const shots = [
+      { narrationAnchor: "He waited.", narrationStartWord: 0, narrationEndWord: 5 },
+      { narrationAnchor: "The goblin emerged.", cutCue: "unspoken cue", narrationStartWord: 5, narrationEndWord: words.length },
+    ];
+    const checked = checkPlannedShots(shots, words, true);
+    expect(checked.scenes[1]).toMatchObject({ narrationStartWord: 8, cutCue: "The goblin emerged." });
+    expect(checked.scenes[0]!.narrationEndWord).toBe(8);
+  });
+
+  it("discards proposed cut cues when neighboring anchors cannot be verified", () => {
+    const words = tokenizeNarration("He waited. A door opened.");
+    const shots = [
+      { cutCue: "He waited.", narrationStartWord: 0, narrationEndWord: 2 },
+      { cutCue: "A door opened.", narrationAnchor: "The gate closed.", narrationStartWord: 2, narrationEndWord: words.length },
+    ];
+    const checked = checkPlannedShots(shots, words, true);
+    expect(checked.scenes.map(shot => shot.cutCue)).toEqual([null, null]);
+    expect(checked.warnings).toEqual([expect.stringContaining("could not be verified")]);
+  });
+
   it("rejects collapsed narration and anchors assigned to a different beat", () => {
     const scenes = [
       { startSeconds: 0, endSeconds: 20, narrationStartWord: 0, narrationEndWord: 67,
@@ -66,9 +110,7 @@ describe("scene planning", () => {
     const provider = new SceneLLM();
     provider.generateStructured = async request => {
       provider.calls.push(request);
-      const fixed = provider.calls.length === 3;
-      if (fixed) expect(request.instructions).toContain("Locate the quoted action evidence first");
-      const proposed = fixed ? starts : [0, words.length - 3, words.length - 2, words.length - 1];
+      const proposed = [0, words.length - 3, words.length - 2, words.length - 1];
       return { value: request.schema.parse({ scenes: proposed.map((start, i) => ({
         summary: anchors[i], visualPrompt: `Still frame ${i + 1} showing the observatory action.`,
         startSeconds: 10 * i, endSeconds: 10 * (i + 1),
@@ -81,9 +123,49 @@ describe("scene planning", () => {
       bible: emptyStoryBible(), settings: story.scenes, targetSceneCount: 4, exactSceneCount: true, reviewDraft: true,
     });
     expect(result.value.scenes.map(scene => scene.narrationStartWord)).toEqual(starts);
-    expect(result.warnings).toContain("Scene review corrected narration grounding and boundaries.");
-    expect(provider.calls).toHaveLength(3);
+    expect(result.warnings).toContain("Rebound scene cuts to the reviewed narration anchors.");
+    expect(provider.calls).toHaveLength(2);
   });
+  it("treats shot exclusions and completed exits as context without hiding actual appearances", () => {
+    expect(hasDepictedIdentityMention("Seraphina remains off-frame.", ["Seraphina"])).toBe(false);
+    expect(hasDepictedIdentityMention("Use a single instant without adding injuries or showing Zhang Yongxing.", ["Zhang", "Zhang Yongxing"])).toBe(false);
+    expect(hasDepictedIdentityMention("The leader looks toward the exit where Asher has disappeared. Keep Asher Sterling off-frame.", ["Asher", "Asher Sterling"])).toBe(false);
+    expect(hasDepictedIdentityMention("Keep Asher off-frame. Asher stands beside Seraphina.", ["Asher", "Asher Sterling"])).toBe(true);
+  });
+
+  it.each([["chapter", false], ["summary", false], ["chapter", true], ["summary", true], ["chapter", "persistent"], ["summary", "persistent"]] as const)("keeps off-screen cast out of %s artwork (correction needed: %s)", async (sourceType, conflict) => {
+    const { story } = await fixture();
+    const narration = "Zhang gave the order earlier. The leader turns toward Seraphina.";
+    const provider = new SceneLLM();
+    provider.generateStructured = async request => {
+      provider.calls.push(request);
+      return { value: request.schema.parse({ scenes: [{
+        summary: "The leader follows Zhang's order.",
+        visualPrompt: conflict && (provider.calls.length === 2 || (conflict === "persistent" && provider.calls.length === 3)) ? "Zhang stands beside the leader." : "The leader turns toward Seraphina.",
+        characters: ["The leader", "Zhang"], startSeconds: 0, endSeconds: 20,
+        narrationStartWord: 0, narrationEndWord: tokenizeNarration(narration).length,
+        narrationAnchor: "The leader turns toward Seraphina.",
+        castPresence: [
+          { character: "The leader", status: "present", evidence: "The leader turns toward Seraphina." },
+          { character: "Zhang", status: "off_screen", evidence: "Zhang gave the order earlier." },
+          { character: "Seraphina", status: "present", evidence: "Seraphina steps outside." },
+        ],
+      }] }) };
+    };
+    const result = await planVisualScenes(provider, story.pipeline.scenePlanner, {
+      sourceType, sourceId: "fixture", sourceLabel: "Ambush", narration, durationSeconds: 20,
+      bible: emptyStoryBible(), settings: story.scenes, targetSceneCount: 1, reviewDraft: true,
+    });
+    expect(result.value.scenes[0]).toMatchObject({ characters: ["The leader"], summary: "The leader follows Zhang's order." });
+    expect(result.value.scenes[0]!.castPresence?.map(entry => entry.character)).toEqual(["The leader", "Zhang"]);
+    expect(provider.calls).toHaveLength(conflict ? 3 : 2);
+    if (conflict) expect(provider.calls[2].instructions).toContain("Artwork prompt includes Zhang");
+    if (conflict === "persistent") {
+      expect(result.value.scenes[0]).toMatchObject({ castPresenceReview: expect.stringContaining("Zhang") });
+      expect(result.warnings).toContain("Scene planning saved with cast conflicts requiring artwork review.");
+    }
+  });
+
   it("rejects an unsupported narration anchor during artwork preflight before the provider runs", async () => {
     const { root, story, paths } = await fixture();
     const result = await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
@@ -189,10 +271,21 @@ describe("scene planning", () => {
   it("uses the saved scene count when regenerating without a count override", async () => {
     const { root, story } = await fixture();
     await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    story.scenes.maximumDurationSeconds = 10;
     const provider = new SceneLLM();
     const result = await planStoredScenes({ root, story, chapter: 1, provider, force: true });
     expect(provider.calls[0].input).toContain("TARGET SCENE COUNT: exactly 2");
     expect(result.manifest.scenes).toHaveLength(2);
+  });
+  it("lets the blank UI count use automatic pacing even when the chapter has a saved count", async () => {
+    const { root, story } = await fixture();
+    await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    const provider = new SceneLLM();
+    await planStoredScenes({ root, story, chapter: 1, provider, automaticPacing: true });
+    expect(provider.calls[0].input).toContain("TARGET SCENE COUNT: approximately");
+    expect(provider.calls[0].input).toContain("ALLOWED SCENE COUNT:");
+    const { value } = await new SceneLLM().generateStructured(provider.calls[0]);
+    expect(provider.calls[0].schema.safeParse({ scenes: Array.from({ length: 100 }, () => value.scenes[0]) }).success).toBe(false);
   });
   it("enforces a requested count before spending on draft review", async () => {
     const { root, story } = await fixture();
@@ -306,6 +399,25 @@ describe("scene planning", () => {
     expect(updated.scenes[1]).toEqual(planned.manifest.scenes[1]);
     await expect(updateStoredScene({ root, story, chapter: 1, sceneId: original.id, scene: edited, expectedFingerprint: sceneContentFingerprint(original) })).rejects.toThrow("changed since it was opened");
   });
+  it("saves single and bulk scene drafts with display-only artwork dimensions", async () => {
+    const { root, story } = await fixture();
+    await planStoredScenes({ root, story, chapter: 1, provider: new SceneLLM() });
+    await generateStoredArtwork({ root, story, chapter: 1, provider: new FakeImages(), sceneId: "scene-001" });
+    const { scenes } = sceneManifestSchema.parse(JSON.parse(await readFile(storyPaths(root, story.slug, 1).scenesManifest, "utf8")));
+    const original = scenes[0]!;
+    const versions = original.artwork.versions;
+    expect(versions.length).toBeGreaterThan(0);
+    const draft = { ...original, summary: "Cast edit", artwork: {
+      ...original.artwork, versions: versions.map(version => ({ ...version, original: { width: 1280, height: 720 } })),
+    } };
+    const single = await updateStoredScene({ root, story, chapter: 1, sceneId: original.id, scene: draft, expectedFingerprint: sceneEditFingerprint(original) });
+    expect(single.scenes[0]?.summary).toBe("Cast edit");
+    expect(single.scenes[0]?.artwork.versions).toEqual(versions);
+    const bulk = await updateStoredSceneManifest({ root, story, chapter: 1, scenes: [{ ...draft, summary: "Bulk edit" }, ...single.scenes.slice(1)] });
+    expect(bulk.scenes[0]?.summary).toBe("Bulk edit");
+    expect(bulk.scenes[0]?.artwork.versions).toEqual(versions);
+  });
+
   it("re-resolves Chapter scene entity IDs from edited character names and removes stale identities", async () => {
     const { root, story, paths } = await fixture();
     await atomicWriteJson(paths.bibleUpdate, { chapterSummary: "Two canonical characters.", characters: [
@@ -410,9 +522,7 @@ describe("scene planning", () => {
     await expect(applyStoredSceneRegeneration({ root, story, chapter: 1, sceneId: currentScene.id, proposal: nextProposal })).rejects.toThrow("changed since the proposal");
   });
   it("documents per-scene fields, the importance rubric, and subtitle timing usage", () => {
-    // Bumped to v3: the planner schema gained visualChanges and the
-    // instructions gained the PREVIOUS VISUAL CONTINUITY contract.
-    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v29-shot-consistency");
+    expect(SCENE_PLANNER_PROMPT_VERSION).toBe("scene-planner-v52-separation-review");
     expect(scenePlannerInstructions).toMatch(/summary.*characters.*location/s);
     expect(scenePlannerInstructions).toMatch(/major for a pivotal set-piece.*standard for a normal story beat.*transition for connective/s);
     expect(scenePlannerInstructions).toMatch(/OPTIONAL SUBTITLE TIMING is provided, use it/i);

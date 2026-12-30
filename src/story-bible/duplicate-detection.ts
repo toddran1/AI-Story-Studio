@@ -547,11 +547,19 @@ export function findDuplicateSuggestions(
     }
   }
 
+  const relationshipsByEntity = new Map<string, NonNullable<DuplicateContext["relationships"]>>();
+  for (const relationship of context?.relationships ?? context?.bible?.canonicalRelationships ?? []) {
+    for (const id of new Set([relationship.sourceEntityId, relationship.targetEntityId])) {
+      const entries = relationshipsByEntity.get(id) ?? [];
+      entries.push(relationship);
+      relationshipsByEntity.set(id, entries);
+    }
+  }
   const output: DuplicateSuggestion[] = [];
 
   for (const [id, [a, b]] of pairs) {
     if (hasUnverifiedSharedTitle(a, b)) continue;
-    const scored = duplicateScore(a, b, context);
+    const scored = duplicateScore(a, b, { relationships: relationshipsByEntity.get(a.id) ?? [] });
     // Preserve strict merge scoring while still surfacing identical labels of
     // different classes as a review-only suggestion in the editor.
     let score = a.type !== b.type && normalizeEntityName(a.canonicalName) === normalizeEntityName(b.canonicalName) && scored.conflict !== "original_name" && scored.conflict !== "relationship"

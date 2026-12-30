@@ -20,6 +20,7 @@ type SummaryJobCompletionIntent = {
 
 export function SummariesPage({ slug, onJob, activeJob }: Props) {
   const [items, setItems] = useState<SummaryRow[]>([]);
+  const [opening, setOpening] = useState<string>();
   const [selected, setSelected] = useState<StorySummary>();
   const [context, setContext] = useState<{ minChapter?: number; maxChapter?: number }>();
   const [creating, setCreating] = useState(false);
@@ -190,13 +191,17 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
     const generation = ++selectionGeneration.current;
     selectedId.current = id;
     dirty.current = false;
+    setOpening(id);
+    setError("");
     try {
-      const value = await api<{ summary: StorySummary }>(`/stories/${slug}/summaries/${id}`);
+      const value = await api<{ summary: StorySummary }>(`/stories/${slug}/summaries/${id}?view=text`);
       if (generation !== selectionGeneration.current || selectedId.current !== id) return;
       setSelected(value.summary);
       setCreating(false);
     } catch (value) {
       if (generation === selectionGeneration.current) setError(message(value));
+    } finally {
+      if (generation === selectionGeneration.current) setOpening(undefined);
     }
   };
 
@@ -253,9 +258,13 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
     const id = selected.id;
     try {
       await del(`/stories/${slug}/summaries/${id}`);
-      selectedId.current = undefined;
-      dirty.current = false;
-      setSelected(undefined);
+      if (selectedId.current === id) {
+        selectionGeneration.current++;
+        selectedId.current = undefined;
+        dirty.current = false;
+        setOpening(undefined);
+        setSelected(undefined);
+      }
       setItems((current) => current.filter((item) => item.id !== id));
       void loadList();
     } catch (value) {
@@ -279,6 +288,7 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
             selectionGeneration.current++;
             selectedId.current = undefined;
             dirty.current = false;
+            setOpening(undefined);
             setCreating(true);
             setSelected(undefined);
           }}
@@ -357,7 +367,7 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
             items.map((item) => (
               <button
                 key={item.id}
-                className={selected?.id === item.id ? "active" : ""}
+                className={(opening ?? selected?.id) === item.id ? "active" : ""}
                 onClick={() => void open(item.id)}
               >
                 <div>
@@ -394,7 +404,7 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
           )}
         </div>
         <div className="summary-desk">
-          {creating ? (
+          {opening && opening !== selected?.id ? <p role="status">Loading summary…</p> : creating ? (
             <form className="summary-create" onSubmit={generate}>
               <header>
                 <span>NEW SUMMARY</span>
@@ -540,6 +550,8 @@ export function SummariesPage({ slug, onJob, activeJob }: Props) {
             </form>
           ) : selected ? (
             <SummaryLayers
+              key={selected.id}
+              verifyMedia
               slug={slug}
               summary={selected}
               busy={Boolean(busy)}

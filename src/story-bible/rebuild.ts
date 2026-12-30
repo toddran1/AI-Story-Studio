@@ -78,7 +78,7 @@ export async function rebuildStoryBibleBeforeChapter(root: string, slug: string,
   }
   const last = inputs.at(-1);
   if (last && !options.chapterOverride) {
-    if (useDiskCheckpoints && options.replayCheckpointPath) {
+    if (useDiskCheckpoints && options.replayCheckpointPath && replayCheckpoint?.throughChapter !== last.number) {
       await saveReplayCheckpoint(options.replayCheckpointPath, last, bible).catch((error) => logger.warn({ event: "story_bible.replay_checkpoint_write_failed", err: String(error) }));
     }
     recentPrefixes.delete(cacheKey);
@@ -106,10 +106,11 @@ export async function computeStaleExtractionChapters(root: string, slug: string)
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const stale = await mapLimit(numbers, 16, async (number) => {
     const metadata = await readJsonIfExists<Chapter>(storyPaths(root, slug, number).chapterMeta);
-    if (!metadata || !(await readJsonIfExists(storyPaths(root, slug, number).bibleUpdate))) return undefined;
+    if (!metadata) return undefined;
     const state = metadata.stages?.storyBible;
     if (state?.status === "failed" && !state.outputFingerprint && !state.completedAt) return undefined;
-    if (state?.status !== "complete" || state.staleReason || (currentSources && metadata.source?.fingerprint !== currentSources.get(number))) return number;
+    if (state?.status === "complete" && !state.staleReason && (!currentSources || metadata.source?.fingerprint === currentSources.get(number))) return undefined;
+    if (await readJsonIfExists(storyPaths(root, slug, number).bibleUpdate)) return number;
     return undefined;
   });
   const result = stale.filter((number): number is number => number !== undefined).sort((a, b) => a - b);

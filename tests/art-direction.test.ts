@@ -6,6 +6,7 @@ import {
   loadStoryArtDirection,
   saveStoryArtDirection,
   createPreset,
+  seedStyleReferences,
   updatePreset,
   deletePreset,
   duplicatePreset,
@@ -75,6 +76,22 @@ describe("Story Art Direction Presets", () => {
     const reloaded = await loadStoryArtDirection(root, slug);
     const flashback = reloaded.presets.find((p) => p.id === created.id);
     expect(flashback?.visualTone).toBe("Dark nostalgic tragedy");
+  });
+
+  it("seeds an empty new preset once and respects replacement and removal", async () => {
+    const preset = await createPreset(root, slug, { name: "New style" });
+    const first = { chapter: 4, sceneId: "scene-006", versionNumber: 12 };
+    const second = { summaryId: "sum_12345678-1234-1234-1234-123456789abc", sceneId: "scene-001", versionNumber: 1 };
+    const readReference = async () => (await loadStoryArtDirection(root, slug)).presets.find(item => item.id === preset.id)?.styleReference;
+
+    await seedStyleReferences(root, slug, new Map([[preset.id, first]]));
+    expect(await readReference()).toEqual(first);
+    await updatePreset(root, slug, preset.id, { styleReference: second });
+    await seedStyleReferences(root, slug, new Map([[preset.id, first]]));
+    expect(await readReference()).toEqual(second);
+    await updatePreset(root, slug, preset.id, { styleReference: null, autoStyleReference: false });
+    await seedStyleReferences(root, slug, new Map([[preset.id, first]]));
+    expect(await readReference()).toBeNull();
   });
 
   it("duplicates an existing preset", async () => {

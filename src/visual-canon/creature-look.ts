@@ -11,9 +11,19 @@ export function proposedCreatureState(description: string): SceneCreatureGroup["
   return undefined;
 }
 
+/** A saved group may carry its canonical entity ID in the form slot. */
+export function explicitCreatureFormId(group: Pick<SceneCreatureGroup, "formId">, entity: Pick<CanonicalEntity, "id"> | undefined): string | undefined {
+  return group.formId === entity?.id ? undefined : group.formId ?? undefined;
+}
+
+export function requiredCreatureVisibleCount(group: Pick<SceneCreatureGroup, "count" | "visibleCount">): number | undefined {
+  const { count, visibleCount } = group;
+  return visibleCount != null && (count == null || visibleCount <= count) ? visibleCount : undefined;
+}
+
 /** Named individuals can reuse their approved chapter-era without a second form approval. */
 export function matchingIndividualCreatureEra(profile: VisualEntityProfile | undefined, entity: CanonicalEntity, group: SceneCreatureGroup, chapter?: number, eraId?: string): VisualAppearanceEra | undefined {
-  if (!profile || group.formId || (group.count ?? 1) > 1 || (profile.creatureIdentity ?? entity.visualIdentityKind) !== "individual" || (!chapter && !eraId)) return undefined;
+  if (!profile || explicitCreatureFormId(group, entity) || (group.count ?? 1) > 1 || (profile.creatureIdentity ?? entity.visualIdentityKind) !== "individual" || (!chapter && !eraId)) return undefined;
   const era = profile.appearanceEras?.find(item => item.status === "approved" && (eraId ? item.id === eraId : item.startChapter <= chapter! && (item.endChapter === undefined || chapter! <= item.endChapter)));
   if (!era) return undefined;
   const state = era.creatureState ?? proposedCreatureState([era.appearance,era.visualPrompt,era.creature?.anatomy,era.creature?.species].filter(Boolean).join(" ")) ?? "living";

@@ -200,12 +200,38 @@ describe("summary visual production M23 parity", () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it("reports missing creature form approval during recap artwork preflight", async () => {
+    const slug = "demo-story";
+    const summary = await summaries.get(slug, id);
+    const scene = summary.scenePlan!.scenes[0]!;
+    const entityId = "ent_000000000000000000000123";
+    const paths = storyPaths(root, slug, 1);
+    const bible = storyBibleSchema.parse(JSON.parse(await readFile(paths.bible, "utf8")));
+    const entity = canonicalEntitySchema.parse({
+      id: entityId, type: "concept", sourceBucket: "creatures", canonicalName: "Goblin", firstAppearance: 1, lastKnownAppearance: 1,
+    });
+    scene.creatureGroups = [{ id: "goblins", entity: entityId, label: "Living goblin", state: "living", formId: "form_living", appearance: "", excerpt: "" }];
+    scene.visualPrompt = "A living goblin steps through the dungeon doorway.";
+    await atomicWriteJson(paths.bible, { ...bible, canonicalEntities: [...bible.canonicalEntities, entity] });
+    await atomicWriteJson(summaryPath(root, slug, id), summary);
+
+    const estimate = await visuals.artwork(slug, id, { dryRun: true });
+    expect(estimate).toMatchObject({ preflight: { ready: false, requiresDecision: expect.arrayContaining([
+      expect.objectContaining({ entityId, approvalScopes: expect.arrayContaining([
+        expect.objectContaining({ kind: "form", id: "form_living", state: "living" }),
+      ]) }),
+    ]) } });
+    expect(imageCalls).toHaveLength(0);
+  });
+
   it("reports recap cast review and rejects a frame made for a previous verified holder", async () => {
     const slug = "demo-story";
     const summary = await summaries.get(slug, id);
     const scene = summary.scenePlan!.scenes[0]!;
     scene.characters = ["Vice Guild Master"];
     scene.narrationText = "The Vice Guild Master enters.";
+    scene.summary = "The Vice Guild Master enters.";
+    scene.visualPrompt = "Wide shot of the Vice Guild Master stepping through the doorway.";
     const paths = storyPaths(root, slug, 1);
     const bible = storyBibleSchema.parse(JSON.parse(await readFile(paths.bible, "utf8")));
     const people = ["First Holder", "Second Holder"].map((canonicalName, index) => canonicalEntitySchema.parse({

@@ -276,7 +276,7 @@ export type ResolvedVisualContinuity = {
 };
 
 export type ContinuitySceneInput = {
-  sequence?: { id?: string; axis?: string; positions: Array<{ name: string; position: string; facing: string; movement?: string }> };
+  sequence?: { id?: string; axis?: string; geography?: string; positions: Array<{ name: string; position: string; facing: string; movement?: string; landmarkPosition?: string }> };
   id: string;
   appearanceChapter?: number;
   location?: string;

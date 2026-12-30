@@ -367,3 +367,8 @@
 .cost-record-details summary{cursor:pointer;color:var(--violet-soft)}.cost-record-details small{display:block;margin-top:5px}.cost-record-details a{color:var(--violet-soft)}
 
 .chapter-table:has(.selectable){overflow-x:auto}
+
+.video-artwork-review { color: var(--text, #f2f0f6); }
+.video-artwork-review::backdrop { background: rgb(0 0 0 / 65%); }
+.video-artwork-review section { border-top: 1px solid var(--line); padding-block: 8px; }
+.video-artwork-review li { margin-block: 5px; }

@@ -62,6 +62,8 @@ export interface ClassificationContext {
   promotedReferenceIds?: Set<string>;
   parentAssignments?: Record<string, string>;
   manualOverrides?: Record<string, any>;
+  exactCanonicalMatches?: (names: ReadonlySet<string>) => CanonicalEntity[];
+  exactMinorMatches?: (names: ReadonlySet<string>) => NonNullable<ClassificationContext["minorReferences"]>;
 }
 
 const SUB_LOCATION_KEYWORDS = [
@@ -185,48 +187,47 @@ export function classifyEntityPersistenceSync(
     };
   }
 
+  const canonicalMatches = context.exactCanonicalMatches?.(allCandidateNames) ??
+    context.canonicalEntities.filter((entity) =>
+      [entity.canonicalName, entity.originalName, ...entity.aliases].some(name => allCandidateNames.has(normalizeEntityName(name))));
+
   // 3. Protected / manual canonical decisions
-  for (const entity of context.canonicalEntities) {
-    const entityNames = [entity.canonicalName, entity.originalName, ...entity.aliases].map(normalizeEntityName).filter(Boolean);
-    if (entityNames.some((n) => allCandidateNames.has(n))) {
-      const override = context.manualOverrides?.[entity.id];
-      const isProtected =
-        entity.canonicalNameLocked ||
-        override?.canonicalNameLocked ||
-        Boolean(entity.preferredNarrationName || override?.preferredNarrationName) ||
-        Boolean(entity.localizedNaming || override?.localizedNaming) ||
-        entity.pronunciation?.locked ||
-        entity.pronunciation?.source === "manual" ||
-        Boolean(override?.pronunciation?.locked || override?.pronunciation?.source === "manual") ||
-        entity.origin === "manual" ||
-        Boolean(override?.notes || (entity.notes && entity.notes.trim().length > 0)) ||
-        Boolean(override?.status) ||
-        Boolean(override?.aliases && override.aliases.length > 0) ||
-        Boolean(override?.aliasNarrationRules && override.aliasNarrationRules.length > 0) ||
-        Boolean(entity.aliasNarrationRules && entity.aliasNarrationRules.length > 0);
+  for (const entity of canonicalMatches) {
+    const override = context.manualOverrides?.[entity.id];
+    const isProtected =
+      entity.canonicalNameLocked ||
+      override?.canonicalNameLocked ||
+      Boolean(entity.preferredNarrationName || override?.preferredNarrationName) ||
+      Boolean(entity.localizedNaming || override?.localizedNaming) ||
+      entity.pronunciation?.locked ||
+      entity.pronunciation?.source === "manual" ||
+      Boolean(override?.pronunciation?.locked || override?.pronunciation?.source === "manual") ||
+      entity.origin === "manual" ||
+      Boolean(override?.notes || (entity.notes && entity.notes.trim().length > 0)) ||
+      Boolean(override?.status) ||
+      Boolean(override?.aliases && override.aliases.length > 0) ||
+      Boolean(override?.aliasNarrationRules && override.aliasNarrationRules.length > 0) ||
+      Boolean(entity.aliasNarrationRules && entity.aliasNarrationRules.length > 0);
 
-      if (isProtected) {
-        return {
-          disposition: "canonical",
-          confidence: 1.0,
-          existingEntityId: entity.id,
-          reason: `Protected canonical entity with manual configuration: '${entity.canonicalName}'`,
-        };
-      }
-    }
-  }
-
-  // 4. Matches established canonical entity (without manual protection)
-  for (const entity of context.canonicalEntities) {
-    const entityNames = [entity.canonicalName, entity.originalName, ...entity.aliases].map(normalizeEntityName).filter(Boolean);
-    if (entityNames.some((n) => allCandidateNames.has(n))) {
+    if (isProtected) {
       return {
         disposition: "canonical",
         confidence: 1.0,
         existingEntityId: entity.id,
-        reason: `Matches established canonical entity '${entity.canonicalName}'`,
+        reason: `Protected canonical entity with manual configuration: '${entity.canonicalName}'`,
       };
     }
+  }
+
+  // 4. Matches established canonical entity (without manual protection)
+  const established = canonicalMatches[0];
+  if (established) {
+    return {
+      disposition: "canonical",
+      confidence: 1.0,
+      existingEntityId: established.id,
+      reason: `Matches established canonical entity '${established.canonicalName}'`,
+    };
   }
 
   // 2. Check if candidate was previously demoted in manual overlay
@@ -245,7 +246,7 @@ export function classifyEntityPersistenceSync(
 
   // 3. Matches established minor reference
   if (context.minorReferences) {
-    for (const ref of context.minorReferences) {
+    for (const ref of context.exactMinorMatches?.(allCandidateNames) ?? context.minorReferences) {
       const refNames = [ref.name, ref.originalName, ...(ref.aliases ?? [])].map(normalizeEntityName).filter(Boolean);
       if (refNames.some((n) => allCandidateNames.has(n))) {
         return {
@@ -537,6 +538,22 @@ export interface BibleAnalysisReport {
  * Analyzes all existing canonical entities in a story to discover cleanup opportunities.
  * Purely read-only; does not modify any files.
  */
+function indexClassificationNames<T>(items: readonly T[], namesOf: (item: T) => readonly (string | undefined)[]) {
+  const byName = new Map<string, Set<number>>();
+  items.forEach((item, position) => {
+    for (const name of namesOf(item).flatMap(name => name ? [normalizeEntityName(name)] : []).filter(Boolean)) {
+      const positions = byName.get(name) ?? new Set<number>();
+      positions.add(position);
+      byName.set(name, positions);
+    }
+  });
+  return (names: ReadonlySet<string>) => {
+    const positions = new Set<number>();
+    for (const name of names) for (const position of byName.get(name) ?? []) positions.add(position);
+    return [...positions].sort((a, b) => a - b).map(position => items[position]!);
+  };
+}
+
 export async function analyzeStoryBible(
   root: string,
   slug: string,
@@ -565,6 +582,10 @@ export async function analyzeStoryBible(
   // shared review context) pass them in so detection never runs twice; the
   // scoring itself is unchanged.
   const duplicateSuggestions = options.duplicateSuggestions ?? findDuplicateSuggestions(bible.canonicalEntities, { bible });
+  const entityMap = new Map(bible.canonicalEntities.map((entity) => [entity.id, entity]));
+  const protectedRelationshipIds = new Set(bible.canonicalRelationships
+    .filter((relationship) => relationship.locked || relationship.origin === "manual")
+    .flatMap((relationship) => [relationship.sourceEntityId, relationship.targetEntityId]));
   const duplicatePairs = new Map<
     string,
     {
@@ -580,8 +601,8 @@ export async function analyzeStoryBible(
   for (const suggestion of duplicateSuggestions) {
     if (suggestion.confidence >= 0.70) {
       const [firstId, secondId] = suggestion.entityIds;
-      const first = bible.canonicalEntities.find((e) => e.id === firstId);
-      const second = bible.canonicalEntities.find((e) => e.id === secondId);
+      const first = entityMap.get(firstId!);
+      const second = entityMap.get(secondId!);
       if (first && second) {
         // A rendering duplicate must point at the established identity, even
         // when the stray rendering was seen earlier or has a locked name.
@@ -605,8 +626,9 @@ export async function analyzeStoryBible(
     }
   }
 
+  const canonicalMatches = indexClassificationNames(bible.canonicalEntities, entity => [entity.canonicalName, entity.originalName, ...entity.aliases]);
+  const minorMatches = indexClassificationNames(bible.minorReferences ?? [], ref => [ref.name, ref.originalName, ...(ref.aliases ?? [])]);
   const recommendations: BibleAnalysisRecommendation[] = [];
-  const entityMap = new Map(bible.canonicalEntities.map((e) => [e.id, e]));
   // Persistence classifications only consult a provider when one is supplied;
   // duplicate detection above is always deterministic.
   const classificationSource: "deterministic" | "ai" = options.provider ? "ai" : "deterministic";
@@ -628,7 +650,7 @@ export async function analyzeStoryBible(
     if (override?.status) protectedReasons.push(`Manual status: ${override.status}`);
     if (override?.aliases && override.aliases.length > 0) protectedReasons.push("Manual aliases configured");
     if ((entity.aliasNarrationRules && entity.aliasNarrationRules.length > 0) || (override?.aliasNarrationRules && override.aliasNarrationRules.length > 0)) protectedReasons.push("Alias narration rules configured");
-    if (bible.canonicalRelationships.some((r) => (r.sourceEntityId === entity.id || r.targetEntityId === entity.id) && (r.locked || r.origin === "manual"))) {
+    if (protectedRelationshipIds.has(entity.id)) {
       protectedReasons.push("Protected relationship exists");
     }
 
@@ -690,6 +712,8 @@ export async function analyzeStoryBible(
         canonicalEntities: bible.canonicalEntities.filter((e) => e.id !== entity.id),
         minorReferences: bible.minorReferences,
         manualOverrides,
+        exactCanonicalMatches: names => canonicalMatches(names).filter(match => match.id !== entity.id),
+        exactMinorMatches: minorMatches,
       },
       options,
     );

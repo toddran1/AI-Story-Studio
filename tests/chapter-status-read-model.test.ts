@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { getChapterStatusReadModel, getScenesIndexRow, getAudioChapterPage, getAudioSummary, getVideoChapterPage, getVideoSummary, getOutputsSummary, getOutputsPage, getScenesIndex, getScenesChapter, getChapterPage, getQaPage, getQaSummary, getProductionStatus, normalizeChapterSearch, getStoryDashboard, getStoryOverview, invalidateChapterStatusDerivedReads } from "../apps/server/catalog.js";
+import { getChapter, getChapterStatusReadModel, getScenesIndexRow, getAudioChapterPage, getAudioSummary, getVideoChapterPage, getVideoSummary, getOutputsSummary, getOutputsPage, getScenesIndex, getScenesChapter, getChapterPage, getQaPage, getQaSummary, getProductionStatus, normalizeChapterSearch, getStoryDashboard, getStoryOverview, invalidateChapterStatusDerivedReads } from "../apps/server/catalog.js";
 import { defaultStory } from "../src/config/load-config.js";
 import { loadEnvironment } from "../src/config/env.js";
 import { atomicWriteJson } from "../src/storage/atomic-write.js";
@@ -37,6 +37,26 @@ describe("chapter status read model", () => {
     expect(builds(root, slug)).toBe(2);
   });
 
+  it("keeps other chapters available when stored chapter or QA JSON is malformed", async () => {
+    const { root, slug } = await fixture();
+    try {
+      const first = storyPaths(root, slug, 1);
+      const second = storyPaths(root, slug, 2);
+      await mkdir(dirname(first.chapterMeta), { recursive: true });
+      await mkdir(dirname(second.chapterMeta), { recursive: true });
+      await writeFile(first.chapterMeta, "{");
+      await writeFile(first.qa, "{");
+      await writeFile(second.audio, "audio");
+      await writeFile(second.alignment, "{");
+      expect(await getChapter(root, slug, 2)).toMatchObject({ chapter: 2, audioAvailable: true, alignment: undefined });
+      expect((await getStoryOverview(root, slug)).counts).toMatchObject({ chapters: 2, complete: 1 });
+      const rows = await getChapterPage(root, slug, { page: 1, pageSize: 25, filter: "all" });
+      expect(rows.items).toMatchObject([{ chapter: 1, audioAvailable: false }, { chapter: 2, audioAvailable: true }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("serves targeted Scenes rows and aggregate counts from one shared status projection", async () => {
     const { root, slug } = await fixture();
     const now = new Date().toISOString();
@@ -49,7 +69,7 @@ describe("chapter status read model", () => {
       });
     }
     const index = await getScenesIndex(root, slug);
-    const key = `chapter_status\0${root}\0${slug}`;
+    const key = `chapter_status_overview\0${root}\0${slug}`;
     const buildsBeforeRowRead = storyReadCacheStats().builds[key];
     const first = await getScenesIndexRow(root, slug, 1);
     expect(first.row).toEqual(index.chapters[0]);
@@ -88,9 +108,14 @@ describe("chapter status read model", () => {
       await atomicWriteJson(paths.chapterMeta, { chapter, originalTitle: chapter === 25 ? "The Blue Lantern!" : `Chapter ${chapter}`, sourceLanguage: "zh-CN", outputLanguage: "en-US", counts: { originalCharacters: 1, englishWords: 0, narrationWords: 0 }, createdAt: now, updatedAt: now, stages: { ingestion: { status: "pending" }, translation: { status: "pending" }, narration: { status: "pending" }, qa: { status: "pending" }, storyBible: { status: "pending" }, tts: { status: "pending" } } });
       await atomicWriteJson(paths.qa, qa(chapter <= 25 ? "pass" : chapter <= 45 ? "warn" : "fail"));
     }
+    expect((await getStoryOverview(root, slug)).counts).toMatchObject({ chapters: 55, pass: 25, warn: 20, fail: 10 });
+    expect((await getStoryDashboard(root, slug)).counts.chapters).toBe(55);
     const first = await getChapterPage(root, slug, { page: 1, pageSize: 25, filter: "all" });
     expect(first.items).toHaveLength(25); expect(first.total).toBe(55);
     expect((await getChapterPage(root, slug, { page: 1, pageSize: 25, filter: "all", query: " blue,  lantern " })).items.map((item) => item.chapter)).toEqual([25]);
+    expect(first.items[0]?.qaStale).toBe(true);
+    expect(builds(root, slug)).toBe(0);
+    expect(storyReadCacheStats().builds[`chapter_status_overview\0${root}\0${slug}`]).toBe(1);
     const summary = await getQaSummary(root, slug);
     expect(summary.counts).toMatchObject({ pass: 25, warn: 20, fail: 10, totalEvaluated: 55 });
     const page = await getQaPage(root, slug, { page: 2, pageSize: 10, status: "warn" });
@@ -125,12 +150,14 @@ describe("chapter status read model", () => {
     const outputs = await getOutputsPage(root, slug, "chapterAudio", 1, 25);
     expect(outputs.items).toHaveLength(25); expect(outputs.total).toBe(27);
     expect((await getOutputsPage(root, slug, "chapterAudio", 2, 25)).items).toHaveLength(2);
-    expect(builds(root, slug)).toBe(1);
+    expect(builds(root, slug)).toBe(0);
+    expect(storyReadCacheStats().builds[`chapter_status_overview\0${root}\0${slug}`]).toBe(1);
     const index = await getScenesIndex(root, slug);
     expect(index.chapters).toHaveLength(30); expect(index.manifest).toBeUndefined();
     const detail = await getScenesChapter(root, slug, 2);
     expect(detail.selectedChapter).toBe(2); expect(detail).not.toHaveProperty("chapters");
-    expect(builds(root, slug)).toBe(1);
+    expect(builds(root, slug)).toBe(0);
+    expect(storyReadCacheStats().builds[`chapter_status_overview\0${root}\0${slug}`]).toBe(1);
   });
 
   it("shares one Artwork Output Index across pages and summary, then invalidates on manifest writes", async () => {

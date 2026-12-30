@@ -25,7 +25,8 @@ export function SceneFilmstrip<T extends FilmstripScene>({ scenes, imageFor, sta
         className={`${scene.importance ?? "standard"} ${scene.artwork?.review ?? "unreviewed"}`}
         title={`${scene.id}: ${statusFor?.(scene) ?? (scene.disabled ? "Disabled" : "Planned")}`}
         onClick={() => onSelect(scene)}>
-        <i />{image ? <img src={image} alt="" /> : <span>{scene.id.replace("scene-", "")}</span>}
+        <i />{image && <img src={image} alt="" />}
+        <span>{scene.id.replace("scene-", "")}</span>
         <small>{time(scene.startSeconds)}–{time(scene.endSeconds)}</small>
       </button>;
     })}

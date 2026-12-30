@@ -18,6 +18,8 @@ export function sceneEditableState(scene: Scene) {
     overrides: scene.overrides,
     visualChanges: scene.visualChanges,
     ...(scene.sequence ? { sequence: scene.sequence } : {}),
+    ...(scene.requiredText ? { requiredText: scene.requiredText } : {}),
+    ...(scene.checkedState?.length ? { checkedState: scene.checkedState } : {}),
   };
 }
 

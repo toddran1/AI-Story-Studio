@@ -1,13 +1,14 @@
+import { checkedStateDetail, renderCheckedState } from "../src/scenes/checked-state-text.js";
 import { describe, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artworkRepairDirection } from "../src/artwork/repair.js";
 import { serializeArtworkReviewInput } from "../src/artwork/review-input.js";
-import { runArtworkReview } from "../src/artwork/review.js";
+import { pendingArtworkReview, runArtworkReview } from "../src/artwork/review.js";
 import { sceneSchema } from "../src/scenes/types.js";
 import {
-  focusedArtworkFindings, mergeArtworkRecheck, scoreArtworkReview, visualCheckSchema, VISUAL_CHECK_CATEGORIES,
+  analyzeArtworkVisuals, focusedArtworkFindings, mergeArtworkRecheck, scoreArtworkReview, visualCheckSchema, VISUAL_CHECK_CATEGORIES,
   type VisualCheck,
 } from "../src/artwork/visual-check.js";
 
@@ -22,6 +23,49 @@ function verdict(requestId: string, findings: Partial<VisualCheck> = {}) {
 }
 
 describe("artwork QA safeguards", () => {
+  it("keeps legacy exclusions from being negated twice", () => {
+    const legacy = "The sky above the restored golden pillar is clear of the skull apparition.";
+    expect(checkedStateDetail("forbidden", legacy)).toBe("the skull apparition");
+    expect(renderCheckedState("forbidden", legacy)).toBe("Keep out: the skull apparition");
+    expect(renderCheckedState("forbidden", "No arrows remain embedded in the goblin; recovered arrows are separate."))
+      .toBe("Keep out: arrows embedded in the goblin");
+    expect(renderCheckedState("forbidden", "Attackers stay off-screen.")).toBe("Attackers stay off-screen.");
+  });
+
+  it("preserves verified cast and landmark staging during an unrelated repair", () => {
+    const check = verdict("platform", {
+      identity: { ...match, requirement: "One physical depiction of Asher." },
+      composition: { ...match, requirement: "Gao stands on a visible raised platform." },
+      wardrobe: { status: "mismatch", observation: "Gao wears a bright coat." },
+    });
+    const repair = artworkRepairDirection(check, scoreArtworkReview(check, 80).mismatches, []);
+    expect(repair.preserve).toEqual(["One physical depiction of Asher.", "Gao stands on a visible raised platform."]);
+  });
+
+  it("keeps extra limbs and incorrect action ownership as independent repair findings", () => {
+    const check = verdict("scene-007", {
+      anatomy: { status: "mismatch", impact: "blocking", defectKey: "extra-limb",
+        requirement: "Asher has two legs.", observation: "A third shoe and leg extend from Asher toward the door." },
+      actionOwnership: { status: "mismatch", impact: "blocking", defectKey: "wrong-action-actor",
+        requirement: "The unseen attacker kicks while Asher reacts.", observation: "Asher's extra foot is braced against the door." },
+    });
+    const scored = scoreArtworkReview(check, 80);
+    expect(scored.passed).toBe(false);
+    expect(scored.mismatches.map(finding => finding.category)).toEqual(["anatomy", "actionOwnership"]);
+    expect(artworkRepairDirection(check, scored.mismatches, []).instruction).toContain("actionOwnership:");
+  });
+
+  it("recomposes on the first confirmed medium mismatch and leaves advisory style drift alone", () => {
+    const finding = {
+      status: "mismatch" as const, requirement: "Modeled 3D characters.", defectKey: "art-direction-medium",
+      observation: "The figures use drawn contours and flat 2D cel shading.",
+    };
+    const blocked = verdict("style", { composition: { ...finding, impact: "blocking" } });
+    expect(artworkRepairDirection(blocked, scoreArtworkReview(blocked, 80).mismatches, []).recompose).toBe(true);
+    const advisory = verdict("style", { composition: { ...finding, impact: "advisory" } });
+    expect(scoreArtworkReview(advisory, 80)).toMatchObject({ passed: true, mismatches: [] });
+  });
+
   it("keeps distant extras and incidental temple strands advisory without ignoring a real wardrobe or framing defect", () => {
     const check = verdict("initial", {
       crowdDiversity: { status: "mismatch", impact: "advisory", observation: "Distant figures share dark coats." },
@@ -30,6 +74,30 @@ describe("artwork QA safeguards", () => {
     });
     expect(focusedArtworkFindings(check)).toEqual([]);
     expect(scoreArtworkReview(check, 80).mismatches.map(item => item.category)).toEqual(["composition"]);
+  });
+
+  it.each([
+    { impact: "advisory" as const, requirement: "Keep the small recovered arrow off the floor.", expected: "mismatch" },
+    { impact: "blocking" as const, requirement: undefined, expected: "uncertain" },
+  ])("keeps a $impact finding without material evidence out of the repair gate", async ({ impact, requirement, expected }) => {
+    const reviewed = verdict("checked-state", {
+      equipment: { status: "mismatch", impact, requirement,
+        observation: "Two arrow shafts protrude from the goblin.", defectKey: "goblin-embedded-arrows" },
+    });
+    const check = await analyzeArtworkVisuals({
+      provider: {
+        name: "openai", supportsImageInputs: true,
+        validateConfiguration: async () => {}, generateText: async () => ({ text: "" }),
+        generateStructured: async request => ({ value: request.schema.parse(reviewed) }),
+      },
+      model: { provider: "openai", model: "fixture" }, expected: "{}",
+      imageFingerprint: "source", targetFingerprint: "shot",
+      images: [{ data: Buffer.from("test"), mimeType: "image/png" }],
+    });
+    expect(check.equipment.status).toBe(expected);
+    expect(scoreArtworkReview(check, 80)).toMatchObject({
+      passed: true, mismatches: [],
+    });
   });
 
   it("requires explicit new evidence before escalating a disputed crowd observation into a repair", () => {
@@ -72,6 +140,7 @@ describe("artwork QA safeguards", () => {
     const focused = verdict("focused", { count: { status: "not_applicable", observation: "Forty-eight is a spoken roster, with no required total in this frame." } });
     expect(scoreArtworkReview(initial, 80).passed).toBe(false);
     expect(scoreArtworkReview(mergeArtworkRecheck(initial, focused, ["count"], false), 80).passed).toBe(true);
+    expect(scoreArtworkReview(mergeArtworkRecheck(initial, initial, ["count"], false), 80).passed).toBe(true);
   });
 
   it("preserves verified fixes and requires a repeated visible defect before recomposing", () => {
@@ -122,12 +191,15 @@ describe("artwork QA safeguards", () => {
       }));
       const scene = sceneSchema.parse({
         id: sceneId, startSeconds: 0, endSeconds: 5, summary: "At the door", visualPrompt: "At the door",
-        artwork: { status: "complete", review: "unreviewed", versions },
+        artwork: { status: "complete", review: "approved", approvedVersionId: "v1", versions: versions.map(version => ({
+          ...version, review: version.id === "v1" ? "approved" : "unreviewed", automaticReviewPending: version.id === "v3",
+        })) },
       });
       for (const version of versions) await writeFile(join(directory, `${version.id}.json`), JSON.stringify(verdict(version.id, {
         imageFingerprint: version.imageFingerprint,
         equipment: { status: "mismatch", observation: "The unrequested shoulder straps remain visible." },
       })));
+      expect(pendingArtworkReview(scene)?.id).toBe("v3");
       const result = await runArtworkReview({
         sceneId, versionId: "v3", passingScore: 80, maxRepairs: 2, automatic: true,
         qa: () => { throw new Error("Paid QA must be unnecessary after a saved verdict"); },
@@ -141,6 +213,7 @@ describe("artwork QA safeguards", () => {
         }),
       });
       expect(result).toMatchObject({ outcome: "limit_reached", repairs: 2, imageRequests: 2, versionId: "v3" });
+      expect(scene.artwork.approvedVersionId).toBe("v1");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

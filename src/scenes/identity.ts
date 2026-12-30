@@ -14,6 +14,7 @@ export type CharacterResolutionKind =
 export type ResolvedSceneCharacter = {
   name: string;
   entityId?: string;
+  ambiguousEntityIds?: string[];
   canonicalName?: string;
   profileStatus?: "draft" | "approved" | "missing";
   visualProfileId?: string;
@@ -25,6 +26,9 @@ export function resolveSceneVisualEntity(
   entities: CanonicalEntity[],
   visualProfiles?: Record<string, VisualEntityProfile> | VisualEntityProfile[],
 ): ResolvedSceneCharacter {
+  const ambiguous = (matches: CanonicalEntity[]): ResolvedSceneCharacter => ({
+    name, resolution: "unresolved", ambiguousEntityIds: matches.map(entity => entity.id),
+  });
   const trimmed = name.trim();
   if (!trimmed) {
     return { name, resolution: "unresolved" };
@@ -32,7 +36,7 @@ export function resolveSceneVisualEntity(
 
   // 1. Check if name is already an exact canonical entity ID
   if (/^ent_[a-f0-9]{24}$/.test(trimmed)) {
-    const matched = entities.find((e) => e.id === trimmed);
+    const matched = entities.find((e) => e.id === trimmed) ?? entities.find((e) => e.mergedFromIds?.includes(trimmed));
     if (matched) {
       return buildResolvedCharacter(name, matched, "exact_id", visualProfiles);
     }
@@ -50,9 +54,7 @@ export function resolveSceneVisualEntity(
   if (canonicalMatches.length === 1) {
     return buildResolvedCharacter(name, canonicalMatches[0]!, "canonical_name", visualProfiles);
   }
-  if (canonicalMatches.length > 1) {
-    return { name, resolution: "unresolved" };
-  }
+  if (canonicalMatches.length > 1) return ambiguous(canonicalMatches);
 
   // 3. Preferred narration name match
   const preferredMatches = entities.filter(
@@ -61,9 +63,7 @@ export function resolveSceneVisualEntity(
   if (preferredMatches.length === 1) {
     return buildResolvedCharacter(name, preferredMatches[0]!, "preferred_name", visualProfiles);
   }
-  if (preferredMatches.length > 1) {
-    return { name, resolution: "unresolved" };
-  }
+  if (preferredMatches.length > 1) return ambiguous(preferredMatches);
 
   // 4. Localized naming (fullName or shortName)
   const localizedMatches = entities.filter(
@@ -74,9 +74,7 @@ export function resolveSceneVisualEntity(
   if (localizedMatches.length === 1) {
     return buildResolvedCharacter(name, localizedMatches[0]!, "localized_name", visualProfiles);
   }
-  if (localizedMatches.length > 1) {
-    return { name, resolution: "unresolved" };
-  }
+  if (localizedMatches.length > 1) return ambiguous(localizedMatches);
 
   // 5. Original name match
   const originalMatches = entities.filter(
@@ -85,9 +83,7 @@ export function resolveSceneVisualEntity(
   if (originalMatches.length === 1) {
     return buildResolvedCharacter(name, originalMatches[0]!, "original_name", visualProfiles);
   }
-  if (originalMatches.length > 1) {
-    return { name, resolution: "unresolved" };
-  }
+  if (originalMatches.length > 1) return ambiguous(originalMatches);
 
   // 6. Aliases match
   const aliasMatches = entities.filter(
@@ -96,6 +92,8 @@ export function resolveSceneVisualEntity(
   if (aliasMatches.length === 1) {
     return buildResolvedCharacter(name, aliasMatches[0]!, "alias", visualProfiles);
   }
+
+  if (aliasMatches.length > 1) return ambiguous(aliasMatches);
 
   // 7. Unresolved
   return { name, resolution: "unresolved" };

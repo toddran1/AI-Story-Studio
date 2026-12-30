@@ -1,8 +1,11 @@
+import { hasDepictedIdentityMention } from "./presence-mentions.js";
+import { normalizeEntityName, allIdentityRenderings } from "../story-bible/entity-identity.js";
+import { checkPlannedShots } from "./shot-checks.js";
 import type { loadSceneChapterContext } from "./chapter-context.js";
 import { z } from "zod";
-import { bindNarrationSpans, sceneNarrationIssues, timeNarrationScenes } from "./narration-spans.js";
-import { normalizeProductionSceneTiming, normalizeSceneTiming } from "./timing.js";
-import { normalizeSequence } from "./sequence.js";
+import { bindNarrationSpans, recoverNarrationSpans, sceneNarrationIssues, timeNarrationScenes } from "./narration-spans.js";
+import { normalizeProductionSceneTiming, normalizeSceneTiming, sceneCountBounds } from "./timing.js";
+import { missingSeparationAnchors, normalizeSequence } from "./sequence.js";
 import { resolveVisualEntities } from "./identity.js";
 import { resolveVisualEntityType } from "../visual-canon/fields.js";
 import { StageModelConfig, providerHasCapability } from "../domain/provider.js";
@@ -16,9 +19,13 @@ import { withRetry } from "../batch/retry.js";
 import { retryConfigSchema } from "../batch/types.js";
 
 export async function planScenes(provider: LLMProvider, config: StageModelConfig, input: { chapter: number; title?: string; chapterContext?: VisualPlanningInput["chapterContext"]; narration: string; durationSeconds: number; bible: StoryBible; settings: SceneSettings; subtitles?: string; visualContinuity?: string; visualProfileContext?: string; sceneCanon?: string; visualDirectionContext?: string; requireNarrationSpans?: boolean; targetSceneCount?: number; onPhase?: VisualPlanningInput["onPhase"] }) {
-  const target = input.targetSceneCount ?? Math.max(1, Math.min(input.settings.maximumScenesPerChapter, Math.round(input.durationSeconds / input.settings.targetDurationSeconds)));
+  const bounds = sceneCountBounds(input.durationSeconds, input.settings);
+  if (input.targetSceneCount === undefined && bounds.minimum > bounds.maximum) {
+    throw new Error(`Automatic pacing cannot fit this chapter. Its duration requires at least ${bounds.minimum} scenes, but the settings allow at most ${bounds.maximum}. Adjust the pacing or enter a scene count.`);
+  }
+  const target = input.targetSceneCount ?? Math.min(bounds.maximum, Math.max(bounds.minimum, Math.round(input.durationSeconds / input.settings.targetDurationSeconds)));
   return planVisualScenes(provider, config, {
-    ...input, reviewDraft: true, exactSceneCount: input.targetSceneCount !== undefined, sourceType: "chapter", sourceId: String(input.chapter), targetSceneCount: target,
+    ...input, reviewDraft: true, sceneCountRange: input.targetSceneCount === undefined ? bounds : undefined, exactSceneCount: input.targetSceneCount !== undefined, sourceType: "chapter", sourceId: String(input.chapter), targetSceneCount: target,
     sourceLabel: `CHAPTER: ${input.chapter}\nTITLE: ${input.title ?? `Chapter ${input.chapter}`}`,
   });
 }
@@ -38,6 +45,7 @@ export type VisualPlanningInput = {
   reviewDraft?: boolean;
   onPhase?: (phase: "draft" | "review") => void;
   exactSceneCount?: boolean;
+  sceneCountRange?: { minimum: number; maximum: number };
 };
 
 /** Shared provider boundary. Callers supply bounded canonical context, not an entire novel. */
@@ -66,11 +74,13 @@ export async function planVisualScenes(provider: LLMProvider, config: StageModel
   const baseSchema = summary ? summaryPlannedScenesSchema : plannedScenesSchema;
   const schema = input.exactSceneCount
     ? baseSchema.extend({ scenes: baseSchema.shape.scenes.length(input.targetSceneCount, `Exactly ${input.targetSceneCount} scenes were requested`) })
-    : baseSchema;
+    : input.sceneCountRange
+      ? baseSchema.extend({ scenes: baseSchema.shape.scenes.min(input.sceneCountRange.minimum).max(input.sceneCountRange.maximum) })
+      : baseSchema;
   const request = { model: config.model,
     instructions: scenePlannerInstructions + "\n" + SCENE_STILL_DIRECTION + (input.reviewDraft ? "\nFor each scene provide narrationAnchor, an exact short excerpt in its assigned words that supports the depicted action or state. Choose the action first, then find its word indices. Check that the later scenes still have enough assigned narration." : "") + "\nShared titles such as Captain, Family Head, and Vice Guild Master describe a role. Use a specific person's name in the cast only when the narrated beat establishes who holds that role. Preserve the title when the holder is unclear. If two participants use the same title, keep a separate cast entry for each participant. Split into distinct scenes when the title changes holders between beats. A character's name or profile elsewhere in the Story Bible does not identify this scene's officeholder." + (summary ? "\nPlan only the events in the final recap narration, not every event in its source chapters. Use semantic visual beats first; the target scene count is pacing guidance, not permission to omit the ending. Localized full/short names refer to the same canonical entity in the identity map. Use that entity's supported visual traits. Supporting canonical context must never expand or rewrite the narration. For each summary scene set appearanceChapter to the actual source chapter of the depicted beat when supported; otherwise leave it null. Respect approved appearance-era boundaries; never use a later transformation or costume for an earlier beat. Emit a flashback transition when moving backward in time. For each summary scene provide zero-based narrationStartWord (inclusive) and narrationEndWord (exclusive) using the supplied narration word array. Cover every word exactly once in chronological order." : "") +
       (!summary && (input.requireNarrationSpans || input.reviewDraft) ? "\nFor each scene, supply the inclusive start and exclusive end word indices from NARRATION WORDS. Cover every word exactly once." : "") + (!summary && input.requireNarrationSpans ? "\nSet appearanceChapter to the depicted chapter for a flashback when the source establishes it, and set the visual transition to flashback." : "") + (input.visualDirectionContext ? "\nRespect the supplied saved visual-direction settings and manual overrides as editorial constraints. Do not contradict or erase them; generated visual beats and prompts should work within them." : ""),
-    input: `${input.sourceLabel}\nAUDIO DURATION: ${input.durationSeconds.toFixed(3)} seconds\nTARGET SCENE COUNT: ${input.exactSceneCount ? `exactly ${input.targetSceneCount}. Return that many scenes, combining related beats within the same shot when needed.` : `approximately ${input.targetSceneCount}`}\nSCENE DURATION GUIDANCE: ${input.settings.minimumDurationSeconds}-${input.settings.maximumDurationSeconds} seconds\n\nCANONICAL STORY BIBLE:\n${JSON.stringify(promptBible, null, 2)}${input.sceneCanon ? `\n\nNARRATION-BEAT CANON (dated reference; narration controls what is visible):\n${input.sceneCanon}` : ""}${context}${input.chapterContext?.length ? `\n\nNEIGHBORING CHAPTER PASSAGES (setup and payoff only):\n${JSON.stringify(input.chapterContext)}` : ""}${profileContext}${input.visualDirectionContext ? `\n\nSAVED VISUAL DIRECTION (editorial constraints):\n${input.visualDirectionContext}` : ""}${input.visualContinuity ? `\n\nPREVIOUS VISUAL CONTINUITY (inherited temporary state — current narration is authoritative):\n${input.visualContinuity}` : ""}${summary || input.requireNarrationSpans || input.reviewDraft ? `\nNARRATION WORDS (zero-indexed):\n${JSON.stringify(narrationWords)}` : ""}\n\nOPTIONAL SUBTITLE TIMING:\n${input.subtitles ?? "Unavailable"}\n\nFINAL NARRATION:\n${input.narration}`,
+    input: `${input.sourceLabel}\nAUDIO DURATION: ${input.durationSeconds.toFixed(3)} seconds\nTARGET SCENE COUNT: ${input.exactSceneCount ? `exactly ${input.targetSceneCount}. Return that many scenes, combining related beats within the same shot when needed.` : `approximately ${input.targetSceneCount}`}${input.sceneCountRange ? `\nALLOWED SCENE COUNT: ${input.sceneCountRange.minimum}–${input.sceneCountRange.maximum}. Combine related beats within this range and cover the ending.` : ""}\nSCENE DURATION GUIDANCE: ${input.settings.minimumDurationSeconds}-${input.settings.maximumDurationSeconds} seconds\n\nCANONICAL STORY BIBLE:\n${JSON.stringify(promptBible, null, 2)}${input.sceneCanon ? `\n\nNARRATION-BEAT CANON (dated reference; narration controls what is visible):\n${input.sceneCanon}` : ""}${context}${input.chapterContext?.length ? `\n\nNEIGHBORING CHAPTER PASSAGES (setup and payoff only):\n${JSON.stringify(input.chapterContext)}` : ""}${profileContext}${input.visualDirectionContext ? `\n\nSAVED VISUAL DIRECTION (editorial constraints):\n${input.visualDirectionContext}` : ""}${input.visualContinuity ? `\n\nPREVIOUS VISUAL CONTINUITY (inherited temporary state — current narration is authoritative):\n${input.visualContinuity}` : ""}${summary || input.requireNarrationSpans || input.reviewDraft ? `\nNARRATION WORDS (zero-indexed):\n${JSON.stringify(narrationWords)}` : ""}\n\nOPTIONAL SUBTITLE TIMING:\n${input.subtitles ?? "Unavailable"}\n\nFINAL NARRATION:\n${input.narration}`,
     schemaName: summary ? "summary_scene_plan" : "chapter_scene_plan", schema };
   const warnings: string[] = [];
   const retry = retryConfigSchema.parse({});
@@ -79,6 +89,52 @@ export async function planVisualScenes(provider: LLMProvider, config: StageModel
   if (input.exactSceneCount && result.value.scenes.length !== input.targetSceneCount) {
     throw new Error(`Scene planner returned ${result.value.scenes.length} scenes. Exactly ${input.targetSceneCount} were requested. Retry scene planning to produce the requested count.`);
   }
+  const checkPresence = (scenes: typeof result.value.scenes, apply = false) => {
+    const issues: string[] = [];
+    for (const [index, scene] of scenes.entries()) {
+      if (!scene.castPresence?.length) continue;
+      if (scene.narrationStartWord == null || scene.narrationEndWord == null) {
+        if (apply) scene.castPresence = null;
+        continue;
+      }
+      const start = scene.narrationStartWord;
+      const end = scene.narrationEndWord;
+      const normalize = (text: string) => tokenizeNarration(text).map(word => word.toLowerCase().replace(/[^\p{L}\p{N}]+$/u, "")).join(" ");
+      const nearby = ` ${normalize(narrationWords.slice(Math.max(0, start - 120), end).join(" "))} `;
+      const anchor = normalize(scene.narrationAnchor ?? "");
+      const assigned = normalize(narrationWords.slice(start, end).join(" "));
+      const at = anchor && ` ${assigned} `.indexOf(` ${anchor} `);
+      const throughAnchor = typeof at === "number" && at >= 0
+        ? ` ${normalize(narrationWords.slice(Math.max(0, start - 120), start).join(" ") + " " + assigned.slice(0, at + anchor.length))} `
+        : nearby;
+      const castKey = (name: string) => resolveVisualEntities([name], input.bible.canonicalEntities)[0]?.id ?? normalizeEntityName(name);
+      const conflicting = new Set(scene.castPresence.flatMap(entry =>
+        scene.castPresence!.some(other => castKey(other.character) === castKey(entry.character) && other.status !== entry.status)
+          ? [castKey(entry.character)] : []));
+      const verified = scene.castPresence.filter(entry => {
+        const excerpt = normalize(entry.evidence);
+        if (excerpt && (entry.status === "present" ? throughAnchor : nearby).includes(` ${excerpt} `) &&
+            !conflicting.has(castKey(entry.character))) return true;
+        if (apply) warnings.push(`Scene ${index + 1}: ignored unsupported cast presence evidence for ${entry.character}.`);
+        return false;
+      });
+      if (apply) scene.castPresence = verified;
+      for (const entry of verified) {
+        if (entry.status === "present") continue;
+        const key = castKey(entry.character);
+        const entity = input.bible.canonicalEntities.find(candidate => candidate.id === key);
+        const removed = scene.characters.filter(name => castKey(name) === key);
+        if (hasDepictedIdentityMention(scene.visualPrompt, [entry.character, ...removed, ...(entity ? allIdentityRenderings(entity) : [])])) {
+          const message = `Artwork prompt includes ${entry.character}, marked ${entry.status}. Correct the cast or the artwork prompt before generating this scene.`;
+          issues.push(`Scene ${index + 1}: ${message}`);
+          if (apply) Object.assign(scene, { castPresenceReview: message });
+        }
+        if (apply) scene.characters = scene.characters.filter(name => castKey(name) !== key);
+      }
+    }
+    return issues;
+  };
+
   if (input.reviewDraft) {
     const draft = result.value.scenes;
     // Use the same boundaries as the persisted plan, including when the
@@ -92,18 +148,20 @@ export async function planVisualScenes(provider: LLMProvider, config: StageModel
       : normalizeSceneTiming(timing, input.durationSeconds, input.settings), input.narration);
     input.onPhase?.("review");
     const reviewSchema = baseSchema.extend({ scenes: baseSchema.shape.scenes.length(draft.length) });
-    const requestReview = (boundaryCorrection = "") => withRetry(() => provider.generateStructured({
+    const requestReview = (boundaryCorrection = "", candidate = draft) => withRetry(() => provider.generateStructured({
       ...request,
       schema: reviewSchema,
       instructions: request.instructions + "\n" + sceneDraftReviewInstructions +
         `\nThe draft has exactly ${draft.length} scenes. Return exactly ${draft.length} scenes in the same order. Shift word boundaries between neighboring scenes as needed while keeping every scene slot.` + boundaryCorrection,
       input: request.input +
-        "\n\nDRAFT SCENES TO REVIEW:\n" + JSON.stringify(draft.map((scene, index) => ({
+        "\n\nDRAFT SCENES TO REVIEW:\n" + JSON.stringify(candidate.map((scene, index) => ({
           ...scene,
           startSeconds: spans[index]!.startSeconds, endSeconds: spans[index]!.endSeconds,
           narrationStartWord: spans[index]!.narrationStartWord, narrationEndWord: spans[index]!.narrationEndWord,
           assignedNarration: spans[index]!.narrationText,
           copiedNarrationPrompt: isCopiedNarration(scene.visualPrompt),
+          copiedNarrationSummary: isCopiedNarration(scene.summary),
+          missingSeparationAnchors: missingSeparationAnchors({ ...scene, sequence: normalizeSequence(scene.sequence) }),
         }))),
     }), retry).catch((error: unknown) => {
       const validation = error instanceof ProviderError ? error.cause : error;
@@ -145,29 +203,47 @@ export async function planVisualScenes(provider: LLMProvider, config: StageModel
         }
       }
     };
-    const review = await requestReview();
+    const draftChecks = checkPlannedShots(draftWithSpans, narrationWords, false).warnings;
+    const review = await requestReview(draftChecks.length ? `\nDRAFT CUT AND STATE CHECKS:\n${draftChecks.slice(0, 20).join("\n")}` : "");
     recordUsage(review.usage);
     let reviewed = normalizeReview(review.value);
     if (!reviewed) warnings.push(`Scene review returned a different scene count. Kept the ${draft.length}-scene draft.`);
+    if (reviewed && requireAnchors && (!validSpans(reviewed) || groundingIssues(reviewed).length)) {
+      const recovered = recoverNarrationSpans(reviewed, narrationWords);
+      if (recovered && !groundingIssues(recovered).length) {
+        reviewed = recovered;
+        warnings.push("Rebound scene cuts to the reviewed narration anchors.");
+      }
+    }
     const invalidBoundaries = !!reviewed && proposedSpans(reviewed) && !validSpans(reviewed);
+    const presenceIssues = checkPresence(reviewed ?? draftWithSpans);
     const reviewIssues = reviewed ? groundingIssues(reviewed) : draftIssues;
-    if (invalidBoundaries || reviewIssues.length) {
+    if (invalidBoundaries || reviewIssues.length || presenceIssues.length) {
       // Lock the original spans only when they were internally valid and
       // grounded. A failed draft cannot become the fallback for another review.
       const lockDraft = invalidBoundaries && !requireAnchors && !draftIssues.length;
       const instruction = lockDraft
         ? "Keep every supplied draft word span exactly as provided. Improve each scene only within its assigned narration."
         : "Locate the quoted action evidence first. Reassign the word boundaries to include those actions, especially in the last scenes. Keep the scene count and return contiguous spans covering the entire narration. Each scene needs its own exact narrationAnchor. Avoid leaving only endings of sentences for later scene slots.";
-      const corrected = await requestReview(`\nThe previous review returned invalid narration boundaries or unsupported anchors. ${instruction}\n${reviewIssues.slice(0, 12).join("\n")}`);
+      const notes = [
+        invalidBoundaries || reviewIssues.length ? instruction : "Keep the existing valid narration spans.",
+        ...reviewIssues.slice(0, 12), ...presenceIssues.slice(0, 12),
+      ];
+      const corrected = await requestReview(`\nCorrect the following validation issues in the existing scene slots:\n${notes.join("\n")}`, lockDraft ? draftWithSpans : reviewed ?? draftWithSpans);
       recordUsage(corrected.usage);
-      const usable = normalizeReview(corrected.value);
-      reviewed = usable && validSpans(usable) && !groundingIssues(usable).length &&
+      const candidate = normalizeReview(corrected.value);
+      const usable = candidate && requireAnchors && (!validSpans(candidate) || groundingIssues(candidate).length)
+        ? recoverNarrationSpans(candidate, narrationWords) ?? candidate : candidate;
+      const grounded = usable && validSpans(usable) && !groundingIssues(usable).length &&
         (!lockDraft || usable.every((scene, index) => scene.narrationStartWord === spans[index]!.narrationStartWord &&
           scene.narrationEndWord === spans[index]!.narrationEndWord)) ? usable : undefined;
+      const initialGrounded = reviewed && validSpans(reviewed) && !reviewIssues.length ? reviewed : undefined;
+      reviewed = grounded ?? (presenceIssues.length ? initialGrounded : undefined);
       if (!reviewed && draftIssues.length) {
-        throw new Error(`Scene planning could not ground all ${draft.length} shots in the narration. ${draftIssues[0]}`);
+        throw new Error(`Scene planning could not ground all ${draft.length} shots in the narration. ${(usable && groundingIssues(usable)[0]) || reviewIssues[0] || draftIssues[0]}`);
       }
-      warnings.push(lockDraft
+      warnings.push(presenceIssues.length && reviewed ? (checkPresence(reviewed).length
+        ? "Scene planning saved with cast conflicts requiring artwork review." : "Scene review reconciled conflicting cast evidence.") : lockDraft
         ? reviewed
           ? "Scene review returned invalid narration boundaries. Reviewed again using the original scene spans."
           : "Scene review returned invalid narration boundaries and could not preserve the original spans on retry. Kept the draft."
@@ -195,11 +271,35 @@ export async function planVisualScenes(provider: LLMProvider, config: StageModel
     }
 
   }
+  const planned = result.value.scenes;
+  if (input.reviewDraft && planned.every((scene, index) => scene.narrationEndWord != null &&
+      scene.narrationStartWord === (index ? planned[index - 1]!.narrationEndWord : 0)) &&
+      planned.at(-1)?.narrationEndWord === narrationWords.length) {
+    const checked = checkPlannedShots(planned, narrationWords, true);
+    result.value.scenes = checked.scenes;
+    warnings.push(...checked.warnings);
+  } else {
+    // A legacy or malformed response can still use inferred spans, but its
+    // proposed cut cues and frame-state assertions were never verified.
+    for (const scene of planned) {
+      if (scene.cutCue || scene.checkedState?.length) warnings.push("Ignored unverified shot metadata because the plan did not provide complete narration spans.");
+      scene.cutCue = null;
+      scene.checkedState = null;
+    }
+  }
+  if (input.reviewDraft) {
+    const presenceIssues = checkPresence(result.value.scenes, true);
+    warnings.push(...presenceIssues);
+  }
   const copiedScene = result.value.scenes.findIndex(scene => isCopiedNarration(scene.visualPrompt));
   if (copiedScene >= 0) throw new Error(`Scene ${copiedScene + 1} still copies the narration into its image prompt. Scene review must replace it with direction for a single still.`);
+  const copiedSummary = result.value.scenes.findIndex(scene => isCopiedNarration(scene.summary));
+  if (copiedSummary >= 0) throw new Error(`Scene ${copiedSummary + 1} still copies the narration into its summary. Use a short description of the beat.`);
   const normalizedNarration = input.narration.replace(/\s+/g, " ").toLocaleLowerCase();
-  for (const scene of result.value.scenes) {
-    scene.sequence = normalizeSequence(scene.sequence);
+  for (const [index, scene] of result.value.scenes.entries()) {
+    const sequence = normalizeSequence(scene.sequence);
+    scene.sequence = sequence;
+    if (missingSeparationAnchors({ ...scene, sequence })) warnings.push(`Scene ${index + 1}: anchor both sides of the stated gap to landmarks before artwork.`);
     if (scene.appearanceChapter && summary && !input.sourceChapters?.includes(scene.appearanceChapter)) throw new Error("Summary scene appearanceChapter must belong to its source chapters");
     if (!scene.creatureGroups) continue;
     const ids = new Set<string>();

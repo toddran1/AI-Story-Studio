@@ -21,6 +21,10 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   if (!response.ok) throw new ApiError(typeof value.error === "string" ? value.error : `Request failed (${response.status})`, value.diagnostic, parseValidationIssues(value.validation), typeof value.code === "string" ? value.code : undefined);
   const refreshStories = options?.method && ((options.method === "POST" && (path === "/stories" || path === "/stories/from-inspection" || /^\/stories\/[a-z0-9-]+\/duplicate$/.test(path))) || (options.method === "DELETE" && /^\/stories\/[a-z0-9-]+$/.test(path)) || (options.method === "PUT" && /^\/stories\/[a-z0-9-]+\/(metadata|settings)$/.test(path)));
   if (refreshStories && typeof window !== "undefined") window.dispatchEvent(new Event("stories:changed"));
+  const profileMutation = options?.method && options.method !== "GET" && /^\/stories\/([^/]+)\/visual-profiles\//.exec(path);
+  if (profileMutation && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("visual-profiles:changed", { detail: decodeURIComponent(profileMutation[1]!) }));
+  }
   return value as T;
 }
 
@@ -95,6 +99,7 @@ export type StoryConfig = {
   narrationSettings: { profanityMode: "preserve" | "soften-strong"; bleepStrongProfanity: boolean; includeChapterTitle?: boolean };
   audio: AudioSettings;
   subtitles: SubtitleSettings; video: VideoSettings; scenes: SceneSettings; artwork: ArtworkSettings;
+  referenceSheets?: import("../../../src/artwork/reference-sheet-settings.js").ReferenceSheetSettings;
   pipeline: { translation: Model; narration: Model; qa: Model; storyBible: Model; scenePlanner: Model; tts: FishTtsConfig };
   pipelineOverrides?: Record<string, boolean>;
   productionProfiles: Record<string, { outputs: Array<"audio" | "audiobook" | "video">; artwork: boolean; repairQa: boolean; audiobookFormat: "mp3" | "m4b" }>;
@@ -254,7 +259,7 @@ export type VisualAppearanceEra = {
 };
 
 export type CreatureForm = Omit<VisualAppearanceEra, "startChapter" | "endChapter"> & { state: "living" | "dead" | "zombie" | "skeleton" | "undead" | "other"; sourceExcerpts?: string[]; detectedSource?: { scope: string; fingerprint: string; needsReview: boolean } };
-export type SceneCreatureGroup = { id: string; entity: string; label: string; state: CreatureForm["state"]; count?: number | null; formId?: string | null; appearance: string; excerpt: string };
+export type SceneCreatureGroup = { id: string; entity: string; label: string; state: CreatureForm["state"]; count?: number | null; visibleCount?: number | null; formId?: string | null; appearance: string; excerpt: string };
 
 export type VisualEntityProfile = {
   id: string;
@@ -297,6 +302,8 @@ export type ArtDirectionPreset = {
   name: string;
   isDefault: boolean;
   artStyle: ArtStyleOption;
+  styleReference?: import("../../../src/domain/art-direction.js").StyleReference | null;
+  autoStyleReference?: boolean;
   customStylePrompt: string;
   visualTone: string;
   colorDirection: string;
@@ -534,7 +541,7 @@ export type ScenesDashboard = {
   scenePlannerRouting?: ResolvedModelRouting;
   selectedChapter?: number;
   videoSubtitleMode: VideoSettings["subtitleMode"];
-  chapters: Array<{ chapter: number; title?: string; durationSeconds?: number; audioMastering: string; audioAvailable: boolean; audioStale: boolean; subtitleStatus: string; subtitlesAvailable: boolean; subtitlesStale: boolean; videoStatus: string; videoAvailable: boolean; videoStale: boolean; sceneStatus: string; artworkStatus: string }>;
+  chapters: Array<{ chapter: number; title?: string; durationSeconds?: number; audioMastering: string; audioAvailable: boolean; audioStale: boolean; subtitleStatus: string; subtitlesAvailable: boolean; subtitlesStale: boolean; videoStatus: string; videoAvailable: boolean; videoStale: boolean; sceneStatus: string; artworkStatus: string; hasScenePlan?: boolean; hasSceneArtwork?: boolean }>;
   counts: { chapters: number; planned: number; artworkReady: number };
   manifest?: SceneManifest;
   manifestStale?: boolean;

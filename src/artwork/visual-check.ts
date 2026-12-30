@@ -9,7 +9,7 @@ import { atomicWriteJson } from "../storage/atomic-write.js";
 import { withUsageScope } from "../cost/context.js";
 import { visualSceneSelectionSchema } from "../visual-canon/regeneration-selection.js";
 import { z } from "zod";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { LLMProvider } from "../llm/provider.js";
 import type { LLMImageInput } from "../llm/types.js";
@@ -31,14 +31,16 @@ const signatureRegion = z.object({
 });
 const signatureFinding = finding.extend({ region: signatureRegion.nullish() });
 
-export const VISUAL_CHECK_CATEGORIES = ["identity", "crowdDiversity", "creatureForm", "count", "signatureFeatures", "composition", "wardrobe", "eyesAndAbilities", "equipment", "injuries", "setting", "spatialContinuity"] as const;
+export const VISUAL_CHECK_CATEGORIES = ["identity", "crowdDiversity", "creatureForm", "count", "signatureFeatures", "composition", "wardrobe", "eyesAndAbilities", "equipment", "injuries", "setting", "spatialContinuity", "anatomy", "actionOwnership"] as const;
 const unknownFinding = () => ({ status: "uncertain" as const, observation: "This category was not checked by the older review. Run a current check." });
+const legacyUnchecked = () => ({ status: "not_applicable" as const, observation: "Not evaluated in this review." });
 export const visualCheckResponseSchema = z.object({ summary: z.string().min(1).max(2000), identity: finding, crowdDiversity: finding, creatureForm: finding, count: finding, signatureFeatures: signatureFinding, composition: finding,
   wardrobe: finding.default(unknownFinding), eyesAndAbilities: finding.default(unknownFinding), equipment: finding.default(unknownFinding), injuries: finding.default(unknownFinding), setting: finding.default(unknownFinding), spatialContinuity: finding.default(unknownFinding),
+  anatomy: finding.default(legacyUnchecked), actionOwnership: finding.default(legacyUnchecked),
 });
 export function visualCheckFindings(check: z.infer<typeof visualCheckResponseSchema>) { return VISUAL_CHECK_CATEGORIES.map(category => ({ category, ...check[category] })); }
 function isAdvisoryFinding(finding: ReturnType<typeof visualCheckFindings>[number]) {
-  return finding.impact === "advisory" && !["identity", "count", "creatureForm"].includes(finding.category);
+  return finding.impact === "advisory";
 }
 export function visualCheckOutcome(check: VisualCheck) {
   const findings = visualCheckFindings(check).filter(finding => !isAdvisoryFinding(finding));
@@ -76,7 +78,7 @@ export const visualCheckSchema = verdictSchema.extend({
   }).optional(),
 });
 export type VisualCheck = z.infer<typeof visualCheckSchema>;
-export const AUTOMATIC_ARTWORK_SCORE = 80;
+export const AUTOMATIC_ARTWORK_SCORE = 70;
 export const AUTOMATIC_ARTWORK_REPAIRS = 2;
 
 export function focusedArtworkFindings(check: VisualCheck) {
@@ -87,9 +89,12 @@ export function focusedArtworkFindings(check: VisualCheck) {
 export function mergeArtworkRecheck(check: VisualCheck, focused: VisualCheck, categories: Array<typeof VISUAL_CHECK_CATEGORIES[number]>, usedSignatureCrop: boolean): VisualCheck {
   const merged = { ...check, ...Object.fromEntries(categories.map(category => {
     const next = focused[category];
+    if (category === "count" && next.status === "uncertain") {
+      return [category, { ...next, impact: "advisory" }];
+    }
     // A focused recheck cannot turn limited evidence into a paid repair
     // without identifying the material requirement and concrete contradiction.
-    const requiredEvidence = category !== "identity" && category !== "count" && category !== "creatureForm";
+    const requiredEvidence = category !== "identity" && category !== "creatureForm";
     if (requiredEvidence && check[category].status === "uncertain" && next.status === "mismatch" &&
         next.impact !== "advisory" && (next.impact !== "blocking" || !next.requirement || !next.defectKey)) {
       return [category, { ...next, status: "uncertain", impact: "advisory" }];
@@ -114,8 +119,14 @@ export function mergeArtworkRecheck(check: VisualCheck, focused: VisualCheck, ca
 
 export type ArtworkReviewInput = {
   imagePath: string; checkPath: string; imageFingerprint: string; targetFingerprint: string;
-  expected: string; images: LLMImageInput[];
+  expected: string; images: LLMImageInput[]; versionMatchesFile?: boolean;
 };
+
+export function assertArtworkReviewSource(context: ArtworkReviewInput) {
+  if (context.versionMatchesFile === false) {
+    throw new Error("The artwork file no longer matches the saved version. Restore or regenerate it before running visual QA.");
+  }
+}
 
 export async function reviewArtworkEvidence(
   context: ArtworkReviewInput, provider: () => LLMProvider, model: StageModelConfig,
@@ -123,6 +134,7 @@ export async function reviewArtworkEvidence(
   beforeRequest: () => Promise<boolean>,
   onRecheck?: () => void,
 ): Promise<VisualCheck | undefined> {
+  assertArtworkReviewSource(context);
   const cached = await readCachedVisualCheck(context.checkPath);
   const request = {
     model, expected: context.expected, images: context.images,
@@ -140,7 +152,7 @@ export async function reviewArtworkEvidence(
   if (check.focusedReview || !focus.length) return check;
   onRecheck?.();
   const crop = focus.some(finding => finding.category === "signatureFeatures")
-    ? await cropArtworkSignature(context.imagePath, context.images[0]!, check.signatureFeatures.region)
+    ? await cropArtworkSignature(context.images[0]!, check.signatureFeatures.region)
     : undefined;
   const signatureCrop = crop && context.images.reduce((bytes, image) => bytes + image.data.length, crop.data.length) <= 24 * 1024 * 1024
     ? crop : undefined;
@@ -168,7 +180,7 @@ export async function readVisualCheckImage(path: string): Promise<{ image: LLMIm
   return { image: { data, mimeType: "image/png" }, fingerprint: createHash("sha256").update(data).digest("hex") };
 }
 /** Crop the disputed region from the same artwork bytes used for the full review. */
-export async function cropArtworkSignature(path: string, image: LLMImageInput, region: VisualCheck["signatureFeatures"]["region"]): Promise<LLMImageInput | undefined> {
+export async function cropArtworkSignature(image: LLMImageInput, region: VisualCheck["signatureFeatures"]["region"]): Promise<LLMImageInput | undefined> {
   const dimensions = imageDimensions(image.data);
   if (!dimensions || !region || region.x + region.width > 1.001 || region.y + region.height > 1.001) return;
   const { width, height } = dimensions;
@@ -179,7 +191,9 @@ export async function cropArtworkSignature(path: string, image: LLMImageInput, r
   if (right - left < 8 || bottom - top < 8) return;
   const directory = await mkdtemp(join(tmpdir(), "artwork-signature-"));
   try {
+    const path = join(directory, "reviewed.png");
     const output = join(directory, "detail.png");
+    await writeFile(path, image.data);
     await runCommand(process.env.FFMPEG_PATH || "ffmpeg", ["-v", "error", "-nostdin", "-i", path,
       "-vf", `crop=${right - left}:${bottom - top}:${left}:${top}:exact=1,scale=768:768:force_original_aspect_ratio=decrease:flags=lanczos`,
       "-frames:v", "1", output], 15_000);
@@ -211,5 +225,14 @@ export async function analyzeArtworkVisuals(options: { provider: LLMProvider; mo
     input: focus ? `FINDINGS TO RECHECK (data):\n${focus}\n\n${options.expected}` : options.expected,
     images, schemaName: focus ? "artwork_focused_recheck" : "artwork_visual_check", schema: visualCheckResponseSchema,
   });
-  return visualCheckSchema.parse({ ...response.value, checkedAt: new Date().toISOString(), imageFingerprint: options.imageFingerprint, targetFingerprint: options.targetFingerprint, promptVersion: VISUAL_CHECK_PROMPT_VERSION, provider: options.provider.name, model: options.model.model, requestId: response.usage?.requestId });
+  const verdict = visualCheckResponseSchema.parse(response.value);
+  for (const category of VISUAL_CHECK_CATEGORIES) {
+    const finding = verdict[category];
+    if (finding.status === "mismatch" && finding.impact !== "advisory" &&
+        (finding.impact !== "blocking" || !finding.requirement?.trim() || !finding.defectKey?.trim())) {
+      // An unsubstantiated mismatch can be reconsidered by the existing recheck.
+      verdict[category] = { ...finding, status: "uncertain", impact: null, defectKey: null };
+    }
+  }
+  return visualCheckSchema.parse({ ...verdict, checkedAt: new Date().toISOString(), imageFingerprint: options.imageFingerprint, targetFingerprint: options.targetFingerprint, promptVersion: VISUAL_CHECK_PROMPT_VERSION, provider: options.provider.name, model: options.model.model, requestId: response.usage?.requestId });
 }

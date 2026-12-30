@@ -255,6 +255,15 @@ export function SummaryScenePanel(props: SummaryVisualProps) {
   </section>;
 }
 
+function SummaryArtworkPreview({ url, description }: { url: string; description: string }) {
+  const [status, setStatus] = useState<"loading" | "loaded" | "failed">("loading");
+  if (status === "failed") return <p role="status">Artwork preview unavailable. <a href={url} target="_blank" rel="noreferrer">Open image</a></p>;
+  return <a href={url} target="_blank" rel="noreferrer">
+    {status === "loading" && <span role="status">Loading artwork…</span>}
+    <img src={url} alt={description} loading="lazy" onLoad={() => setStatus("loaded")} onError={() => setStatus("failed")} />
+  </a>;
+}
+
 export function SummaryArtworkPanel(props: SummaryVisualProps) {
   const { summary } = props; const { run, disabled } = useActions(props); const [selected, setSelected] = useState<string[]>([]);
   const [selectedVersionByScene, setSelectedVersionByScene] = useState<Record<string, string>>({});
@@ -379,7 +388,7 @@ export function SummaryArtworkPanel(props: SummaryVisualProps) {
     <div className="summary-artwork-grid">{visibleScenes.map((scene) => { const versions = scene.artwork.versions ?? []; const chosen = versions.find((item) => item.id === selectedVersionByScene[scene.id]) ?? versions.find((item) => item.id === scene.artwork.approvedVersionId) ?? versions.at(-1); const url = chosen ? `/api${props.base}/artwork/${scene.id}/versions/${chosen.id}` : `/api${props.base}/artwork/${scene.id}?v=${scene.artwork.imageFingerprint ?? ""}`; const state = grounding.find((item) => item.sceneId === scene.id); return <article className="summary-scene-card" key={scene.id}><header><label><input type="checkbox" checked={selected.includes(scene.id)} onChange={(event) => setSelected(event.target.checked ? [...selected, scene.id] : selected.filter((id) => id !== scene.id))} /> {scene.id}</label><span>{state?.status === "stale" ? "Scene changed — artwork is stale" : state?.status === "missing" ? "Artwork missing" : state?.status === "current" ? "Artwork current" : scene.artwork.status} · {scene.artwork.review}</span></header>
       {versions.length > 0 && <div className="summary-artwork-version"><label>Artwork version<select aria-label={`Artwork version for ${scene.id}`} value={chosen?.id ?? ""} onChange={(event) => setSelectedVersionByScene((current) => ({ ...current, [scene.id]: event.target.value }))}>{[...versions].reverse().map((version) => <option key={version.id} value={version.id}>v{version.versionNumber}{scene.artwork.approvedVersionId === version.id ? " · Approved" : ""}{version.id === versions.at(-1)?.id ? " · Latest" : ""} · {new Date(version.createdAt).toLocaleDateString()}</option>)}</select></label>{chosen && scene.artwork.approvedVersionId !== chosen.id && <button type="button" className="button" disabled={artworkDisabled || versionBusy === scene.id} onClick={() => void approveVersion(scene.id, chosen.id)}>Approve v{chosen.versionNumber}</button>}</div>}
       {chosen && <div className="summary-meta"><span>{new Date(chosen.createdAt).toLocaleString()}</span><span>{chosen.provider} · {chosen.model}</span>{chosen.original && <span>Original {chosen.original.width}×{chosen.original.height}</span>}{chosen.upscale?.finalDimensions && <span>Production {chosen.upscale.finalDimensions.width}×{chosen.upscale.finalDimensions.height}</span>}<span>Upscale: {chosen.upscale?.status ?? "not applied"}</span><span>{scene.artwork.approvedVersionId === chosen.id ? "Approved version" : chosen.id === versions.at(-1)?.id ? "Latest version" : "Historical version"}</span></div>}
-      {(chosen || scene.artwork.imageFingerprint) ? <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={scene.summary} loading="lazy" /></a> : <p>No artwork yet.</p>}<h4>{scene.summary}</h4>{scene.artwork.error && <div className="error-box">{scene.artwork.error}</div>}<div className="summary-meta"><span>{scene.artwork.provider} {scene.artwork.model}</span>{scene.artwork.manuallyEdited && <span>Manually accepted</span>}</div>
+      {(chosen || scene.artwork.imageFingerprint) ? <SummaryArtworkPreview key={url} url={url} description={scene.summary} /> : <p>No artwork yet.</p>}<h4>{scene.summary}</h4>{scene.artwork.error && <div className="error-box">{scene.artwork.error}</div>}<div className="summary-meta"><span>{scene.artwork.provider} {scene.artwork.model}</span>{scene.artwork.manuallyEdited && <span>Manually accepted</span>}</div>
       {chosen && props.slug && <ArtworkVisualCheck key={`${props.slug}:${summary.id}:${scene.id}`} slug={props.slug}
         target={{ summaryId: summary.id, sceneId: scene.id, versionId: chosen.id }}
         repairDisabled={artworkDisabled || scene.disabled}

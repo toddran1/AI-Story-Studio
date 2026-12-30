@@ -407,7 +407,7 @@ export async function suppressCanonicalEntity(root: string, slug: string, base: 
   if (!entity) throw new Error("Canonical entity was not found");
   const path = storyPaths(root, slug, 1).bibleCanonicalManual;
   const overlay = effective.overlay;
-  if (overlay.merges.some((merge) => !merge.undoneAt && merge.targetEntityId === entityId)) throw new Error("Undo active merges before removing this target entity, or suppress its source records separately");
+  if (overlay.merges.some((merge) => !merge.undoneAt && merge.targetEntityId === entityId)) throw new Error("Undo active merges before suppressing the surviving entity");
   overlay.suppressions.push(suppressionSchema.parse({ entityId, name: entity.canonicalName, originalName: entity.originalName, type: entity.type, reason, suppressedAt: new Date().toISOString(), source: "manual", snapshot: entity }));
   await atomicWriteJson(path, overlay);
   return applyCanonicalOverlay(root, slug, base);

@@ -19,13 +19,20 @@ async function root() { return mkdtemp(join(tmpdir(), "story-projects-")); }
 describe("story project management", () => {
   it("uses application defaults only when creating a new story", async () => {
     const directory = await root(); const defaults = await loadGlobalSettings(directory, env);
-    await saveGlobalSettings(directory, { ...defaults, defaultSourceLanguage: "ja-JP", defaultOutputLanguage: "en-GB", defaultProductionProfile: "everything", translation: { provider: "openai", model: "new-model" }, artwork: { provider: "gemini", model: "gemini-3.1-flash-image" } });
+    await saveGlobalSettings(directory, { ...defaults, defaultSourceLanguage: "ja-JP", defaultOutputLanguage: "en-GB", defaultProductionProfile: "everything", translation: { provider: "openai", model: "new-model" }, artwork: { ...defaults.artwork, provider: "gemini", model: "gemini-3.1-flash-image", outputResolution: "1440p" },
+      scenes: { ...defaults.scenes, minimumDurationSeconds: 40, targetDurationSeconds: 45, maximumDurationSeconds: 90 },
+      referenceSheets: { ...defaults.referenceSheets, gemini: { resolution: "2K" } } });
     const first = await createBlankStory(directory, env, metadata); expect(first.pipeline.translation.model).toBe("new-model"); expect(first.defaultProductionProfile).toBe("everything");
     expect(first.artwork).toMatchObject({ provider: "gemini", model: "gemini-3.1-flash-image" });
+    expect(first.artwork.outputResolution).toBe("1440p");
+    expect(first.scenes).toMatchObject({ minimumDurationSeconds: 40, maximumDurationSeconds: 90 });
+    expect(first.referenceSheets?.gemini.resolution).toBe("2K");
     await saveGlobalSettings(directory, { ...defaults, translation: { provider: "gemini", model: "later-model" } });
     const stored = await loadStory(storyPaths(directory, first.slug, 1).storyConfig);
     expect(stored.pipeline.translation.model).toBe("new-model");
     expect(stored.artwork).toEqual(first.artwork);
+    expect(stored.scenes).toEqual(first.scenes);
+    expect(stored.referenceSheets).toEqual(first.referenceSheets);
   });
 
   it("duplicates settings alone or the full project and always chooses a unique slug", async () => {

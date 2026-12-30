@@ -1,3 +1,4 @@
+import { referenceSheetSettingsSchema } from "../../src/artwork/reference-sheet-settings.js";
 import { stageModelConfigSchema } from "../../src/domain/provider.js";
 import { pronunciationDictionarySchema } from "../../src/domain/pronunciation-dictionary.js";
 import { readCurrentOriginal } from "../../src/source/current-original.js";
@@ -5,11 +6,13 @@ import { summarySchema } from "../../src/summaries/types.js";
 import { summaryMediaPaths } from "../../src/summaries/media.js";
 import { listSummaryMusicExports, summaryMusicExportPath } from "../../src/music/summary-export.js";
 import { readFile, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { Chapter, chapterSchema } from "../../src/domain/chapter.js";
 import { isQaIssueActive, QaResult, qaResultSchema, qaStateSchema } from "../../src/domain/qa.js";
 import { migrateQaState, openFindings, qaFindingStats } from "../../src/qa/findings.js";
+import { QaPrerequisiteError } from "../../src/qa/errors.js";
+import { identityRevealPath } from "../../src/story-bible/identity-reveals.js";
 import { deriveChapterQaFreshness, loadQaDeterministicDependencies } from "../../src/qa/freshness.js";
 import { Story, qaPolicySchema, storySchema } from "../../src/domain/story.js";
 import { StoryBible, CanonicalEntity, canonicalEntitySchema, emptyStoryBible, hasActivePronunciation, storyBibleSchema } from "../../src/domain/story-bible.js";
@@ -25,12 +28,12 @@ import { rebuildStoryBibleBeforeChapter, computeStaleExtractionChapters } from "
 import { resolveEntityVisualEvidence } from "../../src/story-bible/visual-evidence.js";
 import { exportManifestSchema } from "../../src/audio/audiobook.js";
 import { loadVideoCastContext } from "../../src/video/cast-artwork.js";
-import { selectChapterVideo, selectSummaryVideo, videoExportManifestSchema } from "../../src/video/video-export.js";
+import { videoExportManifestSchema } from "../../src/video/video-export.js";
 import { chapterMusicExportManifestSchema, chapterMusicExportPath } from "../../src/music/chapter-export.js";
 import { SceneManifest, artworkSettingsSchema, sceneManifestSchema, sceneSettingsSchema } from "../../src/scenes/types.js";
 import { sceneContentFingerprint, sceneEditFingerprint } from "../../src/scenes/manifest.js";
 import { getArtworkOutputReadRevision } from "../../src/artwork/output-index-revision.js";
-import { resolveChapterVisualContinuity, ResolvedSceneContinuity } from "../../src/visual-canon/continuity.js";
+import { continuityCanonicalEntities, resolveChapterVisualContinuity, ResolvedSceneContinuity } from "../../src/visual-canon/continuity.js";
 import { resolveSceneVisualEntity } from "../../src/scenes/identity.js";
 import { loadLatestProduction } from "../../src/production/manifest.js";
 import { ProductionManifest } from "../../src/production/types.js";
@@ -44,8 +47,8 @@ import { videoResolutionSchema } from "../../src/video/config.js";
 import { fingerprint } from "../../src/utils/hash.js";
 import { fileFingerprint } from "../../src/utils/file-fingerprint.js";
 import { logger } from "../../src/utils/logger.js";
-import { AlignmentArtifact, alignmentArtifactSchema } from "../../src/alignment/types.js";
-import { SubtitleDocument, subtitleDocumentSchema } from "../../src/subtitles/types.js";
+import { alignmentArtifactSchema } from "../../src/alignment/types.js";
+import { subtitleDocumentSchema } from "../../src/subtitles/types.js";
 import { normalizeSpeechForProvider } from "../../src/tts/speech-normalization.js";
 import { continuityInputFingerprint, continuityReviewSchema } from "../../src/story-bible/continuity.js";
 import { applyCanonicalOverlay, CanonicalOverlay, canonicalOverlaySchema, findDuplicateSuggestions, loadStoryBibleWithCanonicalOverlay } from "../../src/story-bible/canonical.js";
@@ -70,10 +73,11 @@ export function invalidateCatalogCache(root: string, slug: string) { storyCardCa
 
 export type ChapterSummary = {
   chapter: number; originalTitle?: string; translation: string; narration: string; storyBible: string; qa?: QaResult["status"];
-  qaScore?: number; qaIssues?: QaResult["issues"]; qaStale: boolean; qaNeedsVerification?: number; qaStage?: string; tts: string; audioMastering: string; continuity: string; alignment: string; subtitles: string; subtitlesAvailable: boolean; subtitlesStale: boolean; scenePlanning: string; artwork: string; video: string; audioAvailable: boolean; audioStale: boolean; videoAvailable: boolean; videoStale: boolean; durationSeconds?: number;
+  qaScore?: number; qaIssues?: QaResult["issues"]; qaStale: boolean; qaNeedsVerification?: number; qaStage?: string; tts: string; audioMastering: string; continuity: string; alignment: string; subtitles: string; subtitlesAvailable: boolean; subtitlesStale: boolean; scenePlanning: string; artwork: string; hasScenePlan: boolean; hasSceneArtwork: boolean; video: string; audioAvailable: boolean; audioStale: boolean; videoAvailable: boolean; videoStale: boolean; durationSeconds?: number;
 };
 
 type ChapterStatusProjection = {
+  index: ChapterIndex;
   rows: ChapterSummary[];
   byChapter: Map<number, ChapterSummary>;
   aggregates: { total: number; scenePlanningComplete: number; artworkComplete: number };
@@ -89,7 +93,7 @@ export async function listStories(root: string, warnings: string[] = []) {
     try {
       const paths = storyPaths(root, slug, 1); if (!(await exists(paths.storyConfig))) return undefined;
       const story = await loadStory(paths.storyConfig); const manifestRaw = await readJsonIfExists(paths.sourceManifest); const manifest = manifestRaw ? sourceManifestSchema.safeParse(manifestRaw) : undefined;
-      const chapters = await getChapterStatusReadModel(root, slug); const processed = chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete");
+      const chapters = (await getChapterStatusProjection(root, slug, "overview")).rows; const processed = chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete");
       const activity = await readActivity(root, slug, 1); const cover = (await Promise.all(["cover.jpg", "cover.jpeg", "cover.png"].map(async (name) => await exists(join(paths.story, name)) ? name : undefined))).find(Boolean); let exportNames: string[] = [];
       try { exportNames = await readdir(join(paths.story, "exports")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       const availableExports = await currentExportBadges(root, slug, exportNames, chapters);
@@ -116,15 +120,23 @@ async function storyOverviewFromRows(root: string, slug: string, chapters: Chapt
 
 export async function getStoryOverview(root: string, slug: string) {
   slugSchema.parse(slug);
-  return storyOverviewFromRows(root, slug, await getChapterStatusReadModel(root, slug));
+  return storyOverviewFromRows(root, slug, (await getChapterStatusProjection(root, slug, "overview")).rows);
 }
 
 export async function getStoryDashboard(root: string, slug: string) {
-  const startedAt = Date.now(); slugSchema.parse(slug); const chapters = await getChapterStatusReadModel(root, slug); const overview = await storyOverviewFromRows(root, slug, chapters); const latest = await loadLatestProduction(root, slug); const sourceRaw = await readJsonIfExists<SourceManifest>(storyPaths(root, slug, 1).sourceManifest); const source = sourceRaw ? sourceManifestSchema.safeParse(sourceRaw) : undefined;
+  const startedAt = Date.now();
+  slugSchema.parse(slug);
+  const [projection, latest] = await Promise.all([
+    getChapterStatusProjection(root, slug, "overview"),
+    loadLatestProduction(root, slug),
+  ]);
+  const chapters = projection.rows;
+  const overview = await storyOverviewFromRows(root, slug, chapters);
+  const source = projection.index.manifest;
   const completedStages = chapters.reduce((sum, chapter) => sum + [chapter.translation, chapter.narration, chapter.tts, chapter.audioMastering, chapter.continuity, chapter.alignment, chapter.subtitles, chapter.scenePlanning, chapter.artwork, chapter.video].filter((status) => status === "complete").length, 0);
   const current = latest?.story === slug && latest.storyFingerprint === fingerprint(overview.story) ? publicProductionManifest(latest, slug) : undefined;
   logger.debug({ event: "story.dashboard", story: slug, durationMs: Date.now() - startedAt, chapters: chapters.length });
-  return { ...overview, source: source?.success ? { type: source.data.type, origin: "url" in source.data.origin ? { url: source.data.origin.url } : { name: source.data.origin.name }, importedAt: source.data.importedAt, chapterCount: source.data.chapters.length } : undefined, progress: { processed: chapters.filter((item) => item.translation === "complete").length, audio: chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete").length, artwork: chapters.filter((item) => item.artwork === "complete").length, video: chapters.filter((item) => item.video === "complete").length }, latestProduction: current, currentProfile: current?.options.profile, estimatedRemainingStages: Math.max(0, chapters.length * 10 - completedStages) };
+  return { ...overview, source: source ? { type: source.type, origin: "url" in source.origin ? { url: source.origin.url } : { name: source.origin.name }, importedAt: source.importedAt, chapterCount: source.chapters.length } : undefined, progress: { processed: chapters.filter((item) => item.translation === "complete").length, audio: chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete").length, artwork: chapters.filter((item) => item.artwork === "complete").length, video: chapters.filter((item) => item.video === "complete").length }, latestProduction: current, currentProfile: current?.options.profile, estimatedRemainingStages: Math.max(0, chapters.length * 10 - completedStages) };
 }
 
 export function normalizeChapterSearch(value: string): string {
@@ -133,8 +145,9 @@ export function normalizeChapterSearch(value: string): string {
 
 export async function getSummariesContext(root: string, slug: string) {
   const startedAt = Date.now();
-  const chapters = await getChapterStatusReadModel(root, slug);
-  const result = { minChapter: chapters[0]?.chapter, maxChapter: chapters.at(-1)?.chapter };
+  slugSchema.parse(slug);
+  const { numbers } = await loadChapterIndex(root, slug);
+  const result = { minChapter: numbers[0], maxChapter: numbers.at(-1) };
   logger.debug({ event: "summaries.context", story: slug, durationMs: Date.now() - startedAt });
   return result;
 }
@@ -151,21 +164,35 @@ export async function getProductionStatus(root: string, slug: string) {
 export async function getChapterPage(root: string, slug: string, options: { page: number; pageSize: number; filter: z.infer<typeof chapterFilterSchema>; query?: string }) {
   const startedAt = Date.now();
   slugSchema.parse(slug); const page = Math.max(1, Math.floor(options.page)); const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize)));
-  let chapters = await getChapterStatusReadModel(root, slug);
+  const projection = await getChapterStatusProjection(root, slug, "overview");
+  let chapters = projection.rows;
   const query = normalizeChapterSearch(options.query ?? "");
   if (query) chapters = chapters.filter((item) => normalizeChapterSearch(`${item.chapter} ${item.originalTitle ?? ""}`).includes(query));
   if (options.filter === "unprocessed") chapters = chapters.filter((item) => item.translation !== "complete");
   else if (options.filter === "warn" || options.filter === "fail") chapters = chapters.filter((item) => item.qa === options.filter);
   else if (options.filter === "complete") chapters = chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete");
   const total = chapters.length; const pages = Math.max(1, Math.ceil(total / pageSize)); const safePage = Math.min(page, pages);
+  const visible = chapters.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const items = await loadSummaries(root, slug, visible.map((row) => row.chapter), projection.index);
   logger.debug({ event: "chapter.page", story: slug, page: safePage, pageSize, total, durationMs: Date.now() - startedAt });
-  return { items: chapters.slice((safePage - 1) * pageSize, safePage * pageSize), page: safePage, pageSize, total, pages };
+  return { items, page: safePage, pageSize, total, pages };
+}
+
+export async function requireChapterMediaPaths(root: string, slug: string, chapter: number) {
+  const manifest = await loadCatalogSourceManifest(root, slug);
+  if (manifest && !manifest.manifestByChapter.has(chapter)) throw new Error(`Chapter ${chapter} was not found`);
+  return storyPaths(root, slug, chapter);
 }
 
 export async function getChapter(root: string, slug: string, chapter: number) {
   slugSchema.parse(slug); if (!Number.isSafeInteger(chapter) || chapter < 1) throw new Error("Chapter must be a positive integer");
-  const paths = storyPaths(root, slug, chapter); const story = await loadStory(paths.storyConfig).catch(() => undefined); const metadataRaw = await readJsonIfExists<Chapter>(paths.chapterMeta);
-  const metadata = metadataRaw ? chapterSchema.parse(metadataRaw) : undefined; const index = await loadChapterIndex(root, slug);
+  const paths = storyPaths(root, slug, chapter);
+  const [story, metadataRaw, index] = await Promise.all([
+    loadStory(paths.storyConfig).catch(() => undefined),
+    readJsonIfExists<Chapter>(paths.chapterMeta),
+    loadChapterIndex(root, slug),
+  ]);
+  const metadata = metadataRaw ? chapterSchema.parse(metadataRaw) : undefined;
   if (index.manifest && !index.manifestByChapter.has(chapter)) throw new Error(`Chapter ${chapter} was not found`);
   const position = index.numbers.indexOf(chapter);
   const navigation = {
@@ -173,32 +200,40 @@ export async function getChapter(root: string, slug: string, chapter: number) {
     next: position >= 0 && position < index.numbers.length - 1 ? chapterLink(index, index.numbers[position + 1]!) : undefined,
   };
   const fresh = isCurrent(metadata, index.manifestByChapter.get(chapter), Boolean(index.manifest));
-  const qaRaw = await readJsonIfExists<QaResult>(paths.qa);
-  // Stale artifacts stay visible: they are loaded whenever the file exists and
-  // parsed successfully, and flagged stale instead of being withheld.
-  const alignmentRaw = await readJsonIfExists<AlignmentArtifact>(paths.alignment);
-  const alignment = alignmentRaw ? alignmentArtifactSchema.safeParse(alignmentRaw) : undefined;
-  const subtitleRaw = await readJsonIfExists<SubtitleDocument>(paths.subtitlesDocument);
-  const subtitleDocument = subtitleRaw ? subtitleDocumentSchema.safeParse(subtitleRaw) : undefined;
-  const storyContext = await readJsonIfExists(paths.storyContext);
-  const subtitlesText = await readTextIfExists(paths.subtitlesVtt);
-  // A source replacement makes derived audio/video stale, but it must remain
-  // playable and recoverable until the user explicitly regenerates it.
-  const audioFileExists = await exists(paths.audio);
-  const rawAudioExists = await exists(paths.audioRaw);
+  // Retain stale artifacts for display and playback.
+  const qa = readCatalogChapterRecord(paths.qa, qaResultSchema, slug, chapter);
+  const [qaResult, alignment, subtitleDocument, storyContext, subtitlesText,
+    audioFileExists, rawAudioExists, videoAvailable, narration, narrationTts,
+    original, translation, qaFreshness] = await Promise.all([
+    qa,
+    readCatalogChapterRecord(paths.alignment, alignmentArtifactSchema, slug, chapter),
+    readCatalogChapterRecord(paths.subtitlesDocument, subtitleDocumentSchema, slug, chapter),
+    readCatalogChapterRecord(paths.storyContext, z.unknown(), slug, chapter),
+    readTextIfExists(paths.subtitlesVtt),
+    exists(paths.audio),
+    exists(paths.audioRaw),
+    exists(paths.video),
+    readTextIfExists(paths.narration),
+    readTextIfExists(paths.narrationTts),
+    readCurrentOriginal(root, slug, chapter),
+    readTextIfExists(paths.english),
+    qa.then((value) => story && value ? deriveChapterQaFreshness(root, story, chapter, metadata?.stages.qa).catch((error) => {
+      if (!isInvalidCatalogQaInput(error)) throw error;
+      logger.warn({ event: "chapter.catalog_qa_dependencies_invalid", story: slug, chapter, error: error.name });
+      return { freshness: "needs_recheck" as const, currentFingerprint: undefined };
+    }) : undefined),
+  ]);
   const audioAvailable = audioFileExists || rawAudioExists;
   const audioStale = audioAvailable && (!fresh || metadata?.stages.audioMastering.status !== "complete" || !audioFileExists);
-  const videoAvailable = await exists(paths.video);
   const videoStale = videoAvailable && (!fresh || metadata?.stages.video.status !== "complete");
-  const narration = await readTextIfExists(paths.narration); const ttsScript = (await readTextIfExists(paths.narrationTts)) ?? narration;
+  const ttsScript = narrationTts ?? narration;
   const speech = ttsScript && story ? normalizeSpeechForProvider(ttsScript, story.outputLanguage, story.narrationSettings).normalized : undefined;
-  const qaFreshness = story && qaRaw ? await deriveChapterQaFreshness(root, story, chapter, metadata?.stages.qa) : undefined;
   return {
-    chapter, navigation, metadata, stale: !fresh || metadata?.stages.ingestion.status !== "complete", original: await readCurrentOriginal(root, slug, chapter),
-    translation: await readTextIfExists(paths.english), narration, spokenText: speech?.text, speechTransformations: speech?.transformations ?? [],
-    qa: qaRaw ? qaResultSchema.parse(qaRaw) : undefined, qaStale: Boolean(qaRaw) && (qaFreshness ? qaFreshness.freshness !== "current" : !fresh || metadata?.stages.qa.status !== "complete"), qaFingerprint: qaFreshness?.currentFingerprint, storyContext, storyContextStale: storyContext !== undefined && !fresh, audioAvailable, audioStale,
-    alignment: alignment?.success ? alignment.data : undefined, alignmentStale: Boolean(alignment?.success) && (!fresh || metadata?.stages.alignment.status !== "complete"),
-    subtitleDocument: subtitleDocument?.success ? subtitleDocument.data : undefined,
+    chapter, navigation, metadata, stale: !fresh || metadata?.stages.ingestion.status !== "complete", original,
+    translation, narration, spokenText: speech?.text, speechTransformations: speech?.transformations ?? [],
+    qa: qaResult, qaStale: Boolean(qaResult) && (qaFreshness ? qaFreshness.freshness !== "current" : !fresh || metadata?.stages.qa.status !== "complete"), qaFingerprint: qaFreshness?.currentFingerprint, storyContext, storyContextStale: storyContext !== undefined && !fresh, audioAvailable, audioStale,
+    alignment, alignmentStale: Boolean(alignment) && (!fresh || metadata?.stages.alignment.status !== "complete"),
+    subtitleDocument,
     audioUrl: audioAvailable ? `/api/stories/${slug}/chapters/${chapter}/audio` : undefined,
     subtitles: subtitlesText ?? undefined,
     subtitlesStale: subtitlesText !== undefined && (!fresh || metadata?.stages.subtitles.status !== "complete"),
@@ -236,11 +271,15 @@ export async function getQaSummary(root: string, slug: string) {
 export async function getQaPage(root: string, slug: string, options: { page: number; pageSize: number; status: QaStatusFilter }) {
   const startedAt = Date.now();
   const page = Math.max(1, Math.floor(options.page)); const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize)));
-  let chapters = (await getChapterStatusReadModel(root, slug)).filter((item) => Boolean(item.qa));
-  if (options.status === "needs-verification") chapters = chapters.filter((item) => item.qaStale || (item.qaNeedsVerification ?? 0) > 0);
+  const needsVerification = options.status === "needs-verification";
+  const projection = await getChapterStatusProjection(root, slug, needsVerification ? "full" : "overview");
+  let chapters = projection.rows.filter((item) => Boolean(item.qa));
+  if (needsVerification) chapters = chapters.filter((item) => item.qaStale || (item.qaNeedsVerification ?? 0) > 0);
   else if (options.status !== "all") chapters = chapters.filter((item) => item.qa === options.status);
   const total = chapters.length; const pages = Math.max(1, Math.ceil(total / pageSize)); const safePage = Math.min(page, pages);
-  const items = chapters.slice((safePage - 1) * pageSize, safePage * pageSize).map(qaRow);
+  const visible = chapters.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const items = (needsVerification ? visible : await loadSummaries(root, slug, visible.map((row) => row.chapter), projection.index))
+    .filter((row) => Boolean(row.qa)).map(qaRow);
   logger.debug({ event: "qa.page", story: slug, page: safePage, pageSize, total, durationMs: Date.now() - startedAt });
   return { items, page: safePage, pageSize, pages, total };
 }
@@ -298,11 +337,17 @@ function readinessFilterPredicate(filter: EntityReadinessFilter): (rows: EntityR
  * only; nothing here makes provider calls.
  */
 async function loadBibleReviewContext(root: string, slug: string) {
-  const bible = await getStoryBible(root, slug);
-  const reviewRaw = await readJsonIfExists(storyPaths(root, slug, 1).continuityReview);
+  const paths = storyPaths(root, slug, 1);
+  const [bible, reviewRaw, visualProfiles, pronunciationSuggestions, overlayRaw] = await Promise.all([
+    getStoryBible(root, slug),
+    readJsonIfExists(paths.continuityReview),
+    loadVisualProfiles(root, slug),
+    loadPronunciationSuggestions(root, slug),
+    readJsonIfExists(paths.bibleCanonicalManual),
+  ]);
   const review = reviewRaw ? continuityReviewSchema.safeParse(reviewRaw) : undefined;
-  const activeIds = new Set(bible.canonicalEntities.map((item) => item.id));
-  const findings = review?.success ? review.data.findings.filter((item) => item.entityIds.some((id) => activeIds.has(id)) && !(item.type === "identity_alias_ambiguity" && item.entityIds.length === 2 && bible.rejectedMergePairs.some(pair => pair.every(id => item.entityIds.includes(id))))) : [];
+  const entitiesById = new Map(bible.canonicalEntities.map((item) => [item.id, item]));
+  const findings = review?.success ? review.data.findings.filter((item) => item.entityIds.some((id) => entitiesById.has(id)) && !(item.type === "identity_alias_ambiguity" && item.entityIds.length === 2 && bible.rejectedMergePairs.some(pair => pair.every(id => item.entityIds.includes(id))))) : [];
   const openCounts = new Map<string, number>();
   for (const finding of findings.filter((item) => item.status === "open")) for (const id of finding.entityIds) openCounts.set(id, (openCounts.get(id) ?? 0) + 1);
   const duplicateSuggestions = findDuplicateSuggestions(bible.canonicalEntities, { bible });
@@ -310,14 +355,12 @@ async function loadBibleReviewContext(root: string, slug: string) {
   const typeConflicts = new Set<string>();
   for (const suggestion of duplicateSuggestions) {
     for (const id of suggestion.entityIds) duplicateCounts.set(id, (duplicateCounts.get(id) ?? 0) + 1);
-    const [first, second] = suggestion.entityIds.map((id) => bible.canonicalEntities.find((entity) => entity.id === id));
+    const [first, second] = suggestion.entityIds.map((id) => entitiesById.get(id));
     if (first && second && areTypesIncompatible(first.type, second.type)) { typeConflicts.add(first.id); typeConflicts.add(second.id); }
   }
-  const [visualProfiles, pronunciationSuggestions] = await Promise.all([loadVisualProfiles(root, slug), loadPronunciationSuggestions(root, slug)]);
   // Deterministic exact-name collisions: distinct from fuzzy duplicate
   // suggestions above and never fed into merge automation.
   const namingCollisions = findNamingCollisions(bible.canonicalEntities).filter(item => !(item.entities.length === 2 && bible.rejectedMergePairs.some(pair => pair.every(id => item.entities.some(entity => entity.id === id)))));
-  const overlayRaw = await readJsonIfExists(storyPaths(root, slug, 1).bibleCanonicalManual);
   const parsedOverlay = overlayRaw ? canonicalOverlaySchema.safeParse(overlayRaw) : undefined;
   const readinessOf = (entity: CanonicalEntity) => entityReadiness(entity, {
     continuityOpenCount: openCounts.get(entity.id) ?? 0,
@@ -436,23 +479,33 @@ export async function getCanonicalEntityDetail(root: string, slug: string, id: s
   const bible = context.bible;
   const entity = bible.canonicalEntities.find((item) => item.id === id);
   if (!entity) throw new Error("Canonical entity was not found");
-  const baseBible = await getStoryBible(root, slug, { includeCanonicalOverlay: false });
-  const mergeNames = new Map(baseBible.canonicalEntities.map((item) => [item.id, item.canonicalName]));
+  const relatedMerges = bible.merges.filter((merge) => merge.targetEntityId === id || merge.sourceEntityIds.includes(id));
+  const mergeNames = new Map<string, string>();
   for (const [entityId, override] of Object.entries(context.overlay?.overrides ?? {})) {
     if (override.canonicalName || override.snapshot?.canonicalName) mergeNames.set(entityId, override.canonicalName ?? override.snapshot!.canonicalName);
   }
   for (const current of bible.canonicalEntities) mergeNames.set(current.id, current.canonicalName);
-  for (const merge of bible.merges) {
-    if (merge.targetName && !mergeNames.has(merge.targetEntityId)) mergeNames.set(merge.targetEntityId, merge.targetName);
-    merge.sourceEntityIds.forEach((sourceId, index) => { if (merge.sourceNames?.[index] && !mergeNames.has(sourceId)) mergeNames.set(sourceId, merge.sourceNames[index]!); });
-  }
-  const missingMergeIds = new Set(bible.merges.filter(merge => merge.targetEntityId === id || merge.sourceEntityIds.includes(id)).flatMap(merge => [merge.targetEntityId, ...merge.sourceEntityIds]).filter(entityId => !mergeNames.has(entityId)));
+  const missingMergeIds = new Set(relatedMerges.flatMap(merge => [merge.targetEntityId, ...merge.sourceEntityIds]).filter(entityId => !mergeNames.has(entityId)));
   if (missingMergeIds.size) {
-    // Regeneration can remove merged sources from the base. Chapter extraction
-    // artifacts retain their original identities; recover labels without rewriting canon.
-    const chapters = await getChapterStatusReadModel(root, slug);
-    for (const chapter of [...chapters].sort((a, b) => b.chapter - a.chapter)) {
-      const raw = await readJsonIfExists<{ canonicalEntities?: unknown[] }>(storyPaths(root, slug, chapter.chapter).bibleUpdate);
+    const baseBible = await getStoryBible(root, slug, { includeCanonicalOverlay: false });
+    for (const item of baseBible.canonicalEntities) {
+      if (missingMergeIds.delete(item.id)) mergeNames.set(item.id, item.canonicalName);
+    }
+  }
+  if (missingMergeIds.size) {
+    for (const merge of bible.merges) {
+      if (merge.targetName && missingMergeIds.delete(merge.targetEntityId)) mergeNames.set(merge.targetEntityId, merge.targetName);
+      merge.sourceEntityIds.forEach((sourceId, index) => {
+        const name = merge.sourceNames?.[index];
+        if (name && missingMergeIds.delete(sourceId)) mergeNames.set(sourceId, name);
+      });
+    }
+  }
+  if (missingMergeIds.size) {
+    // Older extraction artifacts may still hold labels removed from the base.
+    const { numbers } = await loadChapterIndex(root, slug);
+    for (const chapter of [...numbers].reverse()) {
+      const raw = await readJsonIfExists<{ canonicalEntities?: unknown[] }>(storyPaths(root, slug, chapter).bibleUpdate);
       for (const candidate of raw?.canonicalEntities ?? []) {
         const parsed = canonicalEntitySchema.safeParse(candidate);
         if (parsed.success && missingMergeIds.has(parsed.data.id)) {
@@ -478,7 +531,7 @@ export async function getCanonicalEntityDetail(root: string, slug: string, id: s
     relatedNames: names,
     relatedReferences,
     issues: context.findings.filter((item) => item.status === "open" && item.entityIds.includes(id)),
-    merges: bible.merges.filter((item) => item.targetEntityId === id || item.sourceEntityIds.includes(id)).map(item => ({ ...item, targetName: mergeNames.get(item.targetEntityId) ?? "Name unavailable in saved history", sourceNames: item.sourceEntityIds.map(sourceId => mergeNames.get(sourceId) ?? "Name unavailable in saved history") })),
+    merges: relatedMerges.map(item => ({ ...item, targetName: mergeNames.get(item.targetEntityId) ?? "Name unavailable in saved history", sourceNames: item.sourceEntityIds.map(sourceId => mergeNames.get(sourceId) ?? "Name unavailable in saved history") })),
     duplicateSuggestions,
     namingCollisions: context.namingCollisions.filter((item) => item.entities.some((candidate) => candidate.id === id)),
     visualProfileExists: Boolean(context.visualProfiles[id]),
@@ -954,8 +1007,8 @@ export type OutputGroup = z.infer<typeof outputGroupSchema>;
 async function getArtworkOutputIndex(root: string, slug: string) {
   const startedAt = Date.now();
   const result = await cachedStoryRead("artwork-output-index", root, slug, () => getArtworkOutputReadRevision(root, slug), async () => {
-    const chapters = await getChapterStatusReadModel(root, slug);
-    const manifests = await mapLimit(chapters, 8, async ({ chapter }) => {
+    const { numbers } = await loadChapterIndex(root, slug);
+    const manifests = await mapLimit(numbers, 8, async (chapter) => {
       const raw = await readJsonIfExists<SceneManifest>(storyPaths(root, slug, chapter).scenesManifest);
       const parsed = raw ? sceneManifestSchema.safeParse(raw) : undefined;
       if (!parsed?.success) return [];
@@ -1003,10 +1056,10 @@ async function summaryOutputEntries(root: string, slug: string) {
 
 export async function getOutputsSummary(root: string, slug: string) {
   const startedAt = Date.now();
-  const [chapters, audio, video, artwork] = await Promise.all([getChapterStatusReadModel(root, slug), getAudioSummary(root, slug), getVideoSummary(root, slug), getArtworkOutputIndex(root, slug)]);
+  const [chapters, audio, video, artwork] = await Promise.all([getOverviewChapterRows(root, slug), getAudioSummary(root, slug), listCombinedVideoExports(root, slug), getArtworkOutputIndex(root, slug)]);
   const chapterMusic = await listChapterMusicExports(root, slug);
   const counts = { chapterAudio: chapters.filter((item) => item.audioAvailable).length + chapterMusic.filter((item) => item.kind === "audio").length, audiobooks: audio.exports.length,
-    chapterVideos: chapters.filter((item) => item.videoAvailable).length + chapterMusic.filter((item) => item.kind === "video").length, combinedVideos: video.exports.length,
+    chapterVideos: chapters.filter((item) => item.videoAvailable).length + chapterMusic.filter((item) => item.kind === "video").length, combinedVideos: video.length,
     subtitles: chapters.filter((item) => item.subtitles === "complete").length * 2, artwork: artwork.length, summaryMedia: (await summaryOutputEntries(root, slug)).length };
   logger.debug({ event: "outputs.summary", story: slug, totalArtwork: artwork.length, durationMs: Date.now() - startedAt });
   return { counts };
@@ -1025,7 +1078,7 @@ export async function getOutputsPage(root: string, slug: string, group: OutputGr
     logger.debug({ event: "outputs.page", story: slug, group, page: slice.page, pageSize: slice.pageSize, total: slice.total, durationMs: Date.now() - startedAt });
     return { ...slice, items };
   }
-  const chapters = await getChapterStatusReadModel(root, slug);
+  const chapters = await getOverviewChapterRows(root, slug);
   const entries: Array<{ path: string; fallbackPath?: string; value: OutputValue }> = [];
   if (group === "chapterAudio") for (const item of chapters) if (item.audioAvailable) {
     const paths = storyPaths(root, slug, item.chapter);
@@ -1039,7 +1092,7 @@ export async function getOutputsPage(root: string, slug: string, group: OutputGr
   }
   if (group === "subtitles") for (const item of chapters) if (item.subtitles === "complete") for (const format of ["srt", "vtt"] as const) entries.push({ path: format === "srt" ? storyPaths(root, slug, item.chapter).subtitlesSrt : storyPaths(root, slug, item.chapter).subtitlesVtt, value: { id: `subtitle-${format}-${item.chapter}`, group, chapter: item.chapter, format, url: `/api/stories/${slug}/chapters/${item.chapter}/subtitles.${format}`, downloadUrl: `/api/stories/${slug}/chapters/${item.chapter}/subtitles.${format}?download=1` } });
   if (group === "audiobooks") for (const item of (await getAudioSummary(root, slug)).exports) entries.push({ path: exportPaths(root, slug, item.from, item.to, item.format, item.edition).output, value: { id: `audiobook-${item.fingerprint}`, group, from: item.from, to: item.to, format: item.format, createdAt: item.createdAt, durationSeconds: item.durationSeconds, musicTitle: item.music?.title, url: item.downloadUrl, downloadUrl: item.downloadUrl } });
-  if (group === "combinedVideos") for (const item of (await getVideoSummary(root, slug)).exports) entries.push({ path: videoExportPaths(root, slug, item.from, item.to, item.edition).output, value: { id: `video-${item.fingerprint}`, group, from: item.from, to: item.to, format: "mp4", createdAt: item.createdAt, durationSeconds: item.durationSeconds, musicTitle: item.music?.title, url: item.downloadUrl, downloadUrl: item.downloadUrl } });
+  if (group === "combinedVideos") for (const item of await listCombinedVideoExports(root, slug)) entries.push({ path: videoExportPaths(root, slug, item.from, item.to, item.edition).output, value: { id: `video-${item.fingerprint}`, group, from: item.from, to: item.to, format: "mp4", createdAt: item.createdAt, durationSeconds: item.durationSeconds, musicTitle: item.music?.title, url: item.downloadUrl, downloadUrl: item.downloadUrl } });
   const slice = mediaPage(entries, page, pageSize);
   const items = (await mapLimit(slice.items, 8, async (entry) => { const item = await outputItem(entry.path, entry.value); return item.missing && entry.fallbackPath ? outputItem(entry.fallbackPath, entry.value) : item; })).filter((item) => !item.missing);
   logger.debug({ event: "outputs.page", story: slug, group, page: slice.page, pageSize: slice.pageSize, total: slice.total, durationMs: Date.now() - startedAt });
@@ -1081,7 +1134,10 @@ export const settingsUpdateSchema = z.object({
   backgroundMusic: backgroundMusicSettingsSchema.optional(),
   subtitles: z.object({ maxCharactersPerLine: z.number().int().min(20).max(80), maxLines: z.number().int().min(1).max(3), minimumDurationSeconds: z.number().min(.4).max(5), maximumDurationSeconds: z.number().min(2).max(12) }).optional(),
   video: z.object({ width: z.number().int().min(640).max(3840), height: z.number().int().min(360).max(2160), fps: z.union([z.literal(24), z.literal(25), z.literal(30), z.literal(60)]), codec: z.literal("libx264"), quality: z.number().int().min(0).max(40), subtitleMode: z.enum(["none", "burn", "soft", "both"]), subtitleStyle: z.enum(["default", "large", "minimal"]), backgroundMode: z.enum(["cover", "gradient", "kenBurns"]), introDurationSeconds: z.number().min(0).max(10), resolution: videoResolutionSchema.optional() }).optional(),
-  scenes: sceneSettingsSchema.optional(), artwork: artworkSettingsSchema.optional(),
+  scenes: sceneSettingsSchema.refine(({ minimumDurationSeconds, maximumDurationSeconds }) => minimumDurationSeconds < maximumDurationSeconds, {
+    message: "Minimum seconds per scene must be less than the maximum.",
+    path: ["minimumDurationSeconds"],
+  }).optional(), artwork: artworkSettingsSchema.optional(), referenceSheets: referenceSheetSettingsSchema.optional(),
 }).strict();
 
 export async function updateStorySettings(root: string, slug: string, input: unknown): Promise<Story> {
@@ -1102,7 +1158,7 @@ export async function updateStorySettings(root: string, slug: string, input: unk
       qaMode: update.qaMode ?? current.qaMode,
       qaPolicy: update.qaPolicy ?? current.qaPolicy,
       narrationSettings: update.narrationSettings ?? current.narrationSettings,
-      audio: { ...current.audio, ...update.audio }, backgroundMusic: update.backgroundMusic ?? current.backgroundMusic, subtitles: { ...current.subtitles, ...update.subtitles }, video: { ...current.video, ...update.video }, scenes: { ...current.scenes, ...update.scenes }, artwork,
+      audio: { ...current.audio, ...update.audio }, backgroundMusic: update.backgroundMusic ?? current.backgroundMusic, subtitles: { ...current.subtitles, ...update.subtitles }, video: { ...current.video, ...update.video }, scenes: { ...current.scenes, ...update.scenes }, artwork, referenceSheets: update.referenceSheets ?? current.referenceSheets,
       pipeline: {
         ...current.pipeline,
         translation: update.translation,
@@ -1136,23 +1192,32 @@ export async function updateStorySettings(root: string, slug: string, input: unk
 }
 
 const CHAPTER_STATUS_CACHE = "chapter_status";
+const CHAPTER_OVERVIEW_CACHE = "chapter_status_overview";
 const chapterSummaryCache = new Map<string, { stamp: string; row: ChapterSummary }>();
 export async function invalidateChapterStatusDerivedReads(root: string, slug: string) {
   const startedAt = Date.now();
+  invalidateCatalogCache(root, slug);
   invalidateStoryReadCache(root, slug, CHAPTER_STATUS_CACHE);
+  invalidateStoryReadCache(root, slug, CHAPTER_OVERVIEW_CACHE);
   await bumpChapterStatusReadRevision(root, slug);
   logger.debug({ event: "chapter_status.revision_invalidation", story: slug, durationMs: Date.now() - startedAt });
 }
 
-async function getChapterStatusProjection(root: string, slug: string): Promise<ChapterStatusProjection> {
+async function getChapterStatusProjection(root: string, slug: string, mode: "overview" | "full" = "full"): Promise<ChapterStatusProjection> {
   slugSchema.parse(slug);
   const startedAt = Date.now();
-  const { value, cacheHit } = await cachedStoryRead(CHAPTER_STATUS_CACHE, root, slug,
-    () => getChapterStatusReadRevision(root, slug), async () => {
+  const { value, cacheHit } = await cachedStoryRead(mode === "full" ? CHAPTER_STATUS_CACHE : CHAPTER_OVERVIEW_CACHE, root, slug,
+    async () => {
+      const [revision, sourceStamp] = await Promise.all([
+        getChapterStatusReadRevision(root, slug),
+        fileStamp(storyPaths(root, slug, 1).sourceManifest),
+      ]);
+      return `${revision}:${sourceStamp}`;
+    }, async () => {
       const buildStartedAt = Date.now();
       const index = await loadChapterIndex(root, slug);
-      const rows = await loadSummaries(root, slug, index.numbers, index);
-      logger.debug({ event: "chapter_status.full_build", story: slug, durationMs: Date.now() - buildStartedAt, chapters: rows.length });
+      const rows = await loadSummaries(root, slug, index.numbers, index, mode);
+      logger.debug({ event: "chapter_status.full_build", story: slug, durationMs: Date.now() - buildStartedAt, chapters: rows.length, mode });
       const aggregates = { total: rows.length, scenePlanningComplete: 0, artworkComplete: 0 };
       const byChapter = new Map<number, ChapterSummary>();
       for (const row of rows) {
@@ -1160,10 +1225,14 @@ async function getChapterStatusProjection(root: string, slug: string): Promise<C
         if (row.scenePlanning === "complete") aggregates.scenePlanningComplete++;
         if (row.artwork === "complete") aggregates.artworkComplete++;
       }
-      return { rows, byChapter, aggregates };
+      return { index, rows, byChapter, aggregates };
     });
   logger.debug({ event: "chapter_status.read_model", story: slug, cacheHit, durationMs: Date.now() - startedAt, chapters: value.rows.length });
   return value;
+}
+
+async function getOverviewChapterRows(root: string, slug: string): Promise<ChapterSummary[]> {
+  return (await getChapterStatusProjection(root, slug, "overview")).rows;
 }
 
 export async function getChapterStatusReadModel(root: string, slug: string): Promise<ChapterSummary[]> {
@@ -1186,45 +1255,103 @@ function countQa(chapters: ChapterSummary[]) {
 
 type ChapterIndex = { numbers: number[]; titles: Map<number, string | undefined>; manifest?: SourceManifest; manifestByChapter: Map<number, SourceManifest["chapters"][number]> };
 
-async function loadChapterIndex(root: string, slug: string): Promise<ChapterIndex> {
-  const paths = storyPaths(root, slug, 1); const manifestRaw = await readJsonIfExists(paths.sourceManifest);
-  const parsed = manifestRaw ? sourceManifestSchema.safeParse(manifestRaw) : undefined;
-  const manifest = parsed?.success ? parsed.data : undefined; const numbers = new Set<number>(); const titles = new Map<number, string | undefined>();
-  if (manifest) for (const item of manifest.chapters) { numbers.add(item.chapter); titles.set(item.chapter, item.ref.originalTitle); }
-  else {
-    try { for (const entry of await readdir(join(paths.story, "chapters"), { withFileTypes: true })) if (entry.isDirectory() && /^\d+$/.test(entry.name)) numbers.add(Number(entry.name)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  }
-  return { numbers: [...numbers].sort((a, b) => a - b), titles, manifest, manifestByChapter: new Map(manifest?.chapters.map((item) => [item.chapter, item]) ?? []) };
+async function loadCatalogSourceManifest(root: string, slug: string): Promise<ChapterIndex | undefined> {
+  const paths = storyPaths(root, slug, 1);
+  const { value } = await cachedStoryRead("catalog-chapter-manifest", root, slug,
+    () => fileStamp(paths.sourceManifest), async () => {
+      const raw = await readJsonIfExists(paths.sourceManifest);
+      const parsed = raw ? sourceManifestSchema.safeParse(raw) : undefined;
+      if (!parsed?.success) return undefined;
+      const manifest = parsed.data;
+      const manifestByChapter = new Map(manifest.chapters.map((item) => [item.chapter, item]));
+      const titles = new Map(manifest.chapters.map((item) => [item.chapter, item.ref.originalTitle]));
+      return { numbers: [...manifestByChapter.keys()].sort((a, b) => a - b), titles, manifest, manifestByChapter };
+    });
+  return value;
 }
 
-async function loadSummaries(root: string, slug: string, numbers: number[], index: ChapterIndex): Promise<ChapterSummary[]> {
-  const story = await loadStory(storyPaths(root, slug, 1).storyConfig).catch(() => undefined);
-  const qaDeterministicDeps = story ? await loadQaDeterministicDependencies(root, slug) : undefined;
-  const sharedStamp = fingerprint({ story, qaDeterministicDeps, sourceManifest: await fileStamp(storyPaths(root, slug, 1).sourceManifest) });
+async function loadChapterIndex(root: string, slug: string): Promise<ChapterIndex> {
+  const index = await loadCatalogSourceManifest(root, slug);
+  if (index) return index;
+  const paths = storyPaths(root, slug, 1);
+  const numbers = new Set<number>();
+  try {
+    for (const entry of await readdir(join(paths.story, "chapters"), { withFileTypes: true })) {
+      if (entry.isDirectory() && /^\d+$/.test(entry.name)) numbers.add(Number(entry.name));
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return { numbers: [...numbers].sort((a, b) => a - b), titles: new Map(), manifestByChapter: new Map() };
+}
+
+function isInvalidCatalogQaInput(error: unknown): error is Error {
+  return error instanceof QaPrerequisiteError || error instanceof SyntaxError || error instanceof z.ZodError;
+}
+
+async function readCatalogChapterRecord<T>(path: string, schema: z.ZodType<T>, slug: string, chapter: number): Promise<T | undefined> {
+  try {
+    const raw = await readJsonIfExists(path);
+    if (raw === undefined) return undefined;
+    const parsed = schema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  logger.warn({ event: "chapter.catalog_record_invalid", story: slug, chapter, file: basename(path) });
+  return undefined;
+}
+
+async function loadSummaries(root: string, slug: string, numbers: number[], index: ChapterIndex, mode: "overview" | "full" = "full"): Promise<ChapterSummary[]> {
+  if (!numbers.length) return [];
+  // Overview consumers use the saved QA result. Detailed rows also verify
+  // that result against current text, context, and story-level QA inputs.
+  const story = mode === "full" ? await loadStory(storyPaths(root, slug, 1).storyConfig).catch(() => undefined) : undefined;
+  const qaDeterministicDeps = story ? await loadQaDeterministicDependencies(root, slug).catch((error) => {
+    if (!isInvalidCatalogQaInput(error)) throw error;
+    logger.warn({ event: "chapter.catalog_qa_dependencies_invalid", story: slug, error: error.name });
+    return null;
+  }) : undefined;
+  const sharedStamp = mode === "full" ? fingerprint({
+    story, qaDeterministicDeps,
+    files: await filesStampFingerprint([storyPaths(root, slug, 1).sourceManifest, identityRevealPath(root, slug)]),
+  }) : undefined;
   return mapLimit(numbers, 16, async (chapter) => {
     const chapterPaths = storyPaths(root, slug, chapter);
     const cacheKey = `${root}\0${slug}\0${chapter}`;
-    const stamp = fingerprint({ sharedStamp, source: index.manifestByChapter.get(chapter)?.contentFingerprint ?? index.manifestByChapter.get(chapter)?.fingerprint,
-      files: await filesStampFingerprint([chapterPaths.chapterMeta, chapterPaths.qa, chapterPaths.original, chapterPaths.english, chapterPaths.narration, chapterPaths.storyContext, chapterPaths.audio, chapterPaths.audioRaw, chapterPaths.video, chapterPaths.subtitlesSrt]) });
-    const cached = chapterSummaryCache.get(cacheKey);
-    if (cached?.stamp === stamp) return cached.row;
-    const raw = await readJsonIfExists<Chapter>(chapterPaths.chapterMeta); const parsed = raw ? chapterSchema.safeParse(raw) : undefined;
-    const metadata = parsed?.success ? parsed.data : undefined; const fresh = isCurrent(metadata, index.manifestByChapter.get(chapter), Boolean(index.manifest));
-    const qaRaw = await readJsonIfExists<QaResult>(chapterPaths.qa);
-    const qaParsed = qaRaw ? qaStateSchema.safeParse(qaRaw) : undefined;
-    const qa = qaParsed?.success ? migrateQaState(qaParsed.data, { chapter }) : undefined;
+    const artifactPaths = [chapterPaths.english, chapterPaths.narration, chapterPaths.audio,
+      chapterPaths.audioRaw, chapterPaths.video, chapterPaths.subtitlesSrt];
+    let stamp: string | undefined;
+    let artifacts: boolean[];
+    if (mode === "full") {
+      const fileStamps = await Promise.all([chapterPaths.chapterMeta, chapterPaths.qa, chapterPaths.original,
+        chapterPaths.storyContext, ...artifactPaths].map(fileStamp));
+      stamp = fingerprint({ sharedStamp, source: index.manifestByChapter.get(chapter)?.contentFingerprint ?? index.manifestByChapter.get(chapter)?.fingerprint,
+        files: fileStamps });
+      const cached = chapterSummaryCache.get(cacheKey);
+      if (cached?.stamp === stamp) return cached.row;
+      artifacts = fileStamps.slice(4).map((value) => value !== "-");
+    } else {
+      artifacts = await Promise.all(artifactPaths.map(exists));
+    }
+    const [metadata, savedQa] = await Promise.all([
+      readCatalogChapterRecord(chapterPaths.chapterMeta, chapterSchema, slug, chapter),
+      readCatalogChapterRecord(chapterPaths.qa, qaStateSchema, slug, chapter),
+    ]);
+    const fresh = isCurrent(metadata, index.manifestByChapter.get(chapter), Boolean(index.manifest));
+    const qa = savedQa ? migrateQaState(savedQa, { chapter }) : undefined;
     // Issue lists are open findings only: resolved (fixed/dismissed) and
     // obsolete findings keep their evidence in qa.json but never count here.
-    const qaIssues: QaResult["issues"] | undefined = qa ? openFindings(qa).map(({ category, severity, message, evidence }) => ({ category, severity, message, evidence })) : undefined;
+    const qaIssues: QaResult["issues"] | undefined = mode === "full" && qa ? openFindings(qa).map(({ category, severity, message, evidence }) => ({ category, severity, message, evidence })) : undefined;
     // Authoritative QA freshness: the recorded dependency fingerprint must
     // match the current effective one; anything else needs a recheck.
-    const qaFreshness = story && qa ? await deriveChapterQaFreshness(root, story, chapter, metadata?.stages.qa, qaDeterministicDeps) : undefined;
-    const qaStats = qa ? qaFindingStats(qa, qaFreshness?.currentFingerprint) : undefined;
+    const qaFreshness = story && qa && qaDeterministicDeps !== null
+      ? await deriveChapterQaFreshness(root, story, chapter, metadata?.stages.qa, qaDeterministicDeps) : undefined;
+    const qaStats = mode === "full" && qa ? qaFindingStats(qa, qaFreshness?.currentFingerprint) : undefined;
     const qaStage = metadata?.stages.qa.status ?? "pending";
     const tts = fresh ? metadata?.stages.tts.status ?? "pending" : "pending";
     const audioMastering = fresh ? metadata?.stages.audioMastering.status ?? "pending" : "pending"; const continuity = fresh ? metadata?.stages.continuity.status ?? "pending" : "pending"; const alignment = fresh ? metadata?.stages.alignment.status ?? "pending" : "pending"; const subtitles = fresh ? metadata?.stages.subtitles.status ?? "pending" : "pending"; const scenePlanning = fresh ? metadata?.stages.scenePlanning.status ?? "pending" : "pending"; const artwork = fresh ? metadata?.stages.artwork.status ?? "pending" : "pending"; const video = fresh ? metadata?.stages.video.status ?? "pending" : "pending";
-    const [audioFileExists, rawAudioFileExists, translationFileExists, narrationFileExists, videoFileExists, subtitleFileExists] = await Promise.all([exists(chapterPaths.audio), exists(chapterPaths.audioRaw), exists(chapterPaths.english), exists(chapterPaths.narration), exists(chapterPaths.video), exists(chapterPaths.subtitlesSrt)]);
+    const [translationFileExists, narrationFileExists, audioFileExists, rawAudioFileExists, videoFileExists, subtitleFileExists] = artifacts;
     const audioAvailable = audioFileExists || rawAudioFileExists;
     const audioStale = audioAvailable && (audioMastering !== "complete" || !audioFileExists);
     const videoStale = videoFileExists && video !== "complete";
@@ -1234,17 +1361,19 @@ async function loadSummaries(root: string, slug: string, numbers: number[], inde
     const videoStatus = fresh && metadata?.stages.video.status === "complete" ? "complete" : videoFileExists ? "stale" : metadata?.stages.video.status ?? "pending";
     const row: ChapterSummary = { chapter, originalTitle: metadata?.originalTitle ?? index.titles.get(chapter), translation: translationStatus,
       narration: narrationStatus, storyBible: !fresh && metadata?.stages.storyBible.status === "complete" ? "stale" : metadata?.stages.storyBible.status ?? "pending", qa: qa?.status,
-      qaScore: qa?.score, qaIssues, qaStale: Boolean(qa) && (qaFreshness ? qaFreshness.freshness !== "current" : !fresh || metadata?.stages.qa.status !== "complete"), qaNeedsVerification: qaStats?.needsVerification, qaStage, tts, audioMastering: audioMasteringStatus, continuity, alignment, subtitles, subtitlesAvailable: subtitleFileExists, subtitlesStale: subtitleFileExists && (!fresh || subtitles !== "complete"), scenePlanning, artwork, video: videoStatus,
+      qaScore: qa?.score, qaIssues, qaStale: Boolean(qa) && (qaDeterministicDeps === null || (qaFreshness ? qaFreshness.freshness !== "current" : !fresh || metadata?.stages.qa.status !== "complete")), qaNeedsVerification: qaStats?.needsVerification, qaStage, tts, audioMastering: audioMasteringStatus, continuity, alignment, subtitles, subtitlesAvailable: subtitleFileExists, subtitlesStale: subtitleFileExists && (!fresh || subtitles !== "complete"), scenePlanning, artwork,
+      hasScenePlan: Boolean(metadata?.scenes?.total || metadata?.stages.scenePlanning.outputFingerprint),
+      hasSceneArtwork: Boolean(metadata?.scenes?.generated || metadata?.stages.artwork.outputFingerprint), video: videoStatus,
       durationSeconds: audioAvailable ? metadata?.audio?.durationSeconds : undefined,
       audioAvailable, audioStale, videoAvailable: videoFileExists, videoStale };
-    chapterSummaryCache.set(cacheKey, { stamp, row });
+    if (stamp !== undefined) chapterSummaryCache.set(cacheKey, { stamp, row });
     return row;
   });
 }
 
 export async function getAudioSummary(root: string, slug: string) {
   const startedAt = Date.now();
-  slugSchema.parse(slug); const story = await loadStory(storyPaths(root, slug, 1).storyConfig); const chapters = await getChapterStatusReadModel(root, slug);
+  slugSchema.parse(slug); const story = await loadStory(storyPaths(root, slug, 1).storyConfig); const chapters = await getOverviewChapterRows(root, slug);
   const exportsDirectory = join(storyPaths(root, slug, 1).story, "exports"); let names: string[] = [];
   try { names = (await readdir(exportsDirectory)).filter((name) => isVisibleManifest(name, ".json")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const exports = (await mapLimit(names, 8, async (name) => {
@@ -1272,10 +1401,11 @@ export async function getAudioSummary(root: string, slug: string) {
 
 export async function getVideoSummary(root: string, slug: string) {
   const startedAt = Date.now();
-  slugSchema.parse(slug); const story = await loadStory(storyPaths(root, slug, 1).storyConfig); const chapters = await getChapterStatusReadModel(root, slug); const storyRoot = storyPaths(root, slug, 1).story;
-  const cover = (await Promise.all(["cover.jpg", "cover.jpeg", "cover.png"].map(async (name) => await exists(join(storyRoot, name)) ? name : undefined))).find(Boolean); let names: string[] = [];
-  try { names = (await readdir(join(storyRoot, "exports"))).filter((name) => isVisibleManifest(name, ".mp4.json")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  const exports = (await mapLimit(names, 8, async (name) => { const raw = await readJsonIfExists(join(storyRoot, "exports", name)).catch((error) => { logger.warn({ event: "video.export_manifest_ignored", story: slug, manifest: name, error: error instanceof Error ? error.message : String(error) }, "Ignoring unreadable video export manifest"); return undefined; }); const parsed = raw ? videoExportManifestSchema.safeParse(raw) : undefined; if (!parsed?.success || parsed.data.story !== slug || !(await currentVideoExport(root, slug, parsed.data))) return undefined; const { output: _output, ...manifest } = parsed.data; return { ...manifest, downloadUrl: `/api/stories/${slug}/video-exports/${parsed.data.from}-${parsed.data.to}${parsed.data.edition ? `-${parsed.data.edition}` : ""}.mp4` }; })).filter((item): item is NonNullable<typeof item> => Boolean(item)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  slugSchema.parse(slug); const story = await loadStory(storyPaths(root, slug, 1).storyConfig); const chapters = await getOverviewChapterRows(root, slug); const storyRoot = storyPaths(root, slug, 1).story;
+  const [cover, exports] = await Promise.all([
+    Promise.all(["cover.jpg", "cover.jpeg", "cover.png"].map(async (name) => await exists(join(storyRoot, name)) ? name : undefined)).then((covers) => covers.find(Boolean)),
+    listCombinedVideoExports(root, slug),
+  ]);
   const summary = { minChapter: chapters[0]?.chapter, maxChapter: chapters.at(-1)?.chapter, settings: story.video, backgroundMusic: story.backgroundMusic, subtitleSettings: story.subtitles, background: { coverAvailable: Boolean(cover), coverName: cover, effectiveMode: story.video.backgroundMode === "gradient" || !cover ? "fallback" : story.video.backgroundMode }, counts: { total: chapters.length, mastered: chapters.filter((item) => item.audioAvailable || item.audioMastering === "complete").length, subtitles: chapters.filter((item) => item.subtitles === "complete").length, videos: chapters.filter((item) => item.video === "complete").length }, exports };
   logger.debug({ event: "video.summary", story: slug, durationMs: Date.now() - startedAt, total: chapters.length });
   return summary;
@@ -1288,7 +1418,7 @@ function mediaPage<T>(rows: T[], pageInput: number, sizeInput: number) {
 }
 
 export async function getAudioChapterPage(root: string, slug: string, page: number, pageSize: number) {
-  const startedAt = Date.now(); const chapters = await getChapterStatusReadModel(root, slug);
+  const startedAt = Date.now(); const chapters = await getOverviewChapterRows(root, slug);
   const result = mediaPage(chapters, page, pageSize);
   const items = result.items.map(({ chapter, originalTitle, audioMastering, durationSeconds, audioAvailable, audioStale }) => ({ chapter, title: originalTitle, status: audioStale ? "stale" : audioMastering, durationSeconds, audioAvailable, audioStale }));
   logger.debug({ event: "audio.page", story: slug, page: result.page, pageSize: result.pageSize, total: result.total, durationMs: Date.now() - startedAt });
@@ -1296,7 +1426,7 @@ export async function getAudioChapterPage(root: string, slug: string, page: numb
 }
 
 export async function getVideoChapterPage(root: string, slug: string, page: number, pageSize: number) {
-  const startedAt = Date.now(); const chapters = await getChapterStatusReadModel(root, slug);
+  const startedAt = Date.now(); const chapters = await getOverviewChapterRows(root, slug);
   const result = mediaPage(chapters, page, pageSize);
   const items = result.items.map((item) => ({ chapter: item.chapter, title: item.originalTitle, durationSeconds: item.durationSeconds, subtitleStatus: item.subtitles, videoStatus: item.video, videoAvailable: item.videoAvailable, videoStale: item.videoStale }));
   logger.debug({ event: "video.page", story: slug, page: result.page, pageSize: result.pageSize, total: result.total, durationMs: Date.now() - startedAt });
@@ -1305,11 +1435,11 @@ export async function getVideoChapterPage(root: string, slug: string, page: numb
 
 /** Compatibility shape for internal callers; media pages use summary and page endpoints. */
 export async function getAudioDashboard(root: string, slug: string) {
-  const [summary, page] = await Promise.all([getAudioSummary(root, slug), getChapterStatusReadModel(root, slug)]);
+  const [summary, page] = await Promise.all([getAudioSummary(root, slug), getOverviewChapterRows(root, slug)]);
   return { ...summary, chapters: page.map(({ chapter, originalTitle, audioMastering, durationSeconds, audioAvailable, audioStale }) => ({ chapter, title: originalTitle, status: audioStale ? "stale" : audioMastering, durationSeconds, audioAvailable, audioStale })) };
 }
 export async function getVideoDashboard(root: string, slug: string) {
-  const [summary, page] = await Promise.all([getVideoSummary(root, slug), getChapterStatusReadModel(root, slug)]);
+  const [summary, page] = await Promise.all([getVideoSummary(root, slug), getOverviewChapterRows(root, slug)]);
   return { ...summary, chapters: page.map((item) => ({ chapter: item.chapter, title: item.originalTitle, durationSeconds: item.durationSeconds, subtitleStatus: item.subtitles, videoStatus: item.video, videoAvailable: item.videoAvailable, videoStale: item.videoStale })) };
 }
 
@@ -1332,11 +1462,15 @@ export async function getArtDirection(root: string, slug: string) {
 export async function getScenesIndex(root: string, slug: string) {
   const startedAt = Date.now();
   slugSchema.parse(slug);
-  const story = await loadStory(storyPaths(root, slug, 1).storyConfig);
-  const chapterStatus = await getChapterStatusProjection(root, slug);
-  const chapters = chapterStatus.rows;
   const env = loadEnvironment();
-  const globalDefaults = await loadGlobalSettings(root, env).catch(() => undefined);
+  const [story, chapterStatus, globalDefaults, artDirection, { value: visualProfiles }] = await Promise.all([
+    loadStory(storyPaths(root, slug, 1).storyConfig),
+    getChapterStatusProjection(root, slug, "overview"),
+    loadGlobalSettings(root, env).catch(() => undefined),
+    loadStoryArtDirection(root, slug),
+    cachedStoryRead("scenes-profiles", root, slug, () => fileStamp(storyPaths(root, slug, 1).visualProfiles), () => loadVisualProfiles(root, slug)),
+  ]);
+  const chapters = chapterStatus.rows;
   const scenePlannerRouting = resolveModelRouting({
     stage: "scenePlanner",
     story,
@@ -1344,9 +1478,6 @@ export async function getScenesIndex(root: string, slug: string) {
     env,
     requiredCapability: "structured_output",
   });
-  const artDirection = await loadStoryArtDirection(root, slug);
-  const visualProfiles = (await cachedStoryRead("scenes-profiles", root, slug, () => fileStamp(storyPaths(root, slug, 1).visualProfiles), () => loadVisualProfiles(root, slug))).value;
-
   logger.debug({ event: "scenes.index", story: slug, durationMs: Date.now() - startedAt });
   return {
     settings: story.scenes,
@@ -1378,6 +1509,7 @@ export async function getScenesIndex(root: string, slug: string) {
       videoStatus: item.video,
       videoAvailable: item.videoAvailable,
       videoStale: item.videoStale,
+      hasScenePlan: item.hasScenePlan, hasSceneArtwork: item.hasSceneArtwork,
       sceneStatus: item.scenePlanning,
       artworkStatus: item.artwork,
     })),
@@ -1446,6 +1578,7 @@ export async function getScenesChapter(root: string, slug: string, chapter: numb
         slug,
         chapter: chapterNumber,
         manifest: parsed.data,
+        identities: bible ? continuityCanonicalEntities(bible.canonicalEntities, visualProfiles) : undefined,
         contentFingerprints: Object.fromEntries(parsed.data.scenes.map((scene) => [scene.id, sceneContentFingerprint(scene)])),
       });
       const continuityByScene = new Map(continuity.resolved.perScene.map((entry) => [entry.sceneId, entry]));
@@ -1517,14 +1650,15 @@ export async function getScenesChapter(root: string, slug: string, chapter: numb
 
 export async function getScenesIndexRow(root: string, slug: string, chapter: number) {
   slugSchema.parse(slug);
-  const chapterStatus = await getChapterStatusProjection(root, slug);
+  const chapterStatus = await getChapterStatusProjection(root, slug, "overview");
   const item = chapterStatus.byChapter.get(chapter);
   if (!item) throw new Error(`Chapter ${chapter} was not found`);
   return { row: { chapter: item.chapter, title: item.originalTitle, durationSeconds: item.durationSeconds,
     audioMastering: item.audioMastering, audioAvailable: item.audioAvailable, audioStale: item.audioStale,
     subtitleStatus: item.subtitles, subtitlesAvailable: item.subtitlesAvailable, subtitlesStale: item.subtitlesStale,
     videoStatus: item.video, videoAvailable: item.videoAvailable, videoStale: item.videoStale,
-    sceneStatus: item.scenePlanning, artworkStatus: item.artwork },
+    hasScenePlan: item.hasScenePlan, hasSceneArtwork: item.hasSceneArtwork,
+      sceneStatus: item.scenePlanning, artworkStatus: item.artwork },
     counts: { chapters: chapterStatus.aggregates.total, planned: chapterStatus.aggregates.scenePlanningComplete,
       artworkReady: chapterStatus.aggregates.artworkComplete } };
 }
@@ -1573,16 +1707,28 @@ async function intactAudioExport(root: string, slug: string, manifest: z.infer<t
   return await fileFingerprint(exportPaths(root, slug, manifest.from, manifest.to, manifest.format, manifest.edition).output) === manifest.outputFingerprint;
 }
 
-async function currentVideoExport(root: string, slug: string, manifest: z.infer<typeof videoExportManifestSchema>) {
-  if (await fileFingerprint(videoExportPaths(root, slug, manifest.from, manifest.to, manifest.edition).output) !== manifest.outputFingerprint) return false;
-  for (const clip of manifest.summaries) { try { if ((await selectSummaryVideo(root, slug, clip.id)).fingerprint !== clip.fingerprint) return false; } catch { return false; } }
-  let context: ReturnType<typeof loadVideoCastContext> | undefined;
-  const getContext = () => context ??= loadVideoCastContext(root, slug);
-  for (const chapter of manifest.chapters) {
-    try { if ((await selectChapterVideo(root, slug, chapter.chapter, getContext)).fingerprint !== chapter.fingerprint) return false; }
-    catch { return false; }
-  }
-  return true;
+async function listCombinedVideoExports(root: string, slug: string) {
+  slugSchema.parse(slug);
+  const directory = join(storyPaths(root, slug, 1).story, "exports");
+  const names = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const exports = await mapLimit(names.filter((name) => isVisibleManifest(name, ".mp4.json")), 8, async (name) => {
+    const raw = await readJsonIfExists(join(directory, name)).catch((error) => {
+      logger.warn({ event: "video.export_manifest_ignored", story: slug, manifest: name, error: String(error) }, "Ignoring unreadable video export manifest");
+      return undefined;
+    });
+    const parsed = videoExportManifestSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.story !== slug || parsed.data.to < parsed.data.from) return undefined;
+    const { output: _output, ...manifest } = parsed.data;
+    const { from, to, edition } = manifest;
+    const paths = videoExportPaths(root, slug, from, to, edition);
+    if (basename(paths.manifest) !== name || await fileFingerprint(paths.output) !== manifest.outputFingerprint) return undefined;
+    const downloadUrl = `/api/stories/${slug}/video-exports/${from}-${to}${edition ? `-${edition}` : ""}.mp4`;
+    return { ...manifest, downloadUrl };
+  });
+  return exports.filter((item): item is NonNullable<typeof item> => item !== undefined).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 async function currentExportBadges(root: string, slug: string, names: string[], chapters: ChapterSummary[]) {

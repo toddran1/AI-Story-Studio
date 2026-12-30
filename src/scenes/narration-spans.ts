@@ -70,6 +70,32 @@ export function sceneNarrationIssues(scenes: readonly NarrationSpan[], narration
   });
 }
 
+/** Rebind unique, chronological exact excerpts without changing the depicted beats. */
+export function recoverNarrationSpans<T extends { narrationAnchor?: string | null; narrationEndWord?: number | null }>(
+  scenes: T[], words: string[],
+) {
+  const normalized = comparisonWords(words.join(" "));
+  if (normalized.length !== words.length) return undefined;
+  const anchors: Array<{ start: number; end: number }> = [];
+  for (const scene of scenes) {
+    const anchor = comparisonWords(scene.narrationAnchor ?? "");
+    if (anchor.length < 3) return undefined;
+    const matches = normalized.flatMap((word, index) =>
+      word === anchor[0] && anchor.every((part, offset) => normalized[index + offset] === part) ? [index] : []);
+    if (matches.length !== 1 || matches[0]! < (anchors.at(-1)?.end ?? 0)) return undefined;
+    anchors.push({ start: matches[0]!, end: matches[0]! + anchor.length });
+  }
+  const cuts = anchors.slice(1).map((next, index) => {
+    const earliest = anchors[index]!.end;
+    const latest = next.start;
+    const proposed = Math.max(earliest, Math.min(latest, scenes[index]!.narrationEndWord ?? latest));
+    const sentenceCuts = words.slice(earliest - 1, latest).flatMap((word, offset) =>
+      /[.!?…。！？]$/u.test(word) ? [earliest + offset] : []);
+    return sentenceCuts.sort((a, b) => Math.abs(a - proposed) - Math.abs(b - proposed))[0] ?? proposed;
+  });
+  return scenes.map((scene, index) => ({ ...scene, narrationStartWord: cuts[index - 1] ?? 0, narrationEndWord: cuts[index] ?? words.length }));
+}
+
 export function bindNarrationSpans(scenes: Scene[], narration: string) {
   const words = tokenizeNarration(narration);
   if (words.length < scenes.length) throw new Error("Scene count exceeds narration word count");
@@ -97,12 +123,20 @@ export function bindNarrationSpans(scenes: Scene[], narration: string) {
 
 export function timeNarrationScenes(scenes: Scene[], duration: number, words?: AlignedWord[]) {
   const active = scenes.filter((scene) => !scene.disabled);
-  const lastWord = active.at(-1)?.narrationEndWord;
+  if (!active.length) throw new Error("Keep at least one scene enabled");
+  const lastWord = scenes.at(-1)?.narrationEndWord ?? active.at(-1)?.narrationEndWord;
   if (!lastWord) throw new Error("Scene narration spans are missing");
   // The aligner accepts up to 250 ms of tail overhang. Only interior cuts
   // inside the mastered audio are used, and the last frame ends with the audio.
-  const usable = active.slice(1).every(scene => (words?.[scene.narrationStartWord!]?.start ?? Infinity) < duration) && words?.length === lastWord && words.every((word, index) => word.end > word.start && word.end <= duration + 0.25 && (!index || word.start >= words[index - 1]!.end));
-  if (!active.length) throw new Error("Keep at least one scene enabled");
+  let previousCut = 0;
+  const usable = words?.length === lastWord &&
+    words.every((word, index) => word.end > word.start && word.end <= duration + 0.25 && (!index || word.start >= words[index - 1]!.end)) &&
+    active.slice(1).every(scene => {
+      const cut = words[scene.narrationStartWord!]?.start;
+      if (cut === undefined || !(cut > previousCut && cut < duration)) return false;
+      previousCut = cut;
+      return true;
+    });
   // Estimated word timing can leave the final visual beat on screen for a
   // fraction of a second. Keep every scene visible for a useful minimum while
   // still ending exactly with the mastered audio.

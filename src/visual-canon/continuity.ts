@@ -212,6 +212,7 @@ export function resolveVisualContinuity(options: {
       delete character.visibleEquipment;
       delete character.concealedItems;
       delete character.visibleEffects;
+      delete character.visibleEmotionalState;
     }
     const factProvenance: Record<string, VisualContinuityFactProvenance> = {};
     for (const character of startState.characters) factProvenance[`characters.${character.name}`] = factSource.get(`characters.${character.name}`) ?? "previous_scene";
@@ -235,9 +236,14 @@ export function resolveVisualContinuity(options: {
 
     if (locationKey) current.activeLocationKey = locationKey;
 
-    if (scene.sequence?.axis || scene.sequence?.positions.length) {
-      const inherited = scene.sequence.axis ? [] : (current.spatial?.split("; ") ?? []).filter(part => !scene.sequence!.positions.some(p => part.startsWith(`${p.name}:`)));
-      current.spatial = [scene.sequence.axis, ...inherited, ...scene.sequence.positions.map(p => `${p.name}: ${p.position}, facing ${p.facing}${p.movement ? `, ${p.movement}` : ""}`)].filter(Boolean).join("; ").slice(0,500);
+    const sequence = scene.sequence;
+    if (sequence?.geography || sequence?.axis || sequence?.positions.length) {
+      const previousSpatial = current.spatial?.split("; ") ?? [];
+      const layout = sequence.geography ? `Layout: ${sequence.geography}` : previousSpatial.find(part => part.startsWith("Layout: "));
+      const inherited = sequence.axis ? [] : previousSpatial.filter(part => !part.startsWith("Layout: ") &&
+        !sequence.positions.some(position => part.startsWith(`${position.name}:`)));
+      const positions = sequence.positions.map(position => `${position.name}: ${position.landmarkPosition ? `physically ${position.landmarkPosition}, ` : ""}${position.position}, facing ${position.facing}${position.movement ? `, ${position.movement}` : ""}`);
+      current.spatial = [layout, ...positions, sequence.axis, ...inherited].filter(Boolean).join("; ").slice(0,500);
     }
     const changes = (scene.visualChanges || returning) ? {
       ...scene.visualChanges,
@@ -636,9 +642,10 @@ export async function resolveChapterVisualContinuity(options: {
   slug: string;
   chapter: number;
   manifest: { scenes: ManifestSceneLike[] };
+  identities?: CanonicalEntity[];
   contentFingerprints?: Record<string, string>;
 }): Promise<{ resolved: ResolvedVisualContinuity; previous?: PreviousVisualContinuity; overlay: VisualContinuityOverlay; inputFingerprint: string }> {
-  const { previous, history, entities } = await resolveContinuityHistory(options.root, options.slug, options.chapter);
+  const { previous, history, entities } = await resolveContinuityHistory(options.root, options.slug, options.chapter, options.identities);
   const overlay = await loadVisualContinuityOverlay(options.root, options.slug, options.chapter);
   const resolved = resolveVisualContinuity({
     previousHandoff: previous ? { chapter: previous.chapter, sceneId: previous.sceneId, state: previous.state, referenceArtwork: previous.referenceArtwork } : undefined,

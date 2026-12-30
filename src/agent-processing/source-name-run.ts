@@ -135,7 +135,7 @@ async function checkBaseline(root: string, run: Run) {
   return current;
 }
 
-async function next(root: string, run: Run) {
+async function next(root: string, run: Run, checked?: Awaited<ReturnType<typeof checkBaseline>>) {
   if (!run.approvedAt) throw new Error("Confirm the preview before reading a scan request");
   if (run.status !== "running") return report(run);
   const slug = run.input.story;
@@ -150,7 +150,7 @@ async function next(root: string, run: Run) {
       return report(run);
     }
   }
-  const current = await checkBaseline(root, run);
+  const current = checked ?? await checkBaseline(root, run);
   const passage = run.passages[run.cursor];
   if (passage) {
     const input = sourceNamePassages(await current.readSource(passage.chapter))[passage.offset];
@@ -162,9 +162,9 @@ async function next(root: string, run: Run) {
     });
   }
 
-  for (const chapter of current.chapters) await current.readSource(chapter.chapter);
   const result = await buildSourceNameIndex({
     chapters: current.chapters,
+    readSource: current.readSource,
     extract: async text => sourceNameExtractionSchema.parse(await readJsonIfExists(responseFile(root, run, fingerprint(text)))),
   });
   if (result.status !== "ready") throw new Error("The approved index was not ready to publish");
@@ -198,13 +198,14 @@ export async function runSourceNameAgentCommand(root: string, story: string, id:
     if (!run.approvedAt) throw new Error("Confirm the preview before execution");
     if (command === "next") return next(root, run);
     if (command === "resume") {
+      let checked: Awaited<ReturnType<typeof checkBaseline>> | undefined;
       if (run.status === "needs-input") {
-        await checkBaseline(root, run);
+        checked = await checkBaseline(root, run);
         run.status = "running";
         run.diagnostic = undefined;
         await save(root, run);
       }
-      return next(root, run);
+      return next(root, run, checked);
     }
     const passage = run.passages[run.cursor];
     if (!passage || passage.id !== flags["--request"] || !["running", "needs-input"].includes(run.status)) {
@@ -217,7 +218,7 @@ export async function runSourceNameAgentCommand(root: string, story: string, id:
       return report(run);
     }
     if (command !== "respond") throw new Error("Unsupported Source Name Index command");
-    await checkBaseline(root, run);
+    const checked = await checkBaseline(root, run);
     const file = z.string().min(1).parse(flags["--file"]);
     const info = await stat(file);
     if (!info.isFile() || info.size === 0 || info.size > 1024 * 1024) throw new Error("Passage response must be a nonempty JSON file of at most 1 MiB");
@@ -235,6 +236,6 @@ export async function runSourceNameAgentCommand(root: string, story: string, id:
     run.status = "running";
     run.diagnostic = undefined;
     await save(root, run);
-    return next(root, run);
+    return next(root, run, checked);
   });
 }

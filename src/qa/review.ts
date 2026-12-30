@@ -14,8 +14,6 @@ import {
   anchorFromIssue, computeFindingId, deriveIssues, extractNameRelation, FindingAnchor, findingFingerprint,
   migrateQaState, normalizeExcerptKey, normalizeQaText, openFindings, qaCounts, recomputeQaSummary,
 } from "./findings.js";
-import { loadSourceNameBridge } from "../naming/translation-bridge.js";
-import { loadNarrationNamingEntities, relevantNarrationNamingEntities } from "../story-bible/narration-names.js";
 import { computeQaDependencyFingerprint, computeQaDependencyFingerprints, qaDependencySnapshot, loadQaDeterministicDependencies, scopeQaSourceRules, loadStoredQaDependencies, resolveStoredQaContext } from "./freshness.js";
 import { QA_PROMPT_VERSION } from "./prompts.js";
 import { validateChapterQuality } from "./validator.js";
@@ -709,8 +707,7 @@ export async function recheckChapterQa(deps: {
     loadQaDeterministicDependencies(root, story.slug),
   ]);
   const config = story.pipeline.qa;
-  const relevantNames = relevantNarrationNamingEntities(await loadNarrationNamingEntities(root, story.slug, { includeUnmapped: true }), `${source}\n${translation}\n${narration}`, chapter, source);
-  const effectiveNamingEntities = await loadSourceNameBridge({ root, slug: story.slug, chapter }, source, translation, relevantNames);
+  const { effectiveNamingEntities } = deterministic;
   const currentDependencies = {
     source: fingerprint({ source, sourceLanguage: story.sourceLanguage, outputLanguage: story.outputLanguage }),
     translation: fingerprint(translation), narration: fingerprint(narration), context: qaContext.raw,

@@ -17,7 +17,11 @@ import type { FreshQaDetection } from "./review.js";
 import { authorizedNarrationNames } from "../narration/naming-preferences.js";
 
 export type AcceptedContinuity = { id: string; entityIds: string[]; explanation: string };
-export type DeterministicQaResult = { detections: FreshQaDetection[]; acceptedContinuity: AcceptedContinuity[] };
+export type DeterministicQaResult = {
+  detections: FreshQaDetection[];
+  acceptedContinuity: AcceptedContinuity[];
+  effectiveNamingEntities: Awaited<ReturnType<typeof loadSourceNameBridge>>;
+};
 
 function namePattern(name: string, flags: string): RegExp {
   const escaped = narrationNamePattern(name);
@@ -262,5 +266,5 @@ export async function runDeterministicQaChecks(deps: {
     ...speechReadinessDetections(story, narration),
     ...pronunciationDetections(pronunciationEntities, narration),
   ];
-  return { detections, acceptedContinuity };
+  return { detections, acceptedContinuity, effectiveNamingEntities: effectiveNames };
 }

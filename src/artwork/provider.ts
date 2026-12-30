@@ -18,7 +18,7 @@ export function openAIImageSizeOptions(model: string, ratio: ImageAspectRatio): 
   return OPENAI_IMAGE_SIZE_OPTIONS[ratio].filter(size => supportsOpenAIImageSize("openai", model, size));
 }
 
-export type ImageReferenceImage = { data: Buffer; mimeType: string; role?: string; sourceKind?: "visual-profile" | "continuity"; entityId?: string; entityName?: string; referenceId?: string };
+export type ImageReferenceImage = { data: Buffer; mimeType: string; role?: string; sourceKind?: "visual-profile" | "continuity" | "art-direction"; entityId?: string; entityName?: string; referenceId?: string };
 
 /** Provider-neutral generation intent. Each provider adapter translates this
  * into its own API parameters (size/quality/resolution/reference parts). */
@@ -32,7 +32,7 @@ export type ImageGenerationRequest = {
   outputFormat: "png";
   referenceImages?: ImageReferenceImage[];
 };
-export type ImageGenerationResult = { data: Buffer; mimeType: "image/png"; revisedPrompt?: string; requestId?: string; width?: number; height?: number; usage?: { inputTokens?: number; outputTokens?: number; inputTextTokens?: number; inputImageTokens?: number; cachedInputTokens?: number; cachedTextTokens?: number; cachedImageTokens?: number; outputImageTokens?: number; reasoningTokens?: number } };
+export type ImageGenerationResult = { data: Buffer; mimeType: "image/png"; revisedPrompt?: string; submittedPrompt?: string; requestId?: string; width?: number; height?: number; usage?: { inputTokens?: number; outputTokens?: number; inputTextTokens?: number; inputImageTokens?: number; cachedInputTokens?: number; cachedTextTokens?: number; cachedImageTokens?: number; outputImageTokens?: number; reasoningTokens?: number } };
 
 /** A native generation tier a provider model can produce, ordered ascending. */
 export type ImageNativeTier = { label: string; width: number; height: number };

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { testStory, pngWithDims } from "./helpers.js";
+import { VISUAL_CHECK_CATEGORIES } from "../src/artwork/visual-check.js";
 import { atomicWrite, atomicWriteJson } from "../src/storage/atomic-write.js";
 import * as atomicWrites from "../src/storage/atomic-write.js";
 import { storyPaths } from "../src/storage/paths.js";
@@ -17,6 +18,7 @@ import * as fileFingerprints from "../src/utils/file-fingerprint.js";
 import { importedChapterFingerprint } from "../src/source/importer.js";
 import { fingerprint } from "../src/utils/hash.js";
 import { runAgentCommand } from "../apps/cli/agent.js";
+import { canonicalEntitySchema, emptyStoryBible } from "../src/domain/story-bible.js";
 import { sceneManifestSchema } from "../src/scenes/types.js";
 
 import * as agentRuntime from "../src/agent-processing/runtime.js";
@@ -207,7 +209,9 @@ describe("subscription processing", () => {
     const next = await failAgentRequest(root, "demo-story", run.id, run.request!.id, "refused", "Model refused the chapter");
     expect(next.steps[0]?.status).toBe("refused");
     expect(next.request).toBeDefined();
-    const scenes = await start(await plan(["scenePlanning", "artwork"]));
+    await expect(plan(["scenePlanning", "artwork"])).rejects.toThrow(/own subscription run/);
+    await expect(plan(["artwork"], [1, 2])).rejects.toThrow(/scene plans.*1, 2/);
+    const scenes = await start(await plan(["scenePlanning"]));
     expect(scenes.steps.every((step) => step.status === "blocked")).toBe(true);
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -280,20 +284,91 @@ describe("subscription processing", () => {
     expect((await metadata()).stages.continuity.provider).toBe("local");
     expect(fetch).not.toHaveBeenCalled();
   });
-  it("imports native image results through normal artwork version and review handling", async () => {
+  it.each([
+    { agent: "codex", nativeModel: "gpt-image-2.6-flare", bookProvider: "gemini", bookModel: "gemini-3.1-flash-image" },
+    { agent: "antigravity", nativeModel: "gemini-3.1-flash-image", bookProvider: "openai", bookModel: "gpt-image-2.6-flare" },
+  ] as const)("imports $agent native artwork independently of the book provider", async ({ agent, nativeModel, bookProvider, bookModel }) => {
     await core();
     const paths = storyPaths(root, "demo-story", 1);
     const manifest = sceneManifestSchema.parse({ version: 1, chapter: 1, durationSeconds: 20, planningFingerprint: "fixture", planner: { provider: "openai", model: "fixture", promptVersion: "fixture" }, manualRevision: 0, manuallyEdited: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), scenes: [{ id: "scene-001", startSeconds: 0, endSeconds: 20, durationSeconds: 20, summary: "A lamp lights up", narrationExcerpt: translation, visualPrompt: "A star lamp lighting up in an empty room", characters: [], artwork: { status: "pending" } }] });
     await atomicWriteJson(paths.scenesManifest, manifest);
-    const run = await start(await plan(["artwork"], [1], { imageModel: "native-image-model", force: true }));
-    expect(run.request?.kind).toBe("image");
+    const story = testStory();
+    story.artwork = { ...story.artwork, provider: bookProvider, model: bookModel };
+    await atomicWriteJson(paths.storyConfig, story);
+    await expect(plan(["artwork"], [1], { agent, imageModel: bookModel })).rejects.toThrow(/native image platform/);
+    await expect(plan(["artwork"], [1, 2], { agent, imageModel: nativeModel })).rejects.toThrow(/enabled scenes for chapters 2/);
+
+    const entity = canonicalEntitySchema.parse({ id: "ent_000000000000000000000123", canonicalName: "Mara", type: "character", firstAppearance: 1, lastKnownAppearance: 1 });
+    await atomicWriteJson(paths.bible, { ...emptyStoryBible(), canonicalEntities: [entity] });
+    await atomicWriteJson(paths.scenesManifest, { ...manifest, scenes: [{ ...manifest.scenes[0], characters: ["Mara"], visualPrompt: "Mara lights a lamp" }] });
+    await expect(plan(["artwork"], [1], { agent, imageModel: nativeModel })).rejects.toThrow(/Mara/);
+    await atomicWriteJson(paths.scenesManifest, manifest);
+
+    const run = await start(await plan(["artwork"], [1], { agent, imageModel: nativeModel, force: true }));
+    expect(run.inventoryMode).toBe("artwork-v2");
+    expect(run.request).toMatchObject({ kind: "image", configuredModel: nativeModel });
     await expect(readFile(join(paths.scenesDirectory, "scene-001.png"))).rejects.toThrow();
-    const complete = await respond(run, pngWithDims(1536, 1024));
+    if (agent === "codex") {
+      const runFile = join(paths.story, "agent-runs", run.id, "run.json");
+      await atomicWriteJson(runFile, {
+        ...run, inventoryMode: "full", storyFingerprint: inventoryFingerprint(await inventory(paths.story)),
+      });
+      const migrated = await nextAgentRequest(root, run.input.story, run.id);
+      expect(migrated).toMatchObject({ inventoryMode: "artwork-v2", approvedAt: run.approvedAt, request: run.request });
+    }
+    const checkedArtwork = { summary: "The visible shot matches.", ...Object.fromEntries(VISUAL_CHECK_CATEGORIES.map(key => [key, { status: "match", observation: "The requirement is visible." }])) };
+    const defect = { ...checkedArtwork, summary: "The lamp is missing.", composition: {
+      status: "mismatch", impact: "blocking", requirement: "Show the lamp.", observation: "The table is empty.", defectKey: "missing-lamp",
+    } };
+    const firstCheck = await respond(run, pngWithDims(1536, 1024));
+    expect(firstCheck.request).toMatchObject({ kind: "structured", schemaName: "artwork_visual_check", configuredModel: "session-model" });
+    expect(firstCheck.request?.references.length).toBeGreaterThan(0);
+    const complete = await respond(firstCheck, checkedArtwork);
     expect(complete.steps[0]?.status, complete.steps[0]?.reason).toBe("complete");
     const saved = sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8")));
-    expect(saved.scenes[0]?.artwork.versions?.[0]?.model).toBe("native-image-model");
-    expect(saved.scenes[0]?.artwork.review).toBe("unreviewed");
+    expect(saved.scenes[0]?.artwork.versions?.[0]).toMatchObject({ provider: agent, model: nativeModel, review: "approved" });
+    expect(JSON.parse(await readFile(paths.storyConfig, "utf8")).artwork).toMatchObject({ provider: bookProvider, model: bookModel });
+    expect(saved.scenes[0]?.artwork.approvedVersionId).toBe("v1");
+    await atomicWriteJson(paths.storyConfig, { ...story, artwork: { ...story.artwork, stylePrompt: "Ink wash with warm lamplight" } });
+    let replacement = await start(await plan(["artwork"], [1], { agent, imageModel: nativeModel, force: true }));
+    for (const width of [1024, 1100, 1200]) {
+      expect(replacement.request?.kind).toBe("image");
+      replacement = await respond(replacement, pngWithDims(width, 1024));
+      expect(replacement.request?.schemaName).toBe("artwork_visual_check");
+      replacement = await respond(replacement, defect);
+    }
+    expect(replacement.steps[0]?.status, replacement.steps[0]?.reason).toBe("complete");
+    expect(replacement.steps[0]?.reason).toContain("Artwork needs manual review for scene-001");
+    const updated = sceneManifestSchema.parse(JSON.parse(await readFile(paths.scenesManifest, "utf8")));
+    expect(updated.scenes[0]?.artwork.approvedVersionId).toBe("v1");
+    expect(updated.scenes[0]?.artwork.versions).toEqual([
+      expect.objectContaining({ id: "v1", review: "approved" }),
+      expect.objectContaining({ id: "v2", provider: agent, model: nativeModel }),
+      expect.objectContaining({ id: "v3", provider: agent, model: nativeModel }),
+      expect.objectContaining({ id: "v4", review: "needs-regeneration", provider: agent, model: nativeModel }),
+    ]);
+    expect(await readFile(join(paths.scenesDirectory, "scene-001-v4.png.visual-check.json"), "utf8")).toContain("missing-lamp");
     expect(fetch).not.toHaveBeenCalled();
+  });
+  it("keeps artwork dependencies while ignoring media that cannot affect the run", async () => {
+    const paths = storyPaths(root, "demo-story", 2);
+    const previous = storyPaths(root, "demo-story", 1);
+    const style = { chapter: 3, sceneId: "scene-001", versionNumber: 2 };
+    const styleImage = join(storyPaths(root, "demo-story", 3).scenesDirectory, "scene-001-v2.png");
+    const files = [paths.alignment, paths.scenesManifest, previous.visualContinuityManual,
+      styleImage, join(paths.scenesDirectory, "scene-001-v1.png"),
+      join(paths.visualProfilesDirectory, "ent_000000000000000000000123", "primary.png")];
+    await atomicWriteJson(paths.artDirection, { presets: [{ styleReference: style }] });
+    for (const file of files) await atomicWrite(file, "{}");
+    const scope = { chapters: [2], artwork: true as const };
+    const before = await inventory(paths.story, scope);
+    for (const file of files) expect(before[file.slice(paths.story.length + 1)]).toBeDefined();
+    await atomicWrite(previous.video, "unrelated video");
+    await atomicWrite(paths.audio, "unrelated audio");
+    await atomicWrite(join(previous.scenesDirectory, "scene-002-v1.png"), "unrelated frame");
+    expect(await inventory(paths.story, scope)).toEqual(before);
+    await atomicWrite(styleImage, "changed reference");
+    expect(inventoryFingerprint(await inventory(paths.story, scope))).not.toBe(inventoryFingerprint(before));
   });
   it("plans timed scenes from existing mastered audio without requesting paid audio", async () => {
     await core();
@@ -305,8 +380,19 @@ describe("subscription processing", () => {
     chapter.stages.audioMastering.status = "complete";
     await atomicWrite(paths.audio, "ID3 existing mastered audio");
     await atomicWriteJson(paths.chapterMeta, chapter);
+    await atomicWrite(storyPaths(root, "demo-story", 2).narration, "The wizard returns at dawn.");
     let run = await start(await plan(["scenePlanning"]));
+    expect(run.inventoryMode).toBe("scenes-v1");
     expect(run.request?.schemaName).toBe("chapter_scene_plan");
+    expect(run.request?.input).toContain("The wizard returns at dawn.");
+    await atomicWriteJson(join(paths.story, "agent-runs", run.id, "run.json"), {
+      ...run, inventoryMode: "full", storyFingerprint: inventoryFingerprint(await inventory(paths.story)),
+    });
+    run = await nextAgentRequest(root, run.input.story, run.id);
+    expect(run.inventoryMode).toBe("scenes-v1");
+    expect(run.request?.schemaName).toBe("chapter_scene_plan");
+    await atomicWrite(paths.video, "unrelated video created during scene planning");
+    await atomicWrite(paths.audioRaw, "unrelated raw audio");
     run = await respond(run, { scenes: [{ summary: "The star lamp lights up.", startSeconds: 0, endSeconds: 20, characters: [], visualPrompt: "An illuminated star lamp in a room", importance: "standard" }] });
     expect(run.request?.input).toContain("DRAFT SCENES TO REVIEW");
     run = await respond(run, { scenes: [{ summary: "The star lamp lights up.", startSeconds: 0, endSeconds: 19, characters: [], visualPrompt: "A single star lamp lights the dark room", importance: "standard" }] });
@@ -315,6 +401,8 @@ describe("subscription processing", () => {
     expect(saved.scenes[0]?.visualPrompt).toBe("A single star lamp lights the dark room");
     expect(saved.planner.provider).toBe("codex");
     expect(saved.durationSeconds).toBe(20);
+    expect(await readFile(paths.video, "utf8")).toBe("unrelated video created during scene planning");
+    expect(await readFile(paths.audioRaw, "utf8")).toBe("unrelated raw audio");
     expect(fetch).not.toHaveBeenCalled();
   });
   it("rolls back a durable interrupted commit on recovery", async () => {
@@ -376,8 +464,6 @@ describe("subscription processing", () => {
     let run = await start(await plan(["translation"]));
     expect(run.inventoryMode).toBe("text-v1");
     expect(hashSpy.mock.calls.some(([path]) => /\.(mp3|png)$/.test(path))).toBe(false);
-    const snapshot = join(paths.story, "agent-runs", run.id, "snapshot", "stories", "demo-story");
-    await expect(readFile(join(snapshot, "chapters", "0001", "audio.mp3"))).rejects.toThrow();
     await atomicWrite(paths.audio, "media edited while agent works");
     run = await respond(run, translation);
     expect(run.status).toBe("complete");
@@ -398,10 +484,10 @@ describe("subscription processing", () => {
     await atomicWrite(join(paths.sourceChapters, "0001.txt"), source);
     await atomicWrite(join(paths.sourceChapters, "0002.txt"), "Unselected original");
     await atomicWriteJson(paths.sourceManifest, { version: 1, adapterVersion: "fixture", type: "text", origin: { path: "fixture.txt", name: "fixture" }, fingerprint: "a".repeat(64), importedAt: new Date().toISOString(), warnings: [], unnumberedSections: [], chapters: [{ chapter: 1, file: "chapters/0001.txt", ref, fingerprint: importedChapterFingerprint(ref, source) }] });
+    const hashSpy = vi.spyOn(fileFingerprints, "fileFingerprint");
     const run = await start(await plan(["translation"]));
-    const snapshot = join(paths.story, "agent-runs", run.id, "snapshot", "stories", "demo-story");
-    expect(await readFile(join(snapshot, "source", "chapters", "0001.txt"), "utf8")).toBe(source);
-    await expect(readFile(join(snapshot, "source", "chapters", "0002.txt"))).rejects.toThrow();
+    expect(run.request?.input).toContain(source);
+    expect(hashSpy.mock.calls.some(([path]) => path.endsWith("/source/chapters/0002.txt"))).toBe(false);
     expect((await respond(run, translation)).status).toBe("complete");
   });
   it("upgrades a legacy confirmed run without losing its request, approval, or outputs", async () => {

@@ -241,6 +241,12 @@ describe("fingerprint staleness and resolution separation", () => {
     expect(fp9_16).not.toBe(fp1_1);
   });
 
+  it("invalidates an unreviewed original when the resolved shot prompt changes", () => {
+    const story = testStory();
+    expect(artworkFingerprint(scene, [], story, "v1", { resolvedPromptFingerprint: "corrected depth" }))
+      .not.toBe(artworkFingerprint(scene, [], story, "v1", { resolvedPromptFingerprint: "old depth" }));
+  });
+
   it("does NOT change generation fingerprint when final resolution changes (reuses original)", () => {
     const baseStory = testStory();
     const story1080p: Story = { ...baseStory, artwork: { ...baseStory.artwork, outputResolution: "1080p", aspectRatio: "16:9" } };

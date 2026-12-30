@@ -26,11 +26,19 @@ Supported stages:
 | `storyBible` | Structured update, cumulative canonical Bible, and derived context; requires narration and QA |
 | `continuity` | Existing deterministic local analysis/review state; requires Story Bible/context |
 | `scenePlanning` | Scene manifest and visual continuity; requires narration, context, mastered audio |
-| `artwork` | PNG assets, versions, fingerprints, and unreviewed artwork records; requires scenes and any visual-profile prerequisites |
+| `artwork` | PNG assets, version history, fingerprints, and saved artwork QA; requires a separate artwork-only run with saved scenes and approved references for the whole selection |
 
 Spoken audio, mastering, subtitles, and video are not selectable here. Existing mastered audio is reusable for scenes. Missing prerequisites are reported; no unrequested AI stage or paid TTS is generated. Existing complete artifacts are reused by default when their recorded output fingerprints match; request regeneration to use `--force`.
 
 QA uses the existing full stateful recheck path, including deterministic checks, approved exceptions, prior findings, dismissals, and resolution history. A successfully executed evaluation can have `warn` or `fail` quality; both are saved. Critical findings block downstream work but do not stop batch QA. This path never invokes the normal pipeline's automatic translation/narration regeneration.
+
+## Scenes, artwork, and video
+
+Save scene plans in a separate run, then use **Scenes / Artwork → Check references** in Studio for the range. Resolve cast and scene conflicts and prepare approved reference data before creating the artwork-only preview. Missing plans or references block that preview across the selection. An evidence advisory for an approved reference remains advisory.
+
+Codex artwork uses the host's OpenAI native image tool. Antigravity artwork uses the host's Google native image tool. Book artwork settings govern regular API jobs, including batch dispatch. The native tool controls the image model available to the agent. Use `--image-model` to report that model when the host exposes it.
+
+Native artwork uses Studio’s visual review, with a 70% pass threshold, blocking issues evaluated separately, the existing focused recheck, and up to two image repairs. The signed-in host supplies the visual verdicts and native repair images. Passing versions are approved, and unresolved frames remain for manual review. Inspect the desired frames in Studio, then use **Open chapter video** to verify audio, optional subtitles, and approved artwork before rendering through Studio's video workflow.
 
 ## Source Name Index
 
@@ -57,7 +65,7 @@ npm run story:agent -- confirm --story undead-disaster --run RUN_UUID --plan PLA
 npm run story:agent -- next --story undead-disaster --run RUN_UUID
 ```
 
-The response's `request` contains the app's instructions/input, JSON Schema for structured stages, or image prompt and local reference paths. Its `configuredModel` is informational API configuration. Generate using the current signed-in agent, not that model's API.
+The response's `request` contains the app's instructions/input, JSON Schema for structured stages, or image prompt and local reference paths. For text and structured requests, `configuredModel` describes the app's API configuration. For images it records the host-reported native model or `unknown`. Generate using the current signed-in host.
 
 ```sh
 npm run story:agent -- respond --story undead-disaster --run RUN_UUID --request REQUEST_ID --file /absolute/path/response.txt
@@ -87,7 +95,9 @@ Commits keep exact prior bytes in a durable rollback journal and publish chapter
 
 Text-only runs snapshot selected chapters' direct text/JSON artifacts, retained imported sources, story configuration/manual overlays, eligible summary records, and chronological chapter metadata/Bible evidence. They skip unrelated chapter text, audio, images, TTS working directories, and media backups entirely. Input hashing and snapshot copying use bounded concurrency. Every included input is still hashed on each check; changes to relevant content during a pause still stop publication. Unrelated media edits do not invalidate a text run, and those files are never deleted or overwritten by its commits.
 
-Scene planning/artwork runs retain the full content/media snapshot for reference and prerequisite compatibility. Copy-on-write is used where supported. Runs, production logs, batches, exports, previews, and locks are excluded. Symbolic links in processing inputs are rejected. Older saved runs verify their original full inventory once, then save the new inventory mode without changing their approval, pending request, or completed stages; this first upgrade and cleanup of an old large snapshot may still take time.
+Scene Planning adds mastered audio and timing for the selected chapters, nearby narration or translation excerpts, and earlier visual continuity records to the text inventory. It reuses verified Story Bible checkpoints across draft and review requests. Artwork includes selected chapter scene images and profile, style, and continuity references. Both skip unrelated media. Chapter stages replay in temporary local storage, with responses, reference requests, and the commit journal kept in the story directory. Copy-on-write is used where supported. Older runs using the full inventory verify that baseline once before switching to the smaller inventory. Approval, saved responses, pending requests, and completed stages carry over. The first upgrade and cleanup of a large old snapshot may still take time.
+
+Source Name Index reads the current passage from imported source and consolidates saved responses locally. It stays outside the snapshot workflow. Consolidation verifies the imported text as it reads it for extraction and mention counts.
 
 Commands write a running heartbeat to stderr every 15 seconds and reserve stdout for final JSON, including `runner.nextAction`. A host terminal task ID means the command is still running: the agent must wait/poll that same task until it exits, consume the final result, and continue the confirmed request loop. It should not finish its reply merely because a command yielded. The skill makes this explicit for both hosts. Instructions cannot override host turn limits, quota, or required permissions; if interrupted, continue the existing task/run rather than creating another run or resubmitting a response.
 

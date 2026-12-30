@@ -1,9 +1,13 @@
-import { prepareRoleCastDraft, bindSceneRoles, hasRoleCast, loadRoleAssignments, requireCurrentArtworkCast, requireVerifiedSceneRoles, scopeRoleContinuity, verifyRoleArtworkPrompt, type SceneCastRequest } from "../scenes/role-cast.js";
+import { prepareRoleCastDraft, bindSceneRoles, loadRoleAssignments, requireCurrentArtworkCast, requireVerifiedSceneRoles, scopeRoleContinuity, verifyRoleArtworkPrompt, type SceneCastRequest } from "../scenes/role-cast.js";
 import { activeIdentityReveals, loadIdentityReveals, readRevealAlignment, scopeIdentityBible, showsHiddenIdentity, verifyNarrationReveal, verifySceneReveal } from "../story-bible/identity-reveals.js";
 import { continuitySnapshot, type ContinuitySnapshot } from "../visual-canon/continuity-state.js";
 import { prepareArtworkRepair, type ArtworkRepair } from "./repair.js";
 import { rankVisualReferences } from "../visual-canon/reference-selection.js";
 import { writeArtworkOutputManifest } from "./output-index-revision.js";
+import { join } from "node:path";
+import type { StyleReference } from "../domain/art-direction.js";
+import { summaryPath } from "../summaries/service.js";
+import { summarySchema } from "../summaries/types.js";
 import { readFile } from "node:fs/promises";
 import { Chapter, chapterSchema } from "../domain/chapter.js";
 import { Story } from "../domain/story.js";
@@ -41,7 +45,7 @@ import { sceneNarrationIssues } from "../scenes/narration-spans.js";
 /** Reference images establish recognizable identity only. They must never
  * silently override temporary state described by the current scene. */
 export const REFERENCE_USAGE_INSTRUCTION =
-  "REFERENCE USAGE: Use each reference for its assigned design evidence. Preserve recognizable characters, established features and relevant geography. Translate stylized proportions, marks, surfaces and materials into the requested medium. Do not inherit a sheet's linework, rendering technique, background styling, palette treatment, lighting, or layout. Do not copy conflicting clothing, props, pose, expression, or temporary state. Follow CURRENT SHOT REQUIREMENTS and CURRENT VISUAL CONTINUITY for what is visible, worn, held or happening.";
+  "REFERENCE USAGE: Use each reference for its assigned design evidence. Preserve recognizable characters, established features and relevant geography. For each character, the approved primary reference governs facial structure, apparent age, build and signature hair. Apply secondary references only for their assigned role, such as expressions or wardrobe. When those sheets or previous frames differ, use the primary for identity. The selected Art Direction controls the rendering style. Translate stylized proportions, marks, surfaces and materials into the requested medium. Do not inherit a sheet's linework, rendering technique, background styling, palette treatment, lighting, or layout. Do not copy conflicting clothing, props, pose, expression, or temporary state. Follow CURRENT SHOT REQUIREMENTS and CURRENT VISUAL CONTINUITY for what is visible, worn, held or happening.";
 
 // Bump when shared Visual Canon prompt semantics change. This intentionally
 // makes old artwork eligible for regeneration without touching story text.
@@ -66,12 +70,17 @@ export function mixedCastIdentityPrompt(resolved: ResolvedSceneVisualPrompt, ima
 export function referenceAssignmentPrompt(resolved: ResolvedSceneVisualPrompt, images: ImageReferenceImage[]): string {
   const characters = resolved.resolvedEntities.filter((entity) => entity.type === "character");
   if (!images.length && characters.length < 2) return "";
-  const lines = images.map((image, index) => image.role === "repair-source"
+  const lines = images.map((image, index) => image.sourceKind === "art-direction"
+    ? `Reference image ${index + 1} is the approved style reference. Match its rendering medium, material shading and finish. Follow the selected Art Direction and current shot for lighting and palette. Do not copy its cast, clothing, setting, pose or composition.`
+    : image.role === "repair-source"
     ? `Reference image ${index + 1} is the source frame to edit. Retain its relevant content and apply the current requested visual style.`
     : image.sourceKind === "visual-profile" && image.entityId
     ? resolved.resolvedEntities.some(entity => entity.entityId === image.entityId && entity.type !== "character")
       ? `Reference image ${index + 1} supplies design details for ${image.entityName} only. Use the selected Art Direction for its treatment in the current shot.`
-      : `Reference image ${index + 1} depicts ${image.entityName} only; apply its identity traits only to ${image.entityName}.`
+      : `Reference image ${index + 1} depicts ${image.entityName} only; apply its identity traits only to ${image.entityName}.` +
+        (image.role === "primary_reference"
+          ? " Primary identity reference: preserve face, apparent age, build and signature hair in the requested style."
+          : ` Supporting reference (${image.role ?? "general"}); defer to the primary for identity.`)
     : `Reference image ${index + 1} is a continuity reference for stable setting and design. Use the current shot for staging, pose, lighting, and effects.`);
   for (const character of characters) {
     const indexes = images.flatMap((image, index) => image.sourceKind === "visual-profile" && image.entityId === character.entityId ? [index + 1] : []);
@@ -89,6 +98,8 @@ export function composeReferencedScenePrompt(resolved: ResolvedSceneVisualPrompt
     referenceAssignmentPrompt(resolved, images),
     images.some(image => image.role !== "repair-source") && REFERENCE_USAGE_INSTRUCTION,
     mixedCastIdentityPrompt(resolved, images),
+    ...images.flatMap((image, index) => image.role === "composition-reference"
+      ? [`Use image ${index + 1} only for camera placement, landmarks, and spacing. Follow the current shot for cast, appearance, action, props, and effects.`] : []),
     images.length && `FINAL RENDERING STYLE: Render the entire shot in ${style}. Redraw supplied designs in that visual language. A reference image or a style label in a profile does not select the rendering style.`,
   ].filter(Boolean).join("\n\n");
 }
@@ -113,7 +124,7 @@ export function resolveUpscaler(provided?: ImageUpscaler, engine: "ffmpeg-lanczo
 
 /** Resolve the same chapter frame for image generation and production review. */
 export async function loadChapterArtworkFrames(options: {
-  root: string; story: Story; chapter: number; allowUnprofiledEntityIds?: string[];
+  root: string; story: Story; chapter: number; allowUnprofiledEntityIds?: string[]; dryRun?: boolean;
 }, manifest: SceneManifest) {
   const paths = storyPaths(options.root, options.story.slug, options.chapter);
   const bible = await loadStoryBibleWithCanonicalOverlay(options.root, options.story.slug);
@@ -151,7 +162,7 @@ export async function loadChapterArtworkFrames(options: {
     if (roleCast.unresolved.length) return { roleCast };
     const activePreset = resolveActiveArtDirection(artDirectionConfig, scene.overrides?.artDirectionPresetId);
     const inherited = continuityByScene.get(scene.id);
-    const sceneContinuity = hidden.length ? undefined : hasRoleCast(castDraft)
+    const sceneContinuity = hidden.length ? undefined : roleCast.castFingerprint
       ? scopeRoleContinuity(inherited, roleCast.scene, sceneBible.canonicalEntities) : inherited;
     const continuityText = sceneContinuity ? renderSceneContinuity(sceneContinuity) : undefined;
     const resolved = resolveVisualCanonPrompt({
@@ -164,10 +175,12 @@ export async function loadChapterArtworkFrames(options: {
       frameState: sceneContinuity?.endState,
       allowUnprofiledEntityIds: options.allowUnprofiledEntityIds,
       chapter: options.chapter,
+      // Preflight reports missing form approvals before generation resolves the final prompt.
+      onCreatureFormIssue: options.dryRun ? () => {} : undefined,
     });
     const verifyReveal = (prompt: string) => verifySceneReveal({ ...scene, visualPrompt: prompt }, revealNarration, reveals, options.chapter, revealAlignment);
     const verifyCastPrompt = (prompt: string) => verifyRoleArtworkPrompt(roleCast, sceneBible.canonicalEntities, prompt);
-    return { resolved, roleCast, castDraft, sceneContinuity, verifyReveal, verifyCastPrompt, sceneBible, hidden };
+    return { activePreset, resolved, roleCast, castDraft, sceneContinuity, verifyReveal, verifyCastPrompt, sceneBible, hidden };
   };
 }
 
@@ -180,6 +193,11 @@ export async function generateStoredArtwork(options: {
   sceneIds?: string[];
   force?: boolean;
   repair?: ArtworkRepair;
+  automaticReview?: boolean;
+  /** Subscription runs retain intact approved frames unless explicitly forced. */
+  reuseApprovedArtwork?: boolean;
+  /** Explicit same-chapter frames for composition, keyed by target scene. */
+  compositionReferences?: ReadonlyMap<string, { sceneId: string; versionNumber: number }>;
   dryRun?: boolean;
   /** Explicit, one-request fallback; never persisted by generation itself. */
   allowUnprofiledEntityIds?: string[];
@@ -271,15 +289,49 @@ export async function generateStoredArtwork(options: {
   for (const scene of selected) {
     const frame = resolveFrame(scene);
     if (!frame.resolved) {
-      if (!options.dryRun) requireVerifiedSceneRoles(scene, frame.roleCast.unresolved, options.chapter);
+      if (!options.dryRun) requireVerifiedSceneRoles(scene, frame.roleCast.unresolved, options.chapter, frame.roleCast.requests);
       needsCastReview.set(scene.id, frame.roleCast.requests);
       continue;
     }
+    const actualImageFingerprint = await validPngFingerprint(
+      sceneImagePath(options.root, options.story.slug, options.chapter, scene.id)
+    );
+    const validFile = Boolean(actualImageFingerprint && actualImageFingerprint === scene.artwork.imageFingerprint);
+    const pending = scene.artwork.versions.at(-1);
+    const pendingReview = options.automaticReview && !options.repair && pending?.automaticReviewPending && pending.review === "unreviewed";
+    if (options.reuseApprovedArtwork && !options.force && !pendingReview && validFile &&
+        scene.artwork.status === "complete" && scene.artwork.review === "approved" &&
+        backingArtworkVersion(scene)?.review === "approved" &&
+        frame.roleCast.castFingerprint === backingArtworkVersion(scene)?.provenance?.castFingerprint) continue;
     const { resolved, roleCast, castDraft, sceneContinuity, verifyCastPrompt, verifyReveal } = frame;
     const continuityReference = sceneContinuity?.referenceDecision?.used ? sceneContinuity.referenceDecision : undefined;
     const refs = await loadCharacterVisualReferences(options.root, options.story.slug, castDraft.characters);
     verifyReveal(resolved.prompt);
-    const loadedReferences = await loadSceneReferenceImages(options.root, options.story, resolved, sceneContinuity?.referenceDecision, options.chapter);
+    const composition = options.compositionReferences?.get(scene.id);
+    const loadedReferences = await loadSceneReferenceImages(options.root, options.story, resolved,
+      composition ? undefined : sceneContinuity?.referenceDecision, options.chapter);
+    if (composition && !resolved.hasOffscreenCast) {
+      const version = manifest.scenes.find(source => source.id === composition.sceneId)?.artwork.versions
+        .find(source => source.versionNumber === composition.versionNumber);
+      if (!version || !providerSupportsReferenceImages(options.story.artwork.provider, options.story.artwork.model)) {
+        throw new ArtworkError(`Composition reference unavailable for ${scene.id}`);
+      }
+      const data = await readFile(sceneVersionImagePath(options.root, options.story.slug, options.chapter, composition.sceneId, composition.versionNumber));
+      validatePng(data);
+      if (data.length > MAX_REFERENCE_IMAGE_BYTES || fingerprint(data.toString("base64")) !== version.imageFingerprint) {
+        throw new ArtworkError(`Composition reference is oversized or changed for ${scene.id}`);
+      }
+      const images = loadedReferences.images;
+      const dropPriority = (image: ImageReferenceImage) => image.sourceKind !== "visual-profile";
+      while (images.length >= MAX_REFERENCE_IMAGES || images.reduce((bytes, image) => bytes + image.data.length, data.length) > MAX_REFERENCE_TOTAL_BYTES) {
+        const index = images.findIndex(dropPriority);
+        images.splice(index < 0 ? images.length - 1 : index, 1);
+      }
+      images.push({ data, mimeType: "image/png", role: "composition-reference", sourceKind: "continuity",
+        referenceId: `${composition.sceneId}-v${composition.versionNumber}` });
+      loadedReferences.available += 1;
+      loadedReferences.mode = "images";
+    }
 
     const inputFingerprint = artworkFingerprint(
       scene,
@@ -296,12 +348,11 @@ export async function generateStoredArtwork(options: {
       }
     );
 
-    const actualImageFingerprint = await validPngFingerprint(
-      sceneImagePath(options.root, options.story.slug, options.chapter, scene.id)
-    );
-    const validFile = Boolean(actualImageFingerprint && actualImageFingerprint === scene.artwork.imageFingerprint);
+    if (pendingReview && pending.promptFingerprint === inputFingerprint && await validPngFingerprint(
+          sceneVersionImagePath(options.root, options.story.slug, options.chapter, scene.id, pending.versionNumber)
+        ) === pending.imageFingerprint) continue;
     const needs =
-      options.force ||
+      pendingReview || options.force ||
       scene.artwork.status !== "complete" ||
       !validFile ||
       scene.artwork.fingerprint !== inputFingerprint ||
@@ -391,6 +442,7 @@ export async function generateStoredArtwork(options: {
     chapter.stages.artwork = {
       ...chapter.stages.artwork,
       status: allGenerated && (!remaining || remaining.imagesToGenerate === 0 && remaining.preflight?.ready) ? "complete" : "pending",
+      error: artworkCompletionIssue(allGenerated, remaining),
       outputFingerprint: fingerprint(enabledScenes.map((scene) => ({ id: scene.id, fingerprint: scene.artwork.fingerprint, imageFingerprint: scene.artwork.imageFingerprint, review: scene.artwork.review, approvedVersionId: scene.artwork.approvedVersionId }))),
       completedAt: new Date().toISOString(),
     };
@@ -448,7 +500,7 @@ export async function generateStoredArtwork(options: {
         const version = item.scene.artwork.versions.find(v => v.id === options.repair!.sourceVersionId);
         if (!version) throw new ArtworkError("Repair source artwork version was not found");
         requireCurrentArtworkCast(item.scene, item.castFingerprint, version.provenance?.castFingerprint);
-        const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, composePrompt);
+        const repair = await prepareArtworkRepair(options.story, options.provider, sceneVersionImagePath(options.root, options.story.slug, options.chapter, item.scene.id, version.versionNumber), options.repair, referenceImages, composePrompt, item.resolved.hasOffscreenCast);
         providerPrompt = repair.prompt; referenceImages = repair.references;
       } else providerPrompt = composePrompt(referenceImages);
       item.verifyCastPrompt(providerPrompt);
@@ -486,7 +538,7 @@ export async function generateStoredArtwork(options: {
         createdAt: new Date().toISOString(),
         provider: options.provider.name,
         model: options.story.artwork.model,
-        prompt: providerPrompt,
+        prompt: result.submittedPrompt ?? providerPrompt,
         promptFingerprint: item.inputFingerprint,
         resolvedVisualProfileReferences: item.resolved.resolvedEntities.filter((e) => e.hasApprovedProfile).map((e) => ({
           entityId: e.entityId,
@@ -515,6 +567,7 @@ export async function generateStoredArtwork(options: {
           visualGrounding: item.resolved.resolvedEntities.map((entity) => ({ entityId: entity.entityId, name: entity.name, mode: entity.groundingMode, appearanceEra: entity.appearanceEra })),
         },
         review: "unreviewed",
+        automaticReviewPending: options.automaticReview || undefined,
       };
 
       // Derive the production asset (upscaled/normalized derivative) from the
@@ -588,6 +641,7 @@ export async function generateStoredArtwork(options: {
   chapter.stages.artwork = {
     ...chapter.stages.artwork,
     status: allGenerated && (!remaining || remaining.imagesToGenerate === 0 && remaining.preflight?.ready) ? "complete" : "pending",
+    error: artworkCompletionIssue(allGenerated, remaining),
     outputFingerprint,
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - started,
@@ -615,6 +669,17 @@ export async function generateStoredArtwork(options: {
     skippedDisabledSceneIds,
     warnings,
   };
+}
+
+function artworkCompletionIssue(allGenerated: boolean, remaining?: {
+  sceneIds?: string[];
+  preflight?: Awaited<ReturnType<typeof inspectArtworkVisualPreflight>>;
+}) {
+  const issues: string[] = [];
+  if (!allGenerated) issues.push("Some enabled scenes are missing completed artwork.");
+  if (remaining?.sceneIds?.length) issues.push(`Scenes with outstanding generation: ${remaining.sceneIds.join(", ")}.`);
+  if (remaining?.preflight && !remaining.preflight.ready) issues.push(artworkPreflightBlockMessage(remaining.preflight));
+  return issues.length ? { message: issues.join(" ") } : undefined;
 }
 
 export async function reviewStoredArtworkVersion(options: {
@@ -657,19 +722,29 @@ export async function reviewStoredArtworkVersion(options: {
       throw new ArtworkError("Only intact, successfully generated artwork can be approved");
     }
 
-    // Update versions state
-    for (const v of scene.artwork.versions) {
-      v.review = v.id === options.versionId ? "approved" : "unreviewed";
-    }
+    selectApprovedArtworkVersion(scene.artwork.versions, version);
     scene.artwork.approvedVersionId = options.versionId;
     scene.artwork.review = "approved";
+    scene.artwork.status = "complete";
+    scene.artwork.error = undefined;
     // Sync the approved version's best production asset to sceneImagePath
     // (${sceneId}.png) for downstream video.
-    await syncCanonicalSceneImage(options.root, options.story, options.chapter, scene);
+    await syncCanonicalSceneImageForPaths({
+      story: options.story,
+      scene,
+      originalPath: versionPath,
+      productionPath: sceneVersionProductionImagePath(options.root, options.story.slug, options.chapter, scene.id, version.versionNumber),
+      standardImagePath: sceneImagePath(options.root, options.story.slug, options.chapter, scene.id),
+    });
     scene.artwork.fingerprint = version.promptFingerprint;
+    scene.artwork.provider = version.provider;
+    scene.artwork.model = version.model;
+    scene.artwork.generatedAt = version.createdAt;
   } else {
     // Unapproving or marking needs-regeneration
+    version.automaticReviewPending = undefined;
     version.review = reviewAction;
+    version.previouslyApproved = undefined;
     if (scene.artwork.approvedVersionId === options.versionId) {
       scene.artwork.approvedVersionId = undefined;
       scene.artwork.review = reviewAction;
@@ -734,6 +809,11 @@ export async function reviewStoredArtwork(options: {
 
   scene.artwork.review = review;
   if (review !== "approved") {
+    const approved = scene.artwork.versions.find(item => item.id === scene.artwork.approvedVersionId);
+    if (approved) {
+      approved.review = review;
+      approved.previouslyApproved = undefined;
+    }
     scene.artwork.approvedVersionId = undefined;
   }
   manifest.updatedAt = new Date().toISOString();
@@ -794,6 +874,7 @@ export function artworkFingerprint(
       ? { entityVisualFingerprints: extra.entityVisualFingerprints }
       : {}),
     ...(extra?.visualContinuityFingerprint ? { visualContinuityFingerprint: extra.visualContinuityFingerprint } : {}),
+    ...(extra?.resolvedPromptFingerprint ? { resolvedPromptFingerprint: extra.resolvedPromptFingerprint } : {}),
   });
 }
 
@@ -865,9 +946,48 @@ export type VisualProfileReferencePayload = {
   unavailableReferenceIds?: string[];
 };
 
+/** Keep style anchors eligible when the scene switches its production version. */
+export function selectApprovedArtworkVersion(versions: ArtworkVersion[], selected: ArtworkVersion) {
+  for (const version of versions) {
+    if (version.id === selected.id) {
+      version.review = "approved";
+      version.automaticReviewPending = undefined;
+    }
+    else if (version.review === "approved") {
+      version.previouslyApproved = true;
+      version.review = "unreviewed";
+    }
+  }
+}
+
+export async function loadApprovedStyleReference(root: string, slug: string, style: StyleReference) {
+  let scenes: Scene[] | undefined;
+  let path: string;
+  if ("chapter" in style) {
+    const manifest = sceneManifestSchema.safeParse(await readJsonIfExists(storyPaths(root, slug, style.chapter).scenesManifest));
+    scenes = manifest.success ? manifest.data.scenes : undefined;
+    path = sceneVersionImagePath(root, slug, style.chapter, style.sceneId, style.versionNumber);
+  } else {
+    const record = summaryPath(root, slug, style.summaryId);
+    const summary = summarySchema.safeParse(await readJsonIfExists(record));
+    scenes = summary.success ? summary.data.scenePlan?.scenes : undefined;
+    path = join(record.slice(0, -5), "artwork", `${style.sceneId}-v${style.versionNumber}.png`);
+  }
+  const version = scenes?.find(scene => scene.id === style.sceneId)?.artwork.versions
+    .find(version => version.versionNumber === style.versionNumber &&
+      (version.review === "approved" || (version.review === "unreviewed" && version.previouslyApproved)));
+  if (!version) return undefined;
+  const data = await readFile(path).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!data?.length || data.length > MAX_REFERENCE_IMAGE_BYTES || fingerprint(data.toString("base64")) !== version.imageFingerprint) return undefined;
+  return { data, imageFingerprint: version.imageFingerprint };
+}
+
 /** Shared, approved-only Visual Profile reference loader. Summary artwork uses
  * the same reference eligibility and byte limits as chapter artwork. */
-export async function loadApprovedVisualProfileReferences(root: string, story: Story, resolved: ResolvedSceneVisualPrompt, options: { imageInputsSupported?: boolean; maxImages?: number } = {}): Promise<VisualProfileReferencePayload> {
+export async function loadApprovedVisualProfileReferences(root: string, story: Story, resolved: ResolvedSceneVisualPrompt, options: { imageInputsSupported?: boolean; maxImages?: number; includeStyle?: boolean } = {}): Promise<VisualProfileReferencePayload> {
   const byEntity: Array<Array<{ reference: VisualReferenceImage; entityName: string }>> = [];
   for (const entity of resolved.resolvedEntities) {
     if (!entity.hasApprovedProfile || !entity.useVisualProfile) continue;
@@ -879,7 +999,8 @@ export async function loadApprovedVisualProfileReferences(root: string, story: S
   const wanted: Array<{ reference: VisualReferenceImage; entityName: string }> = [];
   const maxRefs = Math.max(0, ...byEntity.map((refs) => refs.length));
   for (let index = 0; index < maxRefs; index++) for (const refs of byEntity) if (refs[index]) wanted.push(refs[index]!);
-  const available = wanted.length;
+  const style = options.includeStyle ? resolved.styleReference : undefined;
+  const available = wanted.length + (style ? 1 : 0);
   if (!available) return { images: [], available: 0, mode: "none", loadedEntityIds: [], loadedReferenceIds: [], referenceFingerprints: [] };
   if (!(options.imageInputsSupported ?? providerSupportsReferenceImages(story.artwork.provider, story.artwork.model))) return { images: [], available, mode: "text-only", loadedEntityIds: [], loadedReferenceIds: [], referenceFingerprints: [] };
   const images: ImageReferenceImage[] = [];
@@ -892,6 +1013,17 @@ export async function loadApprovedVisualProfileReferences(root: string, story: S
   const referenceFingerprints: string[] = [];
   const unavailableReferenceIds: string[] = [];
   let totalBytes = 0;
+  if (style && (options.maxImages ?? MAX_REFERENCE_IMAGES) > 0) {
+    const frame = await loadApprovedStyleReference(root, story.slug, style);
+    if (frame) {
+      const source = "chapter" in style ? style.chapter : style.summaryId;
+      const referenceId = `style-${source}-${style.sceneId}-v${style.versionNumber}`;
+      images.push({ data: frame.data, mimeType: "image/png", role: "style-reference", sourceKind: "art-direction", referenceId });
+      totalBytes += frame.data.length;
+      loadedReferenceIds.push(referenceId);
+      referenceFingerprints.push(frame.imageFingerprint);
+    }
+  }
   for (const { reference: ref, entityName } of wanted) {
     if (images.length >= Math.min(MAX_REFERENCE_IMAGES, options.maxImages ?? MAX_REFERENCE_IMAGES)) break;
     // Multiple portraits of one profiled character can dominate an image-edit
@@ -920,8 +1052,14 @@ export async function loadApprovedVisualProfileReferences(root: string, story: S
  * effective provider/model cannot consume image input, the textual canon stays
  * in the prompt and provenance records the text-only fallback. A missing or
  * unreadable continuity image is skipped — generation never fails on it. */
+export const OFFSCREEN_CONTINUITY_REASON =
+  "Previous frame omitted because it may show an off-screen participant; landmark and textual continuity retained.";
+
 async function loadSceneReferenceImages(root: string, story: Story, resolved: ResolvedSceneVisualPrompt, continuityDecision?: VisualContinuityReferenceDecision, chapter?: number): Promise<SceneReferencePayload> {
-  const canonicalReferences = await loadApprovedVisualProfileReferences(root, story, resolved, { maxImages: continuityDecision?.used && resolved.resolvedEntities.filter(e => e.references?.some(r => r.approved)).length < MAX_REFERENCE_IMAGES ? MAX_REFERENCE_IMAGES - 1 : MAX_REFERENCE_IMAGES });
+  if (resolved.hasOffscreenCast && continuityDecision?.used) {
+    continuityDecision = { ...continuityDecision, used: false, reason: OFFSCREEN_CONTINUITY_REASON };
+  }
+  const canonicalReferences = await loadApprovedVisualProfileReferences(root, story, resolved, { includeStyle: true, maxImages: continuityDecision?.used && resolved.resolvedEntities.filter(e => e.references?.some(r => r.approved)).length < MAX_REFERENCE_IMAGES ? MAX_REFERENCE_IMAGES - 1 : MAX_REFERENCE_IMAGES });
   const continuityReference: ContinuityReferenceProvenance = continuityDecision
     ? { kind: continuityDecision.kind, used: false, reason: continuityDecision.reason }
     : { kind: "none", used: false };

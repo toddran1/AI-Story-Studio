@@ -1,3 +1,5 @@
+import { VisualProfileCheckDialog } from "../apps/web/src/VisualProfileCheckDialog.js";
+import { JobConsole } from "../apps/web/src/App.js";
 import { BatchProcessingPanel } from "../apps/web/src/BatchProcessingPanel.js";
 /** @vitest-environment jsdom */
 import { act } from "react";
@@ -114,4 +116,83 @@ it("shows the resume conflict on the paused card without submitting a different 
   expect(fetch).toHaveBeenCalledTimes(1);
   await act(async () => root.render(render({ ...paused, resumedBy: "continuation" })));
   expect(host.textContent).not.toContain("Resume remaining chapters");
+});
+
+it("reviews profiles across the artwork batch before submitting any job", async () => {
+  const entityId = "ent_0123456789abcdef01234567";
+  const entity = { entityId, name: "Cast member", type: "character", state: "draft_profile", affectedSceneIds: ["2:scene-001", "5:scene-003"] };
+  const fetch = vi.fn(async (url: string) => {
+    if (url.endsWith("/plan")) return response({
+      ...batchPlan("a", 2),
+      chapters: [2, 5].map(chapter => ({ chapter, runStages: ["artwork"], entries: [] })),
+    });
+    if (url.endsWith("/artwork-preflight")) return response({ ready: false, entities: [entity], requiresDecision: [entity], fingerprint: "report" });
+    return response({ id: "batch-a", type: "stageExecution", story: "a", status: "running" });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const props = { slug: "a", selectedChapters: [2, 5], onSelectionChange: vi.fn(), onSelectVisible: vi.fn(), onSelectMatching: vi.fn(), onSelectAll: vi.fn(), onJob: vi.fn(), watchJob: () => () => {} };
+  await act(async () => root.render(<BatchProcessingPanel {...props} />));
+  const option = Array.from(host.querySelectorAll("label")).find(label => label.textContent === "Artwork")!;
+  await act(async () => option.querySelector("input")!.click());
+  await act(async () => button("Preview execution").click());
+  await act(async () => button("Run 2 operations").click());
+  expect(fetch.mock.calls.map(([url]) => url.split("/").at(-1))).toEqual(["plan", "artwork-preflight"]);
+  expect(button("Start batch").disabled).toBe(true);
+  expect(props.onJob).not.toHaveBeenCalled();
+  await act(async () => button("Generate without profile").click());
+  await act(async () => button("Start batch").click());
+  expect(fetch.mock.calls.map(([url]) => url.split("/").at(-1))).toEqual(["plan", "artwork-preflight", "run"]);
+  expect(props.onJob).toHaveBeenCalledOnce();
+});
+
+it("opens one reference dialog for a paused batch and sends the fallback to artwork resume", async () => {
+  const entityId = "ent_0123456789abcdef01234567";
+  const entity = { entityId, name: "Goblin", type: "creature", state: "draft_profile", affectedSceneIds: ["2:scene-001", "5:scene-001"] };
+  const paused: Job = {
+    id: "batch-checkpoint", story: "a", type: "stageExecution", status: "paused",
+    result: { artworkApproval: { chapters: [2, 5], report: { ready: false, entities: [entity], requiresDecision: [entity] } } },
+  };
+  const continuation: Job = { id: "batch-artwork", story: "a", type: "stageExecution", status: "queued" };
+  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => response(continuation));
+  const update = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => root.render(<JobConsole job={paused} onUpdate={update} onClose={() => {}} />));
+  expect(host.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+  expect(button("Start artwork").disabled).toBe(true);
+  await act(async () => button("Generate without profile").click());
+  await act(async () => button("Start artwork").click());
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(fetch.mock.calls[0]?.[0]).toBe("/api/jobs/batch-checkpoint/resume-artwork");
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ allowUnprofiledEntityIds: [entityId] });
+  expect(update).toHaveBeenCalledWith(continuation);
+});
+
+it("submits only selected entities and their approval scopes", async () => {
+  const entities = ["Goblin", "Xiao Qiang", "Uncle Zhang"].map((name, index) => ({
+    entityId: `entity-${index}`, name, type: "character", state: "draft_profile" as const, affectedSceneIds: [],
+  }));
+  const [goblin, xiao, uncle] = entities;
+  const formScope = { kind: "form", state: "skeleton", id: "form-skeleton" } as const;
+  const pending = [{ ...goblin!, approvalScopes: [formScope] }, xiao!, uncle!];
+  const request = vi.fn(async (url: string, _options?: RequestInit) => response(url.endsWith("auto-approval")
+    ? { id: "approval-job", status: "running" }
+    : { id: "approval-job", status: "completed", result: { outcomes: [{ label: "Goblin" }, { label: "Uncle Zhang" }] } }));
+  vi.stubGlobal("fetch", request);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const refresh = vi.fn(async () => {});
+  await act(async () => root.render(<VisualProfileCheckDialog slug="a"
+    report={{ ready: false, entities: pending, requiresDecision: pending, fingerprint: "test" }}
+    oneTimeEntityIds={[]} onOneTimeEntityIds={() => {}} onCancel={() => {}} onContinue={() => {}}
+    onRefresh={refresh} onError={() => {}} />));
+  expect(button("Auto-generate & approve selected (0)").disabled).toBe(true);
+  const checks = host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  await act(async () => { checks[0]!.click(); checks[2]!.click(); });
+  await act(async () => button("Auto-generate & approve selected (2)").click());
+  const submitted = request.mock.calls.find(([url]) => url.endsWith("auto-approval"));
+  expect(JSON.parse(String(submitted?.[1]?.body))).toEqual([
+    { entityId: goblin!.entityId, scopes: [formScope] },
+    { entityId: uncle!.entityId, scopes: [{ kind: "profile" }] },
+  ]);
+  expect(refresh).toHaveBeenCalledOnce();
+  vi.mocked(window.confirm).mockRestore();
 });

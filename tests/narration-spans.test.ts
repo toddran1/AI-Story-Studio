@@ -56,6 +56,16 @@ describe("bindNarrationSpans", () => {
     expect(() => bindNarrationSpans([scene(0, 1), scene(1, 2), scene(2, 3)], "one two")).toThrow(/word count/);
   });
 
+  it("preserves aligned interior cuts when the last visual is disabled", () => {
+    const bound = bindNarrationSpans([
+      scene(0, 4), scene(4, 8, { id: "scene-002" }), scene(8, 10, { id: "scene-003", disabled: true }),
+    ], narration);
+    const words = narration.split(" ").map((text, index) => ({ text, start: index, end: index + 1, matched: true }));
+    const timed = timeNarrationScenes(bound, 10, words);
+    expect(timed.timingMethod).toBe("aligned");
+    expect(timed.scenes.map(shot => [shot.startSeconds, shot.endSeconds])).toEqual([[0, 4], [4, 10]]);
+  });
+
   it("keeps a short final estimated beat visible and ends at the audio duration", () => {
     const bound = bindNarrationSpans([scene(0, 9), scene(9, 10, { id: "scene-002" })], narration);
     const timed = timeNarrationScenes(bound, 20);

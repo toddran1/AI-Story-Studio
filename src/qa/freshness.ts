@@ -1,3 +1,6 @@
+import { applyCanonicalOverlay } from "../story-bible/canonical.js";
+import { sourceNameRulePaths } from "../naming/source-index.js";
+import { cachedStoryRead, fileStamp, filesStampFingerprint } from "../story-bible/read-cache.js";
 import { activeIdentityReveals, identityRevealGuidance, loadIdentityReveals, scopeIdentityBible } from "../story-bible/identity-reveals.js";
 import { readCurrentOriginal } from "../source/current-original.js";
 import { StageState } from "../domain/chapter.js";
@@ -147,9 +150,26 @@ export async function loadQaDeterministicDependencies(
   root: string,
   slug: string,
 ): Promise<Pick<QaDependencies, "naming" | "pronunciation" | "exceptions" | "acceptedContinuity">> {
+  const paths = storyPaths(root, slug, 1);
+  // Without an aggregate Bible, naming can rebuild from chapter artifacts.
+  // That fallback has its own inputs, so read it directly.
+  if (await fileStamp(paths.bible) === "-") return readQaDeterministicDependencies(root, slug);
+  const rules = sourceNameRulePaths(root, slug);
+  const { value } = await cachedStoryRead("qa-deterministic-dependencies", root, slug,
+    () => filesStampFingerprint([paths.bible, paths.bibleCanonicalManual, paths.qaExceptions, paths.continuityReview, rules.rules, rules.ambiguous]),
+    async () => {
+      const raw = await readJsonIfExists(paths.bible);
+      if (!raw) return readQaDeterministicDependencies(root, slug);
+      const { bible } = await applyCanonicalOverlay(root, slug, storyBibleSchema.parse(raw));
+      return readQaDeterministicDependencies(root, slug, bible.canonicalEntities);
+    });
+  return value;
+}
+
+async function readQaDeterministicDependencies(root: string, slug: string, canonicalEntities?: CanonicalEntity[]) {
   const [namingEntities, pronunciationEntities, exceptions, acceptedContinuity] = await Promise.all([
-    loadNarrationNamingEntities(root, slug),
-    loadPronunciationEntities(root, slug),
+    loadNarrationNamingEntities(root, slug, { canonicalEntities }),
+    canonicalEntities ?? loadPronunciationEntities(root, slug),
     listQaExceptions(root, slug),
     loadAcceptedContinuity(root, slug),
   ]);

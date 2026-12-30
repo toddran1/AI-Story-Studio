@@ -1,7 +1,8 @@
 import { bumpChapterStatusReadRevision } from "../studio/chapter-status-revision.js";
 import { bumpStoryBibleReadRevision } from "../story-bible/read-revision.js";
 import { randomUUID } from "node:crypto";
-import { readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { storySchema, type Story } from "../domain/story.js";
@@ -15,9 +16,13 @@ import { storyPaths } from "../storage/paths.js";
 import { withStoryLock } from "../storage/story-lock.js";
 import { fileFingerprint } from "../utils/file-fingerprint.js";
 import { fingerprint } from "../utils/hash.js";
+import { mapLimit } from "../utils/map-limit.js";
 import { inspectStageArtifact } from "../studio/artifact-state.js";
 import { directStagePrerequisites, orderedBatchStages } from "../studio/stage-execution.js";
 import { manualAcceptanceFingerprint } from "../studio/stage-acceptance.js";
+import { inspectArtworkVisualPreflight } from "../visual-canon/preflight.js";
+import { sceneNarrationIssues } from "../scenes/narration-spans.js";
+import { enabledProductionScenes } from "../scenes/production.js";
 import { sceneManifestSchema } from "../scenes/types.js";
 import { writeArtworkOutputManifest } from "../artwork/output-index-revision.js";
 import { inventory, inventoryFingerprint, copySnapshot, copyStoryBibleCheckpoints, commitSnapshot, recoverTransactions, safeRelative } from "./snapshot.js";
@@ -46,7 +51,8 @@ const stepSchema = z.object({
 });
 const runSchema = z.object({
   version: z.literal(1), id: idSchema, input: agentPlanInputSchema, planFingerprint: z.string(),
-  inventoryMode: z.enum(["text-v1", "full"]).optional(),
+  inventoryMode: z.enum(["text-v1", "scenes-v1", "artwork-v1", "artwork-v2", "full"]).optional(),
+  artworkReferenceGate: z.literal(1).optional(),
   storyFingerprint: z.string(), approvedAt: z.string().optional(), createdAt: z.string(), updatedAt: z.string(),
   status: z.enum(["awaiting-confirmation", "running", "needs-input", "complete"]),
   steps: z.array(stepSchema), cursor: z.number().int().nonnegative(),
@@ -56,17 +62,22 @@ const runSchema = z.object({
 });
 export type AgentRun = z.infer<typeof runSchema>;
 function inventoryScope(run: Pick<AgentRun, "input" | "inventoryMode">) {
+  if (run.inventoryMode === "artwork-v2") return { chapters: run.input.chapters, artwork: true as const, artworkReviews: true as const };
+  if (run.inventoryMode === "artwork-v1") return { chapters: run.input.chapters, artwork: true as const };
+  if (run.inventoryMode === "scenes-v1") return { chapters: run.input.chapters, scenePlanning: true as const };
   return run.inventoryMode === "text-v1" ? { chapters: run.input.chapters } : undefined;
 }
-function preferredInventoryMode(input: AgentRun["input"]): "text-v1" | "full" {
-  return input.stages.some((stage) => stage === "scenePlanning" || stage === "artwork") ? "full" : "text-v1";
+function preferredInventoryMode(input: AgentRun["input"]): NonNullable<AgentRun["inventoryMode"]> {
+  if (input.stages.includes("artwork")) return "artwork-v2";
+  return input.stages.includes("scenePlanning") ? "scenes-v1" : "text-v1";
 }
-/** Older confirmed runs verify their original baseline once before narrowing it. */
+/** Verify the original baseline once before narrowing a legacy inventory. */
 async function upgradeInventory(root: string, run: AgentRun, storyDir: string) {
-  if (run.inventoryMode) return;
-  const files = await inventory(storyDir);
+  const preferred = preferredInventoryMode(run.input);
+  if (run.inventoryMode && run.inventoryMode !== "full" && run.inventoryMode !== "artwork-v1") return;
+  const files = await inventory(storyDir, inventoryScope(run));
   if (inventoryFingerprint(files) !== run.storyFingerprint) throw new Error("Story changed since preview. Prepare and confirm a new plan.");
-  run.inventoryMode = preferredInventoryMode(run.input);
+  run.inventoryMode = preferred;
   run.storyFingerprint = inventoryFingerprint(await inventory(storyDir, inventoryScope(run)));
   await save(root, run);
 }
@@ -126,31 +137,75 @@ async function canReuse(root: string, slug: string, chapter: number, stage: Agen
   const output = { translation: paths.english, narration: paths.narration, qa: paths.qa, storyBible: paths.bibleUpdate, continuity: paths.continuityAnalysis, scenePlanning: paths.scenesManifest, artwork: paths.scenesManifest }[stage];
   return Boolean(metadata.stages[stage].outputFingerprint && metadata.stages[stage].outputFingerprint === await fileFingerprint(output));
 }
+function validateAgentArtworkInput(input: AgentRun["input"]) {
+  if (!input.stages.includes("artwork")) return;
+  if (input.stages.length !== 1) {
+    throw new Error("Artwork requires its own subscription run, separate from Scene Planning and other stages. Save the scene plans, then prepare their visual references in Studio before starting artwork.");
+  }
+  const family = input.agent === "codex" ? /^(?:gpt[- ]image|chatgpt[- ]image|dall[· -]?e)/i :
+    /^(?:gemini|imagen|nano[- ]banana)/i;
+  if (input.imageModel !== "unknown" && !family.test(input.imageModel)) {
+    throw new Error(`The reported image model must belong to the ${input.agent === "codex" ? "OpenAI" : "Google"} native image platform. Use unknown if the host does not expose a model.`);
+  }
+}
+
+async function requireSubscriptionArtworkReferences(root: string, input: AgentRun["input"]) {
+  const missing: number[] = [];
+  const narrationIssues: string[] = [];
+  for (const chapter of input.chapters) {
+    const manifest = sceneManifestSchema.safeParse(await readJsonIfExists(storyPaths(root, input.story, chapter).scenesManifest));
+    const scenes = manifest.success ? enabledProductionScenes(manifest.data.scenes) : [];
+    if (!scenes.length) {
+      missing.push(chapter);
+      continue;
+    }
+    const issue = sceneNarrationIssues(scenes)[0];
+    if (issue) narrationIssues.push(`Chapter ${chapter}: ${issue}`);
+  }
+  if (missing.length) throw new Error(`Save scene plans with enabled scenes for chapters ${missing.join(", ")} before preparing subscription artwork.`);
+  if (narrationIssues.length) throw new Error(`Review scene narration before preparing subscription artwork. ${narrationIssues.join(" ")}`);
+  const report = await inspectArtworkVisualPreflight({ root, slug: input.story, chapters: input.chapters, includeReferenceTasks: true });
+  const tasks = report.referenceTasks?.filter(task => task.action !== "Review evidence") ?? [];
+  if (!report.ready || tasks.length) {
+    const details = [
+      ...tasks.map(task => `${task.label} (${task.action})`),
+      ...report.requiresDecision.map(entity => `${entity.name} requires approval`),
+      ...report.castReviews.map(review => `Chapter ${review.chapter} ${review.sceneId}: verify ${review.title}`),
+      ...report.sceneIssues.map(issue => `Chapter ${issue.chapter} ${issue.sceneId}: ${issue.message}`),
+    ];
+    throw new Error(`Prepare the saved scenes and references in Studio for chapters ${input.chapters.join(", ")} before starting subscription artwork. ${[...new Set(details)].join("; ")}`);
+  }
+}
+
 export async function prepareAgentRun(root: string, raw: unknown): Promise<AgentRun> {
   const input = agentPlanInputSchema.parse(raw);
   input.chapters = [...new Set(input.chapters)].sort((a, b) => a - b);
   input.stages = orderedBatchStages(input.stages) as AgentStage[];
+  validateAgentArtworkInput(input);
   await loadStory(root, input.story);
   return withStoryLock(root, input.story, "prepare subscription processing", async () => {
     const story = storyPaths(root, input.story, 1).story;
     await recoverTransactions(story);
+    const artwork = input.stages.includes("artwork");
+    if (artwork) await requireSubscriptionArtworkReferences(root, input);
     const inventoryMode = preferredInventoryMode(input);
     const before = await inventory(story, inventoryScope({ input, inventoryMode }));
-    const steps: AgentRun["steps"] = [];
-    for (const chapter of input.chapters) {
+    const steps = (await mapLimit(input.chapters, 8, async chapter => {
+      const chapterSteps: AgentRun["steps"] = [];
       const simulated = new Set<string>();
       let sourceError: string | undefined;
       try { await sourcePath(root, input.story, chapter); } catch (error) { sourceError = errorMessage(error); }
       for (const stage of input.stages) {
         const reuse = !input.force && await canReuse(root, input.story, chapter, stage);
         const reason = sourceError ?? await prerequisiteProblem(root, input.story, chapter, stage, simulated);
-        steps.push({ chapter, stage, status: "pending", preview: reuse ? "reuse" : reason ? "blocked" : "run", reason });
+        chapterSteps.push({ chapter, stage, status: "pending", preview: reuse ? "reuse" : reason ? "blocked" : "run", reason });
         if (!reason || reuse) { simulated.add(stage); if (stage === "translation") simulated.add("ingestion"); if (stage === "storyBible") simulated.add("context"); }
       }
-    }
+      return chapterSteps;
+    })).flat();
     const storyFingerprint = inventoryFingerprint(before);
     const now = new Date().toISOString();
-    const run: AgentRun = { version: 1, inventoryMode, id: randomUUID(), input, planFingerprint: fingerprint({ input, storyFingerprint, steps }), storyFingerprint,
+    const run: AgentRun = { version: 1, inventoryMode, ...(artwork ? { artworkReferenceGate: 1 } : {}), id: randomUUID(), input, planFingerprint: fingerprint({ input, storyFingerprint, steps }), storyFingerprint,
       createdAt: now, updatedAt: now, status: "awaiting-confirmation", steps, cursor: 0, responses: {}, contextGaps: [] };
     await save(root, run);
     return run;
@@ -172,17 +227,23 @@ async function annotate(root: string, run: AgentRun, stage: AgentStage, chapter:
   const paths = storyPaths(root, story.slug, chapter);
   const metadata = chapterSchema.parse(await readJsonIfExists(paths.chapterMeta));
   const state = metadata.stages[stage];
-  if (state.status !== "complete") throw new Error(`Stage ${stage} failed: ${state.error?.message ?? "output is incomplete"}`);
+  // Artwork can have saved review candidates while the chapter still has
+  // outstanding generation or preflight work.
+  if (state.status !== "complete" && !(stage === "artwork" && state.status === "pending")) {
+    throw new Error(`Stage ${stage} failed: ${state.error?.message ?? "output is incomplete"}`);
+  }
   const model = stage === "artwork" ? run.input.imageModel : run.input.model;
   if (stage !== "continuity") { state.provider = run.input.agent; state.model = model; state.usage = undefined; }
   state.execution = { source: "subscription-agent", agent: run.input.agent, runId: run.id, modelReported: model !== "unknown", apiRequests: 0 };
+  if (state.status !== "complete") state.manualAcceptance = undefined;
   // Retained subscription results remain reusable through normal pipeline runs.
-  if (state.outputFingerprint) state.manualAcceptance = { acceptedAt: new Date().toISOString(), acceptedReason: "Validated subscription agent output", acceptedFingerprint: manualAcceptanceFingerprint(stage, state.outputFingerprint, story) };
+  if (state.status === "complete" && state.outputFingerprint) state.manualAcceptance = { acceptedAt: new Date().toISOString(), acceptedReason: "Validated subscription agent output", acceptedFingerprint: manualAcceptanceFingerprint(stage, state.outputFingerprint, story) };
   if (stage === "scenePlanning" || stage === "artwork") {
     const manifest = sceneManifestSchema.parse(await readJsonIfExists(paths.scenesManifest));
     if (stage === "scenePlanning") manifest.planner = { ...manifest.planner, provider: run.input.agent, model };
     else {
       const previous = sceneManifestSchema.parse(await readJsonIfExists(storyPaths(sourceRoot, story.slug, chapter).scenesManifest));
+      let savedCandidates = 0;
       for (const scene of manifest.scenes) {
         if (scene.disabled || scene.artwork.status !== "complete") continue;
         const latest = scene.artwork.versions?.at(-1);
@@ -190,16 +251,25 @@ async function annotate(root: string, run: AgentRun, stage: AgentStage, chapter:
         const previousVersions = previousScene?.artwork.versions ?? [];
         const previousMax = previousVersions.length ? Math.max(...previousVersions.map((version) => version.versionNumber)) : previousScene?.artwork.status === "complete" ? 1 : 0;
         if (!latest || latest.versionNumber <= previousMax) continue;
-        scene.artwork.provider = run.input.agent; scene.artwork.model = model;
-        if (latest) { latest.provider = run.input.agent; latest.model = model; if (latest.original) { latest.original.provider = run.input.agent; latest.original.model = model; } }
+        savedCandidates++;
+        const newVersions = scene.artwork.versions.filter(version => version.versionNumber > previousMax);
+        if (newVersions.some(version => version.id === scene.artwork.approvedVersionId) ||
+            !scene.artwork.approvedVersionId && !scene.artwork.manuallyEdited && scene.artwork.review !== "approved") {
+          scene.artwork.provider = run.input.agent; scene.artwork.model = model;
+        }
+        for (const version of newVersions) { version.provider = run.input.agent; version.model = model; if (version.original) { version.original.provider = run.input.agent; version.original.model = model; } }
+      }
+      if (!savedCandidates && state.status !== "complete") {
+        throw new Error(`Stage artwork failed: ${state.error?.message ?? "no new artwork versions were saved"}`);
       }
     }
     await writeArtworkOutputManifest(root, story.slug, chapter, manifest);
     state.outputFingerprint = await fileFingerprint(paths.scenesManifest);
-    if (state.outputFingerprint) state.manualAcceptance = { acceptedAt: new Date().toISOString(), acceptedFingerprint: manualAcceptanceFingerprint(stage, state.outputFingerprint, story) };
+    if (state.status === "complete" && state.outputFingerprint) state.manualAcceptance = { acceptedAt: new Date().toISOString(), acceptedFingerprint: manualAcceptanceFingerprint(stage, state.outputFingerprint, story) };
   }
   metadata.updatedAt = new Date().toISOString();
   await atomicWriteJson(paths.chapterMeta, metadata);
+  return state.status === "pending" ? state.error?.message ?? "Artwork saved for review. Chapter artwork still has outstanding work." : undefined;
 }
 
 /** Advance in ascending chapter/stage order. Only completed, validated snapshots reach the story. */
@@ -210,6 +280,10 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
     const run = await load(root, storySlug, id);
     if (!run.approvedAt) throw new Error("Confirm the preview before execution");
     if (run.status === "complete" || run.status === "needs-input") return run;
+    validateAgentArtworkInput(run.input);
+    if (run.input.stages.includes("artwork") && !run.artworkReferenceGate) {
+      throw new Error("Prepare a new subscription artwork run so Studio can check the saved plans and references.");
+    }
     await upgradeInventory(root, run, storyDir);
     const paths = runPaths(root, storySlug, id);
     const finishStep = async (step: AgentRun["steps"][number]) => {
@@ -253,6 +327,7 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
       if (run.request && !run.responses[run.request.id]) return run;
       let pending: AgentRequest | undefined;
       let committing = false;
+      let scratch: string | undefined;
       try {
         await sourcePath(root, storySlug, step.chapter);
         const failedDependency = run.steps.slice(0, run.cursor).find((prior) => prior.chapter === step.chapter && ["failed", "refused", "blocked"].includes(prior.status) && directStagePrerequisites(step.stage).includes(prior.stage));
@@ -262,23 +337,30 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
         else if (!run.input.force && await canReuse(root, storySlug, step.chapter, step.stage)) { step.status = "reused"; step.reason = undefined; }
         else {
           await rm(paths.snapshotRoot, { recursive: true, force: true });
-          const snapshotStory = storyPaths(paths.snapshotRoot, storySlug, 1).story;
+          // Only the responses and commit journal need durable storage.
+          scratch = await mkdtemp(join(tmpdir(), "story-agent-replay-"));
+          const snapshotRoot = scratch;
+          const snapshotStory = storyPaths(snapshotRoot, storySlug, 1).story;
           await copySnapshot(storyDir, snapshotStory, before);
           await copyStoryBibleCheckpoints(storyDir, snapshotStory);
-          const config = await loadStory(paths.snapshotRoot, storySlug);
-          await executeAgentStage({ root: paths.snapshotRoot, runDir: paths.directory, story: config, chapter: step.chapter, stage: step.stage,
-            source: await sourceMetadata(paths.snapshotRoot, storySlug, step.chapter), force: run.input.force,
-            inputPath: await sourcePath(paths.snapshotRoot, storySlug, step.chapter), responses: run.responses, onRequest: (request) => { pending ??= request; } });
+          const config = await loadStory(snapshotRoot, storySlug);
+          const executed = await executeAgentStage({ root: snapshotRoot, runDir: paths.directory, story: config, chapter: step.chapter, stage: step.stage,
+            source: await sourceMetadata(snapshotRoot, storySlug, step.chapter), force: run.input.force,
+            nativeImage: { agent: run.input.agent, model: run.input.imageModel }, reviewModel: run.input.model,
+            inputPath: await sourcePath(snapshotRoot, storySlug, step.chapter), responses: run.responses, onRequest: (request) => { pending ??= request; } });
           // Artwork intentionally catches individual scene failures; a captured
           // request still suspends the entire stage before any live commit.
           if (pending) { run.request = pending; await save(root, run); return run; }
-          await annotate(paths.snapshotRoot, run, step.stage, step.chapter, config, root);
-          await bumpChapterStatusReadRevision(paths.snapshotRoot, storySlug);
-          await bumpStoryBibleReadRevision(paths.snapshotRoot, storySlug);
+          const reviewNote = await annotate(snapshotRoot, run, step.stage, step.chapter, config, root);
+          await bumpChapterStatusReadRevision(snapshotRoot, storySlug);
+          await bumpStoryBibleReadRevision(snapshotRoot, storySlug);
           const after = await inventory(snapshotStory, inventoryScope(run));
           run.storyFingerprint = inventoryFingerprint(after);
-          step.status = "complete"; step.reason = undefined; step.completedAt = new Date().toISOString();
-          if (step.stage === "qa") step.quality = qaStateSchema.parse(await readJsonIfExists(storyPaths(paths.snapshotRoot, storySlug, step.chapter).qa)).status;
+          const artworkReview = "artworkReview" in executed ? executed.artworkReview : undefined;
+          const pendingReview = artworkReview?.filter(outcome => outcome.outcome !== "passed").map(outcome => outcome.sceneId);
+          step.status = "complete";
+          step.reason = [reviewNote, pendingReview?.length ? `Artwork needs manual review for ${pendingReview.join(", ")}.` : undefined].filter(Boolean).join(" ") || undefined; step.completedAt = new Date().toISOString();
+          if (step.stage === "qa") step.quality = qaStateSchema.parse(await readJsonIfExists(storyPaths(snapshotRoot, storySlug, step.chapter).qa)).status;
           run.updatedAt = new Date().toISOString();
           run.request = undefined; run.responses = {};
           committing = true;
@@ -297,6 +379,8 @@ export async function nextAgentRequest(root: string, storySlug: string, id: stri
         }
         step.reason = errorMessage(error);
         step.status = /refused.*summary|returned a summary|offer.*summary/i.test(step.reason) ? "refused" : "failed";
+      } finally {
+        if (scratch) await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
       }
       if (await finishStep(step)) return run;
     }

@@ -4,12 +4,13 @@ import type { StageModelConfig } from "../domain/provider.js";
 import type { ArtworkVersion, Scene } from "../scenes/types.js";
 import { artworkIsProtected } from "../visual-canon/regeneration-selection.js";
 import type { ImageProvider } from "./provider.js";
-import { artworkRepairDirection, artworkRepairSchema, type ArtworkRepair } from "./repair.js";
+import { artworkRepairDirection, artworkRepairSchema, requiresStyleRecomposition, type ArtworkRepair } from "./repair.js";
 import { readCachedVisualCheck, reviewArtworkEvidence, scoreArtworkReview, type ArtworkReviewInput, type VisualCheck } from "./visual-check.js";
 
 export function pendingArtworkReview(scene: Scene) {
   const latest = scene.artwork.versions.at(-1);
-  return !scene.disabled && !artworkIsProtected(scene) && latest?.review === "unreviewed" && scene.artwork.review === "unreviewed" ? latest : undefined;
+  if (!scene.disabled && latest?.automaticReviewPending && latest.review === "unreviewed") return latest;
+  return !scene.disabled && scene.artwork.status === "complete" && !artworkIsProtected(scene) && latest?.review === "unreviewed" && scene.artwork.review === "unreviewed" ? latest : undefined;
 }
 
 export async function runArtworkReview(options: {
@@ -84,7 +85,7 @@ export async function runArtworkReview(options: {
         return provider.generate(request);
       },
     };
-    const recompose = options.automatic && direction.recompose;
+    const recompose = direction.recompose && (options.automatic || review.mismatches.some(requiresStyleRecomposition));
     emit("artwork-repair", `${recompose ? "Recomposing" : "Repairing"} ${options.sceneId} · ${review.score}/100`);
     try {
       const next = await options.repair({

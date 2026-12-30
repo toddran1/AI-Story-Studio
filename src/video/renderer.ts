@@ -6,7 +6,7 @@ import { buildSceneMotionFilter, buildVideoPresentationTimeline } from "./presen
 import type { SceneVideoTreatment } from "../scenes/types.js";
 
 export type SceneVideoImage = { path: string; durationSeconds: number; videoTreatment?: SceneVideoTreatment; disabled?: boolean; motionContext?: SceneMotionContext; clip?: { path: string; durationSeconds: number } };
-export type ChapterVideoInput = { audio: string; subtitles?: string; cover?: string; sceneArtwork?: SceneVideoImage[]; storyTitle: string; chapterLabel: string; chapterTitle?: string; audioDurationSeconds: number };
+export type ChapterVideoInput = { audio: string; subtitles?: string; cover?: string; sceneArtwork?: SceneVideoImage[]; storyTitle: string; chapterLabel?: string; chapterTitle?: string; audioDurationSeconds: number };
 export interface VideoProcessor { readonly version: string; render(input: ChapterVideoInput, output: string, settings: VideoSettings): Promise<VideoProbe>; }
 export class FfmpegVideoProcessor implements VideoProcessor {
   readonly version = VIDEO_PROCESSOR_VERSION; constructor(private readonly tools = new FfmpegVideoTools()) {}

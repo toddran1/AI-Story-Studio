@@ -1,6 +1,7 @@
 import { queuedOpenAiModes, type QueuedOpenAiMode } from "../llm/openai/queued-processing.js";
 import { z } from "zod";
 import { StageName, stageNameSchema } from "../domain/chapter.js";
+import { canonicalEntitySchema } from "../domain/story-bible.js";
 import type { Story } from "../domain/story.js";
 import { inspectStageArtifacts } from "./artifact-state.js";
 import type { PipelineOptions } from "../pipeline/chapter-pipeline.js";
@@ -37,6 +38,7 @@ const canonicalStageExecutionInputSchema = z.object({
   openAiProcessing: z.enum(queuedOpenAiModes).optional(),
   processingRunId: z.uuid().optional(),
   expectedPlanFingerprint: z.string().length(64).optional(),
+  allowUnprofiledEntityIds: z.array(canonicalEntitySchema.shape.id).max(10_000).optional(),
   dryRun: z.boolean().default(false),
 }).strict().transform((input) => ({ ...input, chapters: [...new Set(input.chapters)].sort((left, right) => left - right), stages: orderedBatchStages(input.stages) }));
 export const stageExecutionInputSchema = z.preprocess((value) => {
@@ -210,10 +212,11 @@ export async function planStageExecution(options: { root: string; story: string;
       const unavailable = required.filter((node) => !selected.has(node)).map((node) => entries.get(node)!).find((item) => item.action === "blocked");
       if (unavailable) { entry(stage, "blocked", `${stage} cannot run because ${unavailable.stage} is ${unavailable.availability}.`); continue; }
     }
-    if (artifact.availability === "available" && !force) { entry(stage, "reuse", `${stage} is already available${artifact.freshness === "stale" ? "; stale remains usable" : ""}.`); continue; }
+    const scenePlanWillChange = stage === "artwork" && entries.get("scenePlanning")?.action.endsWith("run");
+    if (artifact.availability === "available" && !force && !scenePlanWillChange) { entry(stage, "reuse", `${stage} is already available${artifact.freshness === "stale" ? "; stale remains usable" : ""}.`); continue; }
     const blockedDependency = stageDependencies(stage).map((dependency) => selected.has(dependency) ? entries.get(dependency) ?? ensurePrerequisite(dependency) : ensurePrerequisite(dependency)).find((item) => item.action === "blocked");
     if (blockedDependency) entry(stage, "blocked", `${stage} cannot run because ${blockedDependency.stage} is unavailable.`);
-    else entry(stage, "selected-run", force && artifact.availability === "available" ? "User requested regeneration of the selected stage." : `User selected this ${artifact.availability} stage.`);
+    else entry(stage, "selected-run", scenePlanWillChange ? "Artwork must match the new scene plan." : force && artifact.availability === "available" ? "User requested regeneration of the selected stage." : `User selected this ${artifact.availability} stage.`);
   }
   const orderedEntries = allStageOrder.flatMap((stage) => entries.has(stage) ? [entries.get(stage)!] : []);
   const runStages = orderedEntries.filter((item) => item.action === "selected-run" || item.action === "prerequisite-run").map((item) => item.stage);
@@ -266,6 +269,7 @@ export function pipelineStopAfterForStages(stages: readonly StageExecutionNode[]
 export async function executeStagePlan(options: {
   root: string; story: Story; chapter: number; inputPath: string;
   source?: PipelineOptions["source"]; plan: StageExecutionPlan; runtime: StageExecutionRuntime;
+  allowUnprofiledEntityIds?: string[];
   onStageEvent?: PipelineOptions["onStageEvent"];
 }): Promise<void> {
   if (options.plan.blockedStages.length) throw new Error(`Cannot execute blocked plan: ${options.plan.blockedStages.join(", ")}`);
@@ -283,12 +287,12 @@ export async function executeStagePlan(options: {
       onEvent: (event) => options.onStageEvent?.({ stage: "subtitles", status: event.status, state: event.state }) });
     if (stage === "scenePlanning") {
       if (!options.runtime.scenePlanner) throw new Error("Scene planning provider is not configured");
-      await planStoredScenes({ root: options.root, story: options.story, chapter: options.chapter, provider: options.runtime.scenePlanner, force: true });
+      await planStoredScenes({ root: options.root, story: options.story, chapter: options.chapter, provider: options.runtime.scenePlanner, alignmentConfig: options.runtime.alignment.config, alignmentEngine: options.runtime.alignment.engine, automaticPacing: true, force: true });
     }
     if (stage === "artwork") {
       if (!options.runtime.image || !options.runtime.artworkQa) throw new Error("Artwork generation and visual QA providers are required");
       const result = await generateReviewedChapterArtwork({ root: options.root, story: options.story, chapter: options.chapter,
-        provider: resolveImageProvider(options.runtime.image, options.story), qa: options.runtime.artworkQa, force: true });
+        provider: resolveImageProvider(options.runtime.image, options.story), qa: options.runtime.artworkQa, allowUnprofiledEntityIds: options.allowUnprofiledEntityIds, force: true });
       const failed = result.artworkReview.filter(item => item.blocking);
       if (failed.length) throw new Error(`Artwork needs review for ${failed.map(item => item.sceneId).join(", ")}`);
     }

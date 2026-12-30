@@ -46,7 +46,7 @@ import { normalizeProductionSceneTiming } from "../scenes/timing.js";
 import { normalizeVisualContinuityChange } from "../visual-canon/continuity.js";
 import { scenePacingSchema, estimateScenePacing } from "../scenes/pacing.js";
 import { resolveVisualEntities } from "../scenes/identity.js";
-import { bindNarrationSpans, neighboringNarration } from "../scenes/narration-spans.js";
+import { bindNarrationSpans, neighboringNarration, timeNarrationScenes } from "../scenes/narration-spans.js";
 import { productionSceneFingerprint } from "../scenes/manifest.js";
 import { sceneRegenerationModeSchema as summarySceneRegenerationModeSchema, sceneRegenerationProposalSchema as summarySceneRegenerationProposalSchema, sceneVisualSnapshotSchema as summarySceneVisualSnapshotSchema, sceneVisualSnapshot as summarySceneVisualSnapshot, sceneProposalSourceFingerprint as summarySceneProposalSourceFingerprint, type SceneRegenerationProposal as SummarySceneRegenerationProposal } from "../scenes/regeneration.js";
 export { summarySceneRegenerationModeSchema, summarySceneRegenerationProposalSchema, summarySceneVisualSnapshot, summarySceneProposalSourceFingerprint };
@@ -179,6 +179,9 @@ export class SummaryMediaService {
     const measuredDuration = summary.audio?.durationSeconds && summary.audio.outputFingerprint &&
       await fileFingerprint(paths.audio) === summary.audio.outputFingerprint ? summary.audio.durationSeconds : undefined;
     const estimate = estimateScenePacing(summary.narration.text, pacing, measuredDuration);
+    const alignedWords = measuredDuration && summary.alignment?.mode === "aligned" &&
+      summary.alignment.audioFingerprint === summary.audio?.outputFingerprint &&
+      summary.alignment.narrationFingerprint === summary.narration.outputFingerprint ? summary.alignment.words : undefined;
     const identities = input.context.canonicalEntities.map((entity) => ({ entityId: entity.id, canonicalName: entity.canonicalName,
       originalName: entity.originalName, narrationNames: [entity.localizedNaming?.fullName, entity.localizedNaming?.shortName, entity.preferredNarrationName].filter((value): value is string => Boolean(value)) }));
     const visualProfileContext = visualPlanningContext(await loadVisualProfiles(this.root, slug), input.context, Math.max(...summary.chapters));
@@ -187,7 +190,7 @@ export class SummaryMediaService {
     const visualDirectionContext = direction.source === "disabled" ? undefined : sceneArtDirectionContext(direction.preset);
     const chapterContext = await loadSceneChapterContext(this.root, slug, Math.min(...summary.chapters), Math.max(...summary.chapters));
     const inputFingerprint = fingerprint({ version: SCENE_PLANNER_PROMPT_VERSION, chapterContext, visualProfileContext, visualDirectionContext, narration: summary.narration.text, context: input.context,
-      identities, estimate, pacing, config: input.story.pipeline.scenePlanner, settings: input.story.scenes });
+      identities, estimate, pacing, alignedWords, config: input.story.pipeline.scenePlanner, settings: input.story.scenes });
     if (!force && summary.scenes?.status === "current" && summary.scenes.inputFingerprint === inputFingerprint && summary.scenePlan) return summary;
     if (!force && summary.scenePlan?.manuallyEdited) throw new Error("Manual scenes require explicit regeneration to replace them");
     const previous = summary.scenes; const previousScenePlan = summary.scenePlan;
@@ -207,11 +210,16 @@ export class SummaryMediaService {
         bible: input.context, settings: input.story.scenes, visualProfileContext, visualDirectionContext, namingIdentities: identities, sceneCanon: sceneCanon || undefined });
       const now = new Date().toISOString();
       summary.scenePlan = { version: 1, sourceType: "summary", sourceId: id, sourceChapters: summary.chapters,
-        durationSeconds: estimate.durationSeconds, timingMethod: "estimated", planningFingerprint: inputFingerprint,
+        durationSeconds: estimate.durationSeconds, timingMethod: "estimated", planningWarnings: planned.warnings.length ? planned.warnings : undefined, planningFingerprint: inputFingerprint,
         planner: { provider: config.provider, model: config.model, promptVersion: SCENE_PLANNER_PROMPT_VERSION },
         manualRevision: 0, manuallyEdited: false, createdAt: summary.scenePlan?.createdAt ?? now, updatedAt: now,
         scenes: groupVisualSequences(bindNarrationSpans(normalizeProductionSceneTiming(planned.value.scenes.map((s) => ({ ...s, sequence: normalizeSequence(s.sequence), narrationStartWord: s.narrationStartWord ?? undefined, narrationEndWord: s.narrationEndWord ?? undefined, overrides: s.appearanceChapter ? { appearanceChapter: s.appearanceChapter, wardrobeOverrides: {} } : undefined, location: s.location ?? undefined, creatureGroups: s.creatureGroups ?? undefined, visualChanges: normalizeVisualContinuityChange(s.visualChanges) })), estimate.durationSeconds), summary.narration.text)).map((scene) => ({ ...scene,
           visualType: "image", entityIds: resolveVisualEntities(scene.characters, input.context.canonicalEntities).map((entity) => entity.id) })) };
+      if (alignedWords || summary.scenePlan.scenes.some(scene => scene.cutCue)) {
+        const timed = timeNarrationScenes(summary.scenePlan.scenes, estimate.durationSeconds, alignedWords);
+        summary.scenePlan.scenes = timed.scenes;
+        summary.scenePlan.timingMethod = timed.timingMethod;
+      }
       for (const [index, scene] of summary.scenePlan.scenes.entries()) {
         verifySceneReveal(scene, summary.narration.text, input.reveals, Math.min(...summary.chapters), undefined, summary.chapters, true);
         const draft = prepareRoleCastDraft(scene, input.context.canonicalEntities);
@@ -271,7 +279,7 @@ export class SummaryMediaService {
         schemaName: "summary_scene_image_prompt_proposal",
         schema: z.object({ visualPrompt: z.string().trim().min(1).max(8000) }).strict(),
         instructions: NARRATIVE_APPEARANCE_POLICY + "\n" + SCENE_STILL_DIRECTION + "\nRewrite only the image prompt for this saved summary scene. Keep its visual beat, characters, location, importance, narration coverage, timing, and identity unchanged. Treat saved visual direction and manual overrides as editorial constraints, not suggestions. Describe the same moment with clear composition and scene state. Return only visualPrompt.",
-        input: JSON.stringify({ scene: current, visualDirectionContext, narration: scene.narrationText ?? scene.summary,
+        input: JSON.stringify({ scene: current, visualDirectionContext, checkedState: scene.checkedState, narration: scene.narrationText ?? scene.summary,
           surroundingNarration: neighboringNarration(summary.scenePlan?.scenes ?? [], scene.id),
           canonicalSummary: summary.text, canonicalEntities: input.context.canonicalEntities.map((entity) => ({ id: entity.id, name: entity.canonicalName, description: entity.description })) }),
       });

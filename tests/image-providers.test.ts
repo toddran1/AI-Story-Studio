@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { artworkFingerprint, generateStoredArtwork, reviewStoredArtwork, referenceAssignmentPrompt, loadApprovedVisualProfileReferences } from "../src/artwork/generator.js";
 import { GeminiImageProvider } from "../src/artwork/gemini-image.provider.js";
-import { OpenAIImageProvider } from "../src/artwork/openai-image.provider.js";
+import { OpenAIImageProvider, fitOpenAIImagePrompt } from "../src/artwork/openai-image.provider.js";
 import { ImageGenerationRequest, ImageProvider, openAIImageSizeOptions } from "../src/artwork/provider.js";
 import {
   assertImageModelCompatible,
@@ -120,6 +120,36 @@ describe("image provider registry", () => {
     expect(imageModelCompatible("gemini", "gpt-image-2.5-flare")).toBe(false);
     expect(() => assertImageModelCompatible("openai", "gemini-3.1-flash-image")).toThrow(/not compatible/);
   });
+  it("uses the encoded size even when the JavaScript string is under the prompt limit", () => {
+    const shot = "CURRENT SHOT REQUIREMENTS: Keep the door closed.";
+    const reference = "CHARACTER REFERENCE ASSIGNMENT: Image 1 is Asher.";
+    const prompt = [shot, `NARRATIVE CONTEXT: ${"—".repeat(12_000)}`, reference].join("\n\n");
+    expect(prompt.length).toBeLessThan(32_000);
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(32_000);
+    const sent = fitOpenAIImagePrompt(prompt, "extra limbs");
+    expect(Buffer.byteLength(sent, "utf8")).toBeLessThanOrEqual(32_000);
+    expect(sent).toContain(shot);
+    expect(sent).toContain(reference);
+    expect(sent).toContain("AVOID: extra limbs");
+  });
+
+  it("fits an oversized scene repair prompt while retaining shot, style, references and corrections", () => {
+    const prompt = [
+      "CURRENT SHOT REQUIREMENTS: Hold the closed door and keep the attacker outside.",
+      "STORY ART DIRECTION: Cinematic anime.",
+      "ENTITY VISUAL CANON: " + "background detail ".repeat(2200),
+      "CHARACTER REFERENCE ASSIGNMENT: Image 1 is Asher.",
+      "REVIEW CORRECTIONS: Turn Asher’s gaze toward the door.",
+    ].join("\n\n");
+    const sent = fitOpenAIImagePrompt(prompt, "extra limbs");
+    expect(sent.length).toBeLessThanOrEqual(32_000);
+    expect(sent).toContain("keep the attacker outside");
+    expect(sent).toContain("STORY ART DIRECTION");
+    expect(sent).toContain("Image 1 is Asher");
+    expect(sent).toContain("Turn Asher’s gaze toward the door");
+    expect(sent).toContain("AVOID: extra limbs");
+  });
+
   it("requires credentials with a useful configuration error", async () => {
     await expect(new OpenAIImageProvider().validateConfiguration()).rejects.toBeInstanceOf(ConfigurationError);
     await expect(new OpenAIImageProvider().validateConfiguration()).rejects.toThrow(/OPENAI_API_KEY/);
@@ -380,6 +410,8 @@ describe("artwork routing and provenance", () => {
     expect(request.prompt).toContain("Reference image 1 depicts Li Chen only");
     expect(request.prompt).toContain("Zhang Yongxing: no character reference image");
     expect(request.prompt).toContain("Li Chen and Zhang Yongxing are different people");
+    expect(request.prompt).not.toContain("CHARACTER IDENTITY BLOCKS:");
+    expect(request.prompt.split("A young rival with a guarded manner.").length - 1).toBe(1);
     expect(request.prompt).toContain("FINAL CAST IDENTITY LOCK");
     expect(request.prompt).toContain("Zhang Yongxing a visibly different face");
     expect(request.prompt).toContain("He is a Mage.");
